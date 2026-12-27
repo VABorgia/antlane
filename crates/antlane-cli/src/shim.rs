@@ -1492,6 +1492,11 @@ pub fn build_doctor_report_in_dir(
             shim_name: None,
             message: "命令托管目录尚未加入用户 PATH (HKCU\\Environment\\Path)".to_string(),
             detail: Some(path_status.shims_dir.clone()),
+            path: Some(path_status.shims_dir.clone()),
+            target_command: None,
+            error: None,
+            path_position: None,
+            locked: None,
         });
     } else if path_status.hkcu_position.is_some_and(|p| p > 0) {
         issues.push(ShimDiagnosticIssue {
@@ -1500,6 +1505,11 @@ pub fn build_doctor_report_in_dir(
             shim_name: None,
             message: "命令托管目录不在用户 PATH 最前面，可能被其他用户目录遮蔽".to_string(),
             detail: Some(format!("当前位置索引: {}", path_status.hkcu_position.unwrap())),
+            path: None,
+            target_command: None,
+            error: None,
+            path_position: path_status.hkcu_position,
+            locked: None,
         });
     }
 
@@ -1510,6 +1520,11 @@ pub fn build_doctor_report_in_dir(
             shim_name: None,
             message: "未找到源程序 antlane.com（或开发模式下的 antlane-cli.exe）".to_string(),
             detail: None,
+            path: None,
+            target_command: None,
+            error: None,
+            path_position: None,
+            locked: None,
         });
     }
 
@@ -1529,6 +1544,11 @@ pub fn build_doctor_report_in_dir(
                     shim.name
                 ),
                 detail: None,
+                path: None,
+                target_command: None,
+                error: None,
+                path_position: None,
+                locked: None,
             });
         }
 
@@ -1541,6 +1561,11 @@ pub fn build_doctor_report_in_dir(
                 shim_name: Some(shim.name.clone()),
                 message: format!("托管可执行文件缺失: {}", bin_path.display()),
                 detail: Some("运行 `antlane shim sync` 可重新生成".to_string()),
+                path: Some(bin_path.display().to_string()),
+                target_command: None,
+                error: None,
+                path_position: None,
+                locked: None,
             });
         } else if let Some(ref expected_sha) = source_sha {
             match compute_file_sha256(&bin_path) {
@@ -1555,6 +1580,11 @@ pub fn build_doctor_report_in_dir(
                             shim.name
                         ),
                         detail: Some(format!("actual={} expected={}", &actual_sha[..actual_sha.len().min(12)], &expected_sha[..expected_sha.len().min(12)])),
+                        path: Some(bin_path.display().to_string()),
+                        target_command: None,
+                        error: None,
+                        path_position: None,
+                        locked: None,
                     });
                 }
                 Err(e) => {
@@ -1564,6 +1594,11 @@ pub fn build_doctor_report_in_dir(
                         shim_name: Some(shim.name.clone()),
                         message: format!("无法校验托管命令 '{}' 的哈希: {e}", shim.name),
                         detail: None,
+                        path: Some(bin_path.display().to_string()),
+                        target_command: None,
+                        error: Some(e),
+                        path_position: None,
+                        locked: None,
                     });
                 }
                 _ => {}
@@ -1594,6 +1629,11 @@ pub fn build_doctor_report_in_dir(
                         shim.name, shim.target_command
                     ),
                     detail: Some(e.message().to_string()),
+                    path: None,
+                    target_command: Some(shim.target_command.clone()),
+                    error: Some(e.message().to_string()),
+                    path_position: None,
+                    locked: None,
                 });
             }
         }
@@ -1631,6 +1671,11 @@ pub fn build_doctor_report_in_dir(
                             orphan.display()
                         ),
                         detail: Some("运行 `antlane shim sync` 可尝试清理".to_string()),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: None,
+                        path_position: None,
+                        locked: Some(false),
                     });
                 } else {
                     issues.push(ShimDiagnosticIssue {
@@ -1645,6 +1690,11 @@ pub fn build_doctor_report_in_dir(
                             "`antlane shim sync` 不会自动删除此文件，请手动确认是否保留"
                                 .to_string(),
                         ),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: None,
+                        path_position: None,
+                        locked: Some(false),
                     });
                 }
             }
@@ -1661,6 +1711,11 @@ pub fn build_doctor_report_in_dir(
                         detail: Some(format!(
                             "解除占用后运行 `antlane shim sync` 将校验哈希并清理 ({read_err})"
                         )),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: Some(read_err),
+                        path_position: None,
+                        locked: Some(true),
                     });
                 } else {
                     issues.push(ShimDiagnosticIssue {
@@ -1671,7 +1726,12 @@ pub fn build_doctor_report_in_dir(
                             "发现未在清单中登记且当前无法读取的可执行文件: {}",
                             orphan.display()
                         ),
-                        detail: Some(read_err),
+                        detail: Some(read_err.clone()),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: Some(read_err),
+                        path_position: None,
+                        locked: Some(true),
                     });
                 }
             }

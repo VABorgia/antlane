@@ -271,17 +271,135 @@ describe("Shims UI conventions", () => {
       assert.ok(!zhCnMsg.includes("OLD_RAW") && !zhCnMsg.includes("垫片"), `${code} zh-CN: ${zhCnMsg}`);
       assert.ok(!zhTwMsg.includes("OLD_RAW") && !zhTwMsg.includes("墊片"), `${code} zh-TW: ${zhTwMsg}`);
     }
-    const fallback = shimHelpers.formatShimDoctorIssueMessage(
-      { code: "future_unknown_code", message: "Custom fallback", shim_name: null },
+    const fallback = shimHelpers.formatShimDoctorIssue(
+      { code: "future_unknown_code", message: "Custom fallback", shim_name: null, detail: "Raw detail" },
       (k, p) => translate("zh-CN", k, p),
     );
-    assert.equal(fallback, "Custom fallback");
+    assert.deepEqual(fallback, { message: "Custom fallback", detail: "Raw detail" });
+
+    // Preserve structured diagnostic details and avoid mixed-language raw detail strings
+    const enT = (k, p) => translate("en", k, p);
+    const missing = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "shim_binary_missing",
+        shim_name: "codex",
+        message: "raw zh",
+        detail: "运行 `antlane shim sync` 可重新生成",
+        path: "C:\\Users\\dev\\.antlane\\shims\\codex.exe",
+      },
+      enT,
+    );
+    assert.ok(missing.detail.includes("C:\\Users\\dev\\.antlane\\shims\\codex.exe"));
+    assert.ok(missing.detail.includes("antlane shim sync"));
+    assert.ok(!/[\u4e00-\u9fff]/.test(missing.detail), `en detail leaked Chinese: ${missing.detail}`);
+
+    const unreadableBusy = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "shim_binary_unreadable",
+        shim_name: "codex",
+        message: "raw",
+        path: "C:\\shims\\codex.exe",
+        error: "os error 32: sharing violation",
+      },
+      enT,
+    );
+    const unreadableDenied = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "shim_binary_unreadable",
+        shim_name: "codex",
+        message: "raw",
+        path: "C:\\shims\\codex.exe",
+        error: "os error 5: access denied",
+      },
+      enT,
+    );
+    assert.notEqual(unreadableBusy.detail, unreadableDenied.detail);
+    assert.ok(unreadableBusy.detail.includes("C:\\shims\\codex.exe"));
+    assert.ok(unreadableBusy.detail.includes("os error 32"));
+    assert.ok(unreadableDenied.detail.includes("os error 5"));
+
+    const orphanLocked = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "orphan_binary",
+        shim_name: "old",
+        message: "raw",
+        path: "C:\\shims\\old.exe",
+        locked: true,
+        error: "sharing violation",
+      },
+      enT,
+    );
+    const orphanReadable = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "orphan_binary",
+        shim_name: "old",
+        message: "raw",
+        path: "C:\\shims\\old.exe",
+        locked: false,
+      },
+      enT,
+    );
+    assert.notEqual(orphanLocked.message, orphanReadable.message);
+    assert.ok(orphanLocked.detail.includes("C:\\shims\\old.exe"));
+    assert.ok(orphanLocked.detail.includes("sharing violation"));
+    assert.ok(!/[\u4e00-\u9fff]/.test(orphanLocked.detail));
+    assert.ok(!/[\u4e00-\u9fff]/.test(orphanReadable.detail));
+
+    const unverifiedLocked = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "unverified_binary",
+        shim_name: "tool",
+        message: "raw",
+        path: "C:\\shims\\tool.exe",
+        locked: true,
+        error: "access denied",
+      },
+      enT,
+    );
+    const unverifiedMismatch = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "unverified_binary",
+        shim_name: "tool",
+        message: "raw",
+        path: "C:\\shims\\tool.exe",
+        locked: false,
+      },
+      enT,
+    );
+    assert.notEqual(unverifiedLocked.message, unverifiedMismatch.message);
+    assert.ok(unverifiedLocked.detail.includes("access denied"));
+    assert.ok(!/[\u4e00-\u9fff]/.test(unverifiedMismatch.detail));
+
+    const pathPos = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "path_not_first",
+        message: "raw",
+        detail: "当前位置索引: 2",
+        path_position: 2,
+      },
+      enT,
+    );
+    assert.equal(pathPos.detail, "Current PATH index: 2");
+
+    const targetMissing = shimHelpers.formatShimDoctorIssue(
+      {
+        code: "target_missing",
+        shim_name: "codex",
+        message: "raw",
+        target_command: "codex-real.exe",
+        error: "not found on PATH",
+      },
+      enT,
+    );
+    assert.ok(targetMissing.message.includes("codex-real.exe"));
+    assert.equal(targetMissing.detail, "not found on PATH");
 
     const panel = fs.readFileSync(
       path.join(uiRoot, "src/components/ShimsTabPanel.tsx"),
       "utf8",
     );
-    assert.ok(panel.includes("formatShimDoctorIssueMessage(issue, t)"));
+    assert.ok(panel.includes("formatShimDoctorIssue(issue, t)"));
     assert.ok(!panel.includes("{issue.message}"));
+    assert.ok(!panel.includes("{issue.detail}"));
   });
 });

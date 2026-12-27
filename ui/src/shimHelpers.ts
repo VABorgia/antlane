@@ -213,27 +213,114 @@ export function formatShimModeTags(shim: ShimConfig): Array<
   return tags;
 }
 
-const SHIM_DOCTOR_ISSUE_KEY_BY_CODE: Record<string, TranslationKey> = {
-  path_not_enabled: "shims.doctorIssue.pathNotEnabled",
-  path_not_first: "shims.doctorIssue.pathNotFirst",
-  cli_source_missing: "shims.doctorIssue.cliSourceMissing",
-  system_path_shadow: "shims.doctorIssue.systemPathShadow",
-  shim_binary_missing: "shims.doctorIssue.binaryMissing",
-  shim_binary_outdated: "shims.doctorIssue.binaryOutdated",
-  shim_binary_unreadable: "shims.doctorIssue.binaryUnreadable",
-  target_missing: "shims.doctorIssue.targetMissing",
-  orphan_binary: "shims.doctorIssue.orphanBinary",
-  unverified_binary: "shims.doctorIssue.unverifiedBinary",
+const joinDetailParts = (parts: Array<string | null | undefined>): string | null => {
+  const clean = parts.map((p) => p?.trim() ?? "").filter(Boolean);
+  return clean.length > 0 ? clean.join(" · ") : null;
 };
+
+export interface FormattedShimDoctorIssue {
+  message: string;
+  detail: string | null;
+}
+
+/**
+ * Localizes both `message` and `detail` for a `ShimDiagnosticIssue` while preserving
+ * structured diagnostic context (`path`, `target_command`, `error`, `path_position`, `locked`).
+ */
+export function formatShimDoctorIssue(
+  issue: ShimDiagnosticIssue,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): FormattedShimDoctorIssue {
+  const name = issue.shim_name ?? "";
+  switch (issue.code) {
+    case "path_not_enabled":
+      return {
+        message: t("shims.doctorIssue.pathNotEnabled", { name }),
+        detail: issue.path ?? issue.detail ?? null,
+      };
+    case "path_not_first":
+      return {
+        message: t("shims.doctorIssue.pathNotFirst", { name }),
+        detail:
+          issue.path_position != null
+            ? t("shims.doctorIssue.detailPathPosition", { position: issue.path_position })
+            : issue.detail ?? null,
+      };
+    case "cli_source_missing":
+      return {
+        message: t("shims.doctorIssue.cliSourceMissing", { name }),
+        detail: issue.detail ?? null,
+      };
+    case "system_path_shadow":
+      return {
+        message: t("shims.doctorIssue.systemPathShadow", { name }),
+        detail: issue.detail ?? null,
+      };
+    case "shim_binary_missing":
+      return {
+        message: t("shims.doctorIssue.binaryMissing", { name }),
+        detail: joinDetailParts([issue.path, t("shims.doctorIssue.detailRunSyncRegen")]),
+      };
+    case "shim_binary_outdated":
+      return {
+        message: t("shims.doctorIssue.binaryOutdated", { name }),
+        detail: joinDetailParts([issue.path, issue.detail]),
+      };
+    case "shim_binary_unreadable":
+      return {
+        message: t("shims.doctorIssue.binaryUnreadable", { name }),
+        detail: joinDetailParts([issue.path, issue.error ?? issue.detail]),
+      };
+    case "target_missing":
+      return {
+        message: issue.target_command
+          ? t("shims.doctorIssue.targetMissingWithCmd", {
+              name,
+              target: issue.target_command,
+            })
+          : t("shims.doctorIssue.targetMissing", { name }),
+        detail: issue.error ?? issue.detail ?? null,
+      };
+    case "orphan_binary":
+      if (issue.locked) {
+        return {
+          message: t("shims.doctorIssue.orphanBinaryLocked", { name }),
+          detail: joinDetailParts([
+            issue.path,
+            t("shims.doctorIssue.detailUnlockAndSync"),
+            issue.error,
+          ]),
+        };
+      }
+      return {
+        message: t("shims.doctorIssue.orphanBinary", { name }),
+        detail: joinDetailParts([issue.path, t("shims.doctorIssue.detailRunSyncClean")]),
+      };
+    case "unverified_binary":
+      if (issue.locked || Boolean(issue.error)) {
+        return {
+          message: t("shims.doctorIssue.unverifiedBinaryUnreadable", { name }),
+          detail: joinDetailParts([issue.path, issue.error ?? issue.detail]),
+        };
+      }
+      return {
+        message: t("shims.doctorIssue.unverifiedBinary", { name }),
+        detail: joinDetailParts([issue.path, t("shims.doctorIssue.detailSyncWillNotDelete")]),
+      };
+    default:
+      return {
+        message: issue.message,
+        detail: issue.detail ?? null,
+      };
+  }
+}
 
 /**
  * Localizes a `ShimDiagnosticIssue` by its structured `code`, falling back to `issue.message`.
  */
 export function formatShimDoctorIssueMessage(
-  issue: Pick<ShimDiagnosticIssue, "code" | "message" | "shim_name">,
+  issue: ShimDiagnosticIssue,
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
 ): string {
-  const key = SHIM_DOCTOR_ISSUE_KEY_BY_CODE[issue.code];
-  if (!key) return issue.message;
-  return t(key, { name: issue.shim_name ?? "" });
+  return formatShimDoctorIssue(issue, t).message;
 }

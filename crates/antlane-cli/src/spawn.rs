@@ -237,7 +237,7 @@ pub fn resolve_command_excluding_dirs(
         if candidate.is_file() {
             if is_excluded_file(&candidate) {
                 return Err(SpawnError::NotExec(format!(
-                    "拒绝递归调用 Antlane 垫片目录中的文件 '{}'",
+                    "拒绝递归调用 Antlane 命令托管目录中的文件 '{}'",
                     candidate.display()
                 )));
             }
@@ -251,7 +251,7 @@ pub fn resolve_command_excluding_dirs(
                 if with_ext.is_file() {
                     if is_excluded_file(&with_ext) {
                         return Err(SpawnError::NotExec(format!(
-                            "拒绝递归调用 Antlane 垫片目录中的文件 '{}'",
+                            "拒绝递归调用 Antlane 命令托管目录中的文件 '{}'",
                             with_ext.display()
                         )));
                     }

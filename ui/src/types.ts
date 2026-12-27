@@ -1604,6 +1604,11 @@ export interface ShimDiagnosticIssue {
   shim_name?: string | null;
   message: string;
   detail?: string | null;
+  path?: string | null;
+  target_command?: string | null;
+  error?: string | null;
+  path_position?: number | null;
+  locked?: boolean | null;
 }
 
 export interface ShimDoctorReport {

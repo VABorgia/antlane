@@ -7,7 +7,7 @@ import {
   decodeShimRouteSelection,
   encodeShimRouteSelection,
   filterUnshimmedDiscoveredTools,
-  formatShimDoctorIssueMessage,
+  formatShimDoctorIssue,
   formatShimModeTags,
   getShimHealthFlags,
   makeShimMihomoRouteOptionValue,
@@ -954,32 +954,35 @@ export function ShimsTabPanel({
               </div>
             ) : (
               <div className="shims-doctor-issues">
-                {doctorModalReport.issues.map((issue, idx) => (
-                  <div key={`${issue.code}-${idx}`} className="shims-doctor-issue">
-                    <Badge
-                      tone={
-                        issue.severity === "error"
-                          ? "danger"
-                          : issue.severity === "warning"
-                            ? "warn"
-                            : "info"
-                      }
-                    >
-                      {issue.severity.toUpperCase()}
-                    </Badge>
-                    <div className="shims-doctor-issue-text">
-                      <div className="shims-doctor-issue-msg">
-                        {issue.shim_name && (
-                          <span className="mono shims-issue-name">[{issue.shim_name}] </span>
+                {doctorModalReport.issues.map((issue, idx) => {
+                  const formatted = formatShimDoctorIssue(issue, t);
+                  return (
+                    <div key={`${issue.code}-${idx}`} className="shims-doctor-issue">
+                      <Badge
+                        tone={
+                          issue.severity === "error"
+                            ? "danger"
+                            : issue.severity === "warning"
+                              ? "warn"
+                              : "info"
+                        }
+                      >
+                        {issue.severity.toUpperCase()}
+                      </Badge>
+                      <div className="shims-doctor-issue-text">
+                        <div className="shims-doctor-issue-msg">
+                          {issue.shim_name && (
+                            <span className="mono shims-issue-name">[{issue.shim_name}] </span>
+                          )}
+                          {formatted.message}
+                        </div>
+                        {formatted.detail && (
+                          <div className="shims-doctor-issue-detail mono">{formatted.detail}</div>
                         )}
-                        {formatShimDoctorIssueMessage(issue, t)}
                       </div>
-                      {issue.detail && (
-                        <div className="shims-doctor-issue-detail mono">{issue.detail}</div>
-                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
