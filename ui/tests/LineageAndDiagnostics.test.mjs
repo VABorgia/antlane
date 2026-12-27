@@ -1180,5 +1180,13 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
     for (const act of ["proxy", "direct", "block"]) {
       assert.equal(lineage.getLineageActionTooltipKey(act), `lineage.tip.action.${act}`);
     }
+    assert.equal(
+      lineage.getLineageActionTooltipKey("unmatched"),
+      "lineage.tip.kind.unmatched",
+    );
+    assert.equal(
+      lineage.getLineageActionTooltipKey("unknown"),
+      "lineage.tip.kind.unmatched",
+    );
   });
 });

@@ -527,5 +527,34 @@ describe("Exit Guard UI helpers", () => {
     assert.ok(!rulesSrc.includes("Type: ${probe.network_type}"));
     assert.ok(!badgeSrc.includes("title="));
     assert.match(appSrc, /<RulesPage[\s\S]*?locale=\{locale\}/);
+
+    // P2: probe card values must wrap cleanly (no single-line truncation on full IPv6/ISP)
+    const stylesSrc = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    const ddBlock = stylesSrc.match(/\.rule-probe-card\s+\.lane-card-row\s+dd\s*\{([^}]*)\}/);
+    assert.ok(ddBlock, "Expected .rule-probe-card .lane-card-row dd rule in styles.css");
+    assert.match(ddBlock[1], /white-space:\s*normal;/);
+    assert.match(ddBlock[1], /overflow-wrap:\s*anywhere;/);
+
+    const ipv6 = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+    const enT = (key, params) => i18n.translate("en", key, params);
+    const ipv6Model = helpers.buildRuleExitProbeCardModel(
+      {
+        ip: ipv6,
+        via_kind: "rule",
+        via_label: "Proxy",
+        provider: "ipapi",
+        latency_ms: 88,
+        checked_at_ms: 1700000000000,
+      },
+      "en",
+      enT,
+    );
+    assert.equal(ipv6Model.rows.find((r) => r.key === "ip")?.value, ipv6);
+
+    // P3: Escape dismissal and aria-describedby association
+    assert.ok(badgeSrc.includes("useId()"));
+    assert.ok(badgeSrc.includes("aria-describedby={tooltipVisible ? tooltipId : undefined}"));
+    assert.ok(badgeSrc.includes("id={tooltipId}"));
+    assert.ok(badgeSrc.includes('e.key === "Escape"'));
   });
 });

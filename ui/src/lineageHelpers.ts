@@ -131,8 +131,11 @@ export function getLineageActionTooltipKey(action: string): TranslationKey {
       return "lineage.tip.action.proxy";
     case "block":
       return "lineage.tip.action.block";
-    default:
+    case "direct":
       return "lineage.tip.action.direct";
+    case "unmatched":
+    default:
+      return "lineage.tip.kind.unmatched";
   }
 }
 

@@ -8124,7 +8124,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   --lane-c: var(--accent);
   z-index: 3000;
   min-width: 232px;
-  max-width: min(300px, calc(100vw - 16px));
+  max-width: min(340px, calc(100vw - 16px));
 }
 
 .rule-probe-card.is-ok {
@@ -8141,6 +8141,12 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 
 .rule-probe-card .lane-card-row dd {
   font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
 }
 
 /* Exit IP & AI probes */

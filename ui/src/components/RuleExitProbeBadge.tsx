@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { TranslationKey } from "../i18n";
 import {
@@ -19,6 +19,7 @@ export interface RuleExitProbeBadgeProps {
 export function RuleExitProbeBadge({ probe, locale, t }: RuleExitProbeBadgeProps) {
   const anchorRef = useRef<HTMLSpanElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const tooltipId = useId();
   const [open, setOpen] = useState(false);
   const [cardPos, setCardPos] = useState<ProbeCardPosition | null>(null);
 
@@ -27,6 +28,22 @@ export function RuleExitProbeBadge({ probe, locale, t }: RuleExitProbeBadgeProps
     [probe, locale, t],
   );
   const flag = countryCodeToFlagEmoji(probe.country_code);
+  const tooltipVisible = open && model.rows.length > 0;
+
+  useEffect(() => {
+    if (!tooltipVisible || typeof window === "undefined") {
+      return;
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [tooltipVisible]);
 
   useLayoutEffect(() => {
     if (!open || model.rows.length === 0) {
@@ -92,10 +109,16 @@ export function RuleExitProbeBadge({ probe, locale, t }: RuleExitProbeBadgeProps
         ref={anchorRef}
         className="rule-exit-capsule"
         tabIndex={0}
+        aria-describedby={tooltipVisible ? tooltipId : undefined}
         onMouseEnter={() => setOpen(true)}
         onMouseLeave={() => setOpen(false)}
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            setOpen(false);
+          }
+        }}
       >
         {flag && <span className="rule-exit-flag">{flag}</span>}
         <span className="mono">{probe.country_code || probe.ip}</span>
@@ -134,12 +157,12 @@ export function RuleExitProbeBadge({ probe, locale, t }: RuleExitProbeBadgeProps
         )}
       </span>
 
-      {open &&
-        model.rows.length > 0 &&
+      {tooltipVisible &&
         typeof document !== "undefined" &&
         createPortal(
           <div
             ref={cardRef}
+            id={tooltipId}
             className={`lane-card rule-probe-card is-${model.dotTone}`}
             role="tooltip"
             data-placement={cardPos?.placement}

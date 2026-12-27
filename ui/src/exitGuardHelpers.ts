@@ -591,7 +591,7 @@ export function computeProbeCardPosition(
   const gap = input.gap ?? 6;
   const margin = input.margin ?? 8;
   const maxAllowed = Math.max(0, viewportWidth - margin * 2);
-  const desired = Math.min(Math.max(cardWidth || 260, 232), 300);
+  const desired = Math.min(Math.max(cardWidth || 260, 232), 340);
   const width = Math.round(Math.min(desired, maxAllowed));
   const maxBottom = viewportHeight - margin;
   const spaceBelow = maxBottom - (anchorRect.bottom + gap);
