@@ -9024,6 +9024,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   min-width: 0;
 }
 
+.shims-target-row .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .shims-candidate-list {
   display: flex;
   flex-wrap: wrap;

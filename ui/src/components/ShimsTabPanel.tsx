@@ -627,7 +627,6 @@ export function ShimsTabPanel({
                 spellCheck={false}
               />
               <Button
-                size="sm"
                 disabled={detecting}
                 onClick={() => void handleAutoDetect()}
               >

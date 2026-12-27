@@ -212,4 +212,23 @@ describe("Shims UI conventions", () => {
     const titleMatches = i18n.match(/"shims\.pathTitle":/g) ?? [];
     assert.equal(titleMatches.length, 4);
   });
+
+  it("aligns the auto-detect button height with the target input in shims-target-row", () => {
+    const panel = fs.readFileSync(
+      path.join(uiRoot, "src/components/ShimsTabPanel.tsx"),
+      "utf8",
+    );
+    const rowStart = panel.indexOf('<div className="shims-target-row">');
+    assert.ok(rowStart >= 0, "expected shims-target-row container");
+    const rowEnd = panel.indexOf("</div>", rowStart);
+    const rowMarkup = panel.slice(rowStart, rowEnd);
+    assert.match(rowMarkup, /className="input mono"/);
+    assert.match(rowMarkup, /<Button\b(?![^>]*size="sm")/);
+
+    const css = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    assert.match(
+      css,
+      /\.shims-target-row\s+\.btn\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/,
+    );
+  });
 });
