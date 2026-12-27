@@ -1049,11 +1049,19 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
       assert.ok(!v.includes("墊片"), `zh-TW["${k}"] still contains "墊片": ${v}`);
     }
 
-    // 2. No literal backticks in shims.headerSubtitle across locales
+    // 2. No literal backticks in shims.headerSubtitle; PATH prerequisite stated in all 4 locales
     for (const [loc, dict] of Object.entries(translations)) {
       assert.ok(
         !dict["shims.headerSubtitle"].includes("`"),
         `${loc} shims.headerSubtitle should not contain literal backticks`,
+      );
+      assert.ok(
+        dict["shims.headerSubtitle"].includes("PATH"),
+        `${loc} shims.headerSubtitle should clarify PATH prerequisite`,
+      );
+      assert.ok(
+        dict["shims.emptyDesc"].includes("PATH"),
+        `${loc} shims.emptyDesc should clarify PATH prerequisite`,
       );
     }
 

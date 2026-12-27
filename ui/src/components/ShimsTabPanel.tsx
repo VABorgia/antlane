@@ -7,6 +7,7 @@ import {
   decodeShimRouteSelection,
   encodeShimRouteSelection,
   filterUnshimmedDiscoveredTools,
+  formatShimDoctorIssueMessage,
   formatShimModeTags,
   getShimHealthFlags,
   makeShimMihomoRouteOptionValue,
@@ -971,7 +972,7 @@ export function ShimsTabPanel({
                         {issue.shim_name && (
                           <span className="mono shims-issue-name">[{issue.shim_name}] </span>
                         )}
-                        {issue.message}
+                        {formatShimDoctorIssueMessage(issue, t)}
                       </div>
                       {issue.detail && (
                         <div className="shims-doctor-issue-detail mono">{issue.detail}</div>

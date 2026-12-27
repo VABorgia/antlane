@@ -2,8 +2,10 @@ import {
   parseCustomProxyMihomoName,
   type DiscoveredCliTool,
   type ShimConfig,
+  type ShimDiagnosticIssue,
   type ShimDoctorReport,
 } from "./types";
+import type { TranslationKey } from "./i18n";
 
 export const RESERVED_SHIM_NAMES = new Set<string>([
   "antlane",
@@ -209,4 +211,29 @@ export function formatShimModeTags(shim: ShimConfig): Array<
   if (shim.bypass_tailscale) tags.push("bypass_ts");
   if (shim.bypass_lan_direct) tags.push("bypass_lan");
   return tags;
+}
+
+const SHIM_DOCTOR_ISSUE_KEY_BY_CODE: Record<string, TranslationKey> = {
+  path_not_enabled: "shims.doctorIssue.pathNotEnabled",
+  path_not_first: "shims.doctorIssue.pathNotFirst",
+  cli_source_missing: "shims.doctorIssue.cliSourceMissing",
+  system_path_shadow: "shims.doctorIssue.systemPathShadow",
+  shim_binary_missing: "shims.doctorIssue.binaryMissing",
+  shim_binary_outdated: "shims.doctorIssue.binaryOutdated",
+  shim_binary_unreadable: "shims.doctorIssue.binaryUnreadable",
+  target_missing: "shims.doctorIssue.targetMissing",
+  orphan_binary: "shims.doctorIssue.orphanBinary",
+  unverified_binary: "shims.doctorIssue.unverifiedBinary",
+};
+
+/**
+ * Localizes a `ShimDiagnosticIssue` by its structured `code`, falling back to `issue.message`.
+ */
+export function formatShimDoctorIssueMessage(
+  issue: Pick<ShimDiagnosticIssue, "code" | "message" | "shim_name">,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): string {
+  const key = SHIM_DOCTOR_ISSUE_KEY_BY_CODE[issue.code];
+  if (!key) return issue.message;
+  return t(key, { name: issue.shim_name ?? "" });
 }
