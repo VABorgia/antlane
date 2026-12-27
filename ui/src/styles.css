@@ -6374,14 +6374,6 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 6px;
 }
 
-.rule-pf-label-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
 .rule-pf-label {
   font-size: 12px;
   font-weight: 600;
@@ -6394,9 +6386,14 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   gap: 8px;
 }
 
-.rule-pf-input-row input {
+.rule-pf-input-row .input {
   flex: 1;
   min-width: 0;
+}
+
+.rule-pf-input-row .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .rule-pf-chips {
@@ -9022,6 +9019,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .shims-target-row .input {
   flex: 1;
   min-width: 0;
+}
+
+.shims-target-row .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .shims-candidate-list {

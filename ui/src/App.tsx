@@ -3899,13 +3899,6 @@ export default function App() {
                 }
                 onSetMihomoMode={(mode) => void handleSetMihomoMode(mode)}
                 onProbeRuleExit={handleProbeRuleExit}
-                onOpenLineage={(query) => {
-                  if (query) {
-                    setPendingLineageFocus({ query, seq: Date.now() });
-                  }
-                  setConnectionsSubTab("lineage");
-                  setPage("connections");
-                }}
                 onNavigate={(targetPage, opts) => {
                   setPage(targetPage);
                   if (opts?.openNewRule) {

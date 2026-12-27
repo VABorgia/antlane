@@ -103,41 +103,41 @@ pub fn is_reserved_shim_name(name: &str) -> bool {
 pub fn normalize_shim_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("垫片命令名称不能为空".to_string());
+        return Err("托管命令名称不能为空".to_string());
     }
     if trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
         return Err(format!(
-            "垫片命令名称 '{trimmed}' 不能包含路径分隔符或盘符"
+            "托管命令名称 '{trimmed}' 不能包含路径分隔符或盘符"
         ));
     }
     if trimmed.contains('.') {
         return Err(format!(
-            "垫片命令名称 '{trimmed}' 不能包含扩展名或点号（请填写命令名，如 claude 而非 claude.exe）"
+            "托管命令名称 '{trimmed}' 不能包含扩展名或点号（请填写命令名，如 claude 而非 claude.exe）"
         ));
     }
     let normalized = trimmed.to_ascii_lowercase();
     if normalized.len() > 64 {
         return Err(format!(
-            "垫片命令名称 '{normalized}' 过长（最多 64 个字符）"
+            "托管命令名称 '{normalized}' 过长（最多 64 个字符）"
         ));
     }
     let mut chars = normalized.chars();
     let Some(first) = chars.next() else {
-        return Err("垫片命令名称不能为空".to_string());
+        return Err("托管命令名称不能为空".to_string());
     };
     if !first.is_ascii_alphanumeric() {
         return Err(format!(
-            "垫片命令名称 '{normalized}' 必须以英文字母或数字开头"
+            "托管命令名称 '{normalized}' 必须以英文字母或数字开头"
         ));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(format!(
-            "垫片命令名称 '{normalized}' 仅支持英文字母、数字、连字符 (-) 和下划线 (_)"
+            "托管命令名称 '{normalized}' 仅支持英文字母、数字、连字符 (-) 和下划线 (_)"
         ));
     }
     if is_reserved_shim_name(&normalized) {
         return Err(format!(
-            "垫片命令名称 '{normalized}' 是系统或 Antlane 保留名称，不允许创建"
+            "托管命令名称 '{normalized}' 是系统或 Antlane 保留名称，不允许创建"
         ));
     }
     Ok(normalized)
@@ -196,20 +196,20 @@ pub fn validate_shim_config(config: &ShimConfig) -> Result<(), String> {
     let normalized = normalize_shim_name(&config.name)?;
     if normalized != config.name {
         return Err(format!(
-            "垫片命令名称 '{}' 必须规范化为小写 '{normalized}'",
+            "托管命令名称 '{}' 必须规范化为小写 '{normalized}'",
             config.name
         ));
     }
     if config.target_command.trim().is_empty() {
         return Err(format!(
-            "垫片 '{normalized}' 的目标命令 (target_command) 不能为空"
+            "托管命令 '{normalized}' 的目标命令 (target_command) 不能为空"
         ));
     }
     let has_mihomo = clean_opt_string(&config.mihomo_target).is_some();
     let has_proxy = clean_opt_string(&config.proxy_selector).is_some();
     if has_mihomo && has_proxy {
         return Err(format!(
-            "垫片 '{normalized}' 不能同时指定 mihomo_target (-t) 与 proxy_selector (-p)"
+            "托管命令 '{normalized}' 不能同时指定 mihomo_target (-t) 与 proxy_selector (-p)"
         ));
     }
     Ok(())
@@ -316,6 +316,16 @@ pub struct ShimDiagnosticIssue {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_position: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

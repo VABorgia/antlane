@@ -160,7 +160,7 @@ pub fn check_and_extend_shim_chain(
     let mut entries = parse_shim_chain(existing);
     if entries.len() >= MAX_SHIM_CHAIN_DEPTH {
         return Err(format!(
-            "检测到垫片递归调用深度超过上限 ({MAX_SHIM_CHAIN_DEPTH})：当前链为 '{existing}'，中止执行 '{stem}' -> '{resolved_target}'"
+            "检测到命令托管递归调用深度超过上限 ({MAX_SHIM_CHAIN_DEPTH})：当前链为 '{existing}'，中止执行 '{stem}' -> '{resolved_target}'"
         ));
     }
     let stem_n = stem.trim().to_ascii_lowercase();
@@ -170,7 +170,7 @@ pub fn check_and_extend_shim_chain(
         .any(|(s, t)| s == &stem_n && t == &target_n)
     {
         return Err(format!(
-            "检测到垫片循环递归：('{stem_n}' -> '{resolved_target}') 已存在于调用链 '{existing}' 中"
+            "检测到命令托管循环递归：('{stem_n}' -> '{resolved_target}') 已存在于调用链 '{existing}' 中"
         ));
     }
     entries.push((stem_n, target_n));
@@ -443,7 +443,7 @@ pub fn set_shims_path_enabled_for_dir(shims_dir: &Path, enabled: bool) -> Result
     if enabled {
         fs::create_dir_all(shims_dir).map_err(|e| {
             format!(
-                "创建垫片目录 '{}' 失败: {e}",
+                "创建命令托管目录 '{}' 失败: {e}",
                 shims_dir.display()
             )
         })?;
@@ -481,15 +481,15 @@ pub fn load_manifest_from(shims_dir: &Path) -> Result<ShimManifest, String> {
         });
     }
     let text = fs::read_to_string(&path)
-        .map_err(|e| format!("读取垫片清单 '{}' 失败: {e}", path.display()))?;
+        .map_err(|e| format!("读取命令托管清单 '{}' 失败: {e}", path.display()))?;
     let manifest: ShimManifest = serde_json::from_str(&text)
-        .map_err(|e| format!("解析垫片清单 '{}' 失败: {e}", path.display()))?;
+        .map_err(|e| format!("解析命令托管清单 '{}' 失败: {e}", path.display()))?;
     Ok(manifest)
 }
 
 pub fn save_manifest_to(shims_dir: &Path, manifest: &ShimManifest) -> Result<(), String> {
     fs::create_dir_all(shims_dir)
-        .map_err(|e| format!("创建垫片目录 '{}' 失败: {e}", shims_dir.display()))?;
+        .map_err(|e| format!("创建命令托管目录 '{}' 失败: {e}", shims_dir.display()))?;
     let target = shim_manifest_path(shims_dir);
     let tmp = shims_dir.join(format!(
         ".shims.json.tmp.{}.{}",
@@ -497,7 +497,7 @@ pub fn save_manifest_to(shims_dir: &Path, manifest: &ShimManifest) -> Result<(),
         now_ms()
     ));
     let json = serde_json::to_string_pretty(manifest)
-        .map_err(|e| format!("序列化垫片清单失败: {e}"))?;
+        .map_err(|e| format!("序列化命令托管清单失败: {e}"))?;
     {
         let mut f = fs::File::create(&tmp)
             .map_err(|e| format!("创建临时清单文件 '{}' 失败: {e}", tmp.display()))?;
@@ -510,7 +510,7 @@ pub fn save_manifest_to(shims_dir: &Path, manifest: &ShimManifest) -> Result<(),
     }
     replace_file_with_retry(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        format!("原子更新垫片清单 '{}' 失败: {e}", target.display())
+        format!("原子更新命令托管清单 '{}' 失败: {e}", target.display())
     })
 }
 
@@ -521,7 +521,7 @@ struct ManifestLockGuard {
 impl ManifestLockGuard {
     fn acquire(shims_dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(shims_dir)
-            .map_err(|e| format!("创建垫片目录 '{}' 失败: {e}", shims_dir.display()))?;
+            .map_err(|e| format!("创建命令托管目录 '{}' 失败: {e}", shims_dir.display()))?;
         let lock_path = shims_dir.join(SHIMS_LOCK_FILE);
         let file = fs::OpenOptions::new()
             .create(true)
@@ -529,7 +529,7 @@ impl ManifestLockGuard {
             .write(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|e| format!("打开垫片锁文件 '{}' 失败: {e}", lock_path.display()))?;
+            .map_err(|e| format!("打开命令托管锁文件 '{}' 失败: {e}", lock_path.display()))?;
 
         use std::os::windows::io::AsRawHandle;
         let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
@@ -546,7 +546,7 @@ impl ManifestLockGuard {
         };
         if ok == 0 {
             return Err(format!(
-                "获取垫片清单排他锁 '{}' 失败: {}",
+                "获取命令托管清单排他锁 '{}' 失败: {}",
                 lock_path.display(),
                 std::io::Error::last_os_error()
             ));
@@ -723,7 +723,7 @@ pub fn locate_cli_source_binary() -> Option<PathBuf> {
 pub fn copy_shim_binary(source: &Path, dest: &Path, source_sha256: Option<&str>) -> Result<bool, String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("创建垫片目录 '{}' 失败: {e}", parent.display()))?;
+            .map_err(|e| format!("创建命令托管目录 '{}' 失败: {e}", parent.display()))?;
     }
     if dest.is_file() {
         if let Some(expected_hash) = source_sha256 {
@@ -757,7 +757,7 @@ pub fn copy_shim_binary(source: &Path, dest: &Path, source_sha256: Option<&str>)
         }
     }
     Err(format!(
-        "复制垫片可执行文件 '{}' -> '{}' 失败: {}",
+        "复制托管可执行文件 '{}' -> '{}' 失败: {}",
         source.display(),
         dest.display(),
         last_err
@@ -1008,7 +1008,7 @@ fn save_shim_in_dir_with_saver(
         .map(PathBuf::from)
         .or_else(locate_cli_source_binary)
         .ok_or_else(|| {
-            "找不到用于生成垫片的 antlane.com（或开发模式下的 antlane-cli.exe）".to_string()
+            "找不到用于生成托管入口的 antlane.com（或开发模式下的 antlane-cli.exe）".to_string()
         })?;
     if !source.is_file() {
         return Err(format!(
@@ -1039,12 +1039,12 @@ fn save_shim_in_dir_with_saver(
                 .find(orig)
                 .map(|s| (s.created_at_ms, s.updated_at_ms))
             else {
-                return Err(format!("未找到要编辑的垫片 '{orig}'"));
+                return Err(format!("未找到要编辑的托管命令 '{orig}'"));
             };
             if let Some(expected_ts) = input.expected_updated_at_ms {
                 if existing_updated_at != expected_ts {
                     return Err(format!(
-                        "垫片 '{orig}' 已被其他进程修改（预期时间戳 {expected_ts}，实际 {existing_updated_at}），请刷新后重试"
+                        "托管命令 '{orig}' 已被其他进程修改（预期时间戳 {expected_ts}，实际 {existing_updated_at}），请刷新后重试"
                     ));
                 }
             }
@@ -1057,7 +1057,7 @@ fn save_shim_in_dir_with_saver(
 
             if orig != &cfg.name {
                 if manifest.find(&cfg.name).is_some() {
-                    return Err(format!("垫片 '{}' 已存在", cfg.name));
+                    return Err(format!("托管命令 '{}' 已存在", cfg.name));
                 }
                 manifest.shims.retain(|s| !s.name.eq_ignore_ascii_case(orig));
                 manifest.shims.push(cfg.clone());
@@ -1070,7 +1070,7 @@ fn save_shim_in_dir_with_saver(
             if let Some(existing) = manifest.find_mut(&cfg.name) {
                 if !input.overwrite {
                     return Err(format!(
-                        "垫片 '{}' 已存在；请改用编辑模式，或在命令行中添加 --force 覆盖",
+                        "托管命令 '{}' 已存在；请改用编辑模式，或在命令行中添加 --force 覆盖",
                         cfg.name
                     ));
                 }
@@ -1120,18 +1120,18 @@ fn save_shim_in_dir_with_saver(
                         if !new_exe_existed {
                             if let Err(ne) = remove_file_with_retry(&new_exe) {
                                 return Err(format!(
-                                    "重命名时清理旧垫片文件 '{}' 失败（可能正被占用）: {e}；已将清单回滚至原配置，但清理新二进制文件 '{}' 失败: {ne}（部分回滚）",
+                                    "重命名时清理旧托管文件 '{}' 失败（可能正被占用）: {e}；已将清单回滚至原配置，但清理新二进制文件 '{}' 失败: {ne}（部分回滚）",
                                     old_exe.display(),
                                     new_exe.display()
                                 ));
                             }
                             return Err(format!(
-                                "重命名时清理旧垫片文件 '{}' 失败（可能正被占用）: {e}；已回滚清单并移除新二进制文件",
+                                "重命名时清理旧托管文件 '{}' 失败（可能正被占用）: {e}；已回滚清单并移除新二进制文件",
                                 old_exe.display()
                             ));
                         }
                         return Err(format!(
-                            "重命名时清理旧垫片文件 '{}' 失败（可能正被占用）: {e}；已回滚清单",
+                            "重命名时清理旧托管文件 '{}' 失败（可能正被占用）: {e}；已回滚清单",
                             old_exe.display()
                         ));
                     }
@@ -1139,7 +1139,7 @@ fn save_shim_in_dir_with_saver(
                         // Do NOT delete new_exe when manifest restore failed, so the committed
                         // manifest referencing new_exe stays usable.
                         return Err(format!(
-                            "重命名时清理旧垫片文件 '{}' 失败 ({e})，且回滚清单失败 ({re})；已保留新二进制文件 '{}' 以维持当前清单可用",
+                            "重命名时清理旧托管文件 '{}' 失败 ({e})，且回滚清单失败 ({re})；已保留新二进制文件 '{}' 以维持当前清单可用",
                             old_exe.display(),
                             new_exe.display()
                         ));
@@ -1162,7 +1162,7 @@ pub fn edit_shim_in_dir(
         .map(PathBuf::from)
         .or_else(locate_cli_source_binary)
         .ok_or_else(|| {
-            "找不到用于生成垫片的 antlane.com（或开发模式下的 antlane-cli.exe）".to_string()
+            "找不到用于生成托管入口的 antlane.com（或开发模式下的 antlane-cli.exe）".to_string()
         })?;
     if !source.is_file() {
         return Err(format!("源 CLI 二进制 '{}' 不存在", source.display()));
@@ -1172,7 +1172,7 @@ pub fn edit_shim_in_dir(
     let _lock = ManifestLockGuard::acquire(shims_dir)?;
     let mut manifest = load_manifest_from(shims_dir)?;
     let Some(existing) = manifest.find(&norm).cloned() else {
-        return Err(format!("未找到垫片 '{norm}'。"));
+        return Err(format!("未找到托管命令 '{norm}'。"));
     };
 
     let mut cfg = existing;
@@ -1250,7 +1250,7 @@ pub fn toggle_shim_in_dir(
     let _lock = ManifestLockGuard::acquire(shims_dir)?;
     let mut manifest = load_manifest_from(shims_dir)?;
     let Some(entry) = manifest.find_mut(&norm) else {
-        return Err(format!("未找到垫片 '{norm}'"));
+        return Err(format!("未找到托管命令 '{norm}'"));
     };
     entry.enabled = enabled;
     entry.updated_at_ms = now_ms();
@@ -1266,7 +1266,7 @@ pub fn delete_shim_in_dir(shims_dir: &Path, name: &str) -> Result<ShimManifest, 
     let before = manifest.shims.len();
     manifest.shims.retain(|s| !s.name.eq_ignore_ascii_case(&norm));
     if manifest.shims.len() == before {
-        return Err(format!("未找到垫片 '{norm}'"));
+        return Err(format!("未找到托管命令 '{norm}'"));
     }
     save_manifest_to(shims_dir, &manifest)?;
     let exe_path = shim_binary_path(shims_dir, &norm);
@@ -1275,12 +1275,12 @@ pub fn delete_shim_in_dir(shims_dir: &Path, name: &str) -> Result<ShimManifest, 
             let rollback_res = save_manifest_to(shims_dir, &prev_manifest);
             if let Err(re) = rollback_res {
                 return Err(format!(
-                    "删除垫片可执行文件 '{}' 失败 ({e})，且回滚清单失败 ({re})",
+                    "删除托管可执行文件 '{}' 失败 ({e})，且回滚清单失败 ({re})",
                     exe_path.display()
                 ));
             }
             return Err(format!(
-                "无法删除垫片可执行文件 '{}'（可能正被占用）: {e}；已回滚清单，请关闭相关进程后重试",
+                "无法删除托管可执行文件 '{}'（可能正被占用）: {e}；已回滚清单，请关闭相关进程后重试",
                 exe_path.display()
             ));
         }
@@ -1454,7 +1454,7 @@ pub fn sync_shims_in_dir(
 
     if !locked_orphans.is_empty() {
         return Err(format!(
-            "已同步有效垫片并记录待清理列表，但以下孤立二进制文件当前被占用: {}",
+            "已同步有效托管命令并记录待清理列表，但以下孤立二进制文件当前被占用: {}",
             locked_orphans.join("; ")
         ));
     }
@@ -1490,16 +1490,26 @@ pub fn build_doctor_report_in_dir(
             severity: ShimIssueSeverity::Warning,
             code: "path_not_enabled".to_string(),
             shim_name: None,
-            message: "垫片目录尚未加入用户 PATH (HKCU\\Environment\\Path)".to_string(),
+            message: "命令托管目录尚未加入用户 PATH (HKCU\\Environment\\Path)".to_string(),
             detail: Some(path_status.shims_dir.clone()),
+            path: Some(path_status.shims_dir.clone()),
+            target_command: None,
+            error: None,
+            path_position: None,
+            locked: None,
         });
     } else if path_status.hkcu_position.is_some_and(|p| p > 0) {
         issues.push(ShimDiagnosticIssue {
             severity: ShimIssueSeverity::Info,
             code: "path_not_first".to_string(),
             shim_name: None,
-            message: "垫片目录不在用户 PATH 最前面，可能被其他用户目录遮蔽".to_string(),
+            message: "命令托管目录不在用户 PATH 最前面，可能被其他用户目录遮蔽".to_string(),
             detail: Some(format!("当前位置索引: {}", path_status.hkcu_position.unwrap())),
+            path: None,
+            target_command: None,
+            error: None,
+            path_position: path_status.hkcu_position,
+            locked: None,
         });
     }
 
@@ -1510,6 +1520,11 @@ pub fn build_doctor_report_in_dir(
             shim_name: None,
             message: "未找到源程序 antlane.com（或开发模式下的 antlane-cli.exe）".to_string(),
             detail: None,
+            path: None,
+            target_command: None,
+            error: None,
+            path_position: None,
+            locked: None,
         });
     }
 
@@ -1525,10 +1540,15 @@ pub fn build_doctor_report_in_dir(
                 code: "system_path_shadow".to_string(),
                 shim_name: Some(shim.name.clone()),
                 message: format!(
-                    "系统 PATH (HKLM) 中存在同名命令 '{}'，在 Windows PATH 解析中会优先于用户垫片目录执行",
+                    "系统 PATH (HKLM) 中存在同名命令 '{}'，在 Windows PATH 解析中会优先于用户托管目录执行",
                     shim.name
                 ),
                 detail: None,
+                path: None,
+                target_command: None,
+                error: None,
+                path_position: None,
+                locked: None,
             });
         }
 
@@ -1539,8 +1559,13 @@ pub fn build_doctor_report_in_dir(
                 severity: ShimIssueSeverity::Error,
                 code: "shim_binary_missing".to_string(),
                 shim_name: Some(shim.name.clone()),
-                message: format!("垫片可执行文件缺失: {}", bin_path.display()),
+                message: format!("托管可执行文件缺失: {}", bin_path.display()),
                 detail: Some("运行 `antlane shim sync` 可重新生成".to_string()),
+                path: Some(bin_path.display().to_string()),
+                target_command: None,
+                error: None,
+                path_position: None,
+                locked: None,
             });
         } else if let Some(ref expected_sha) = source_sha {
             match compute_file_sha256(&bin_path) {
@@ -1551,10 +1576,15 @@ pub fn build_doctor_report_in_dir(
                         code: "shim_binary_outdated".to_string(),
                         shim_name: Some(shim.name.clone()),
                         message: format!(
-                            "垫片 '{}' 的二进制与当前 Antlane CLI 版本不一致，建议同步",
+                            "托管命令 '{}' 的二进制与当前 Antlane CLI 版本不一致，建议同步",
                             shim.name
                         ),
                         detail: Some(format!("actual={} expected={}", &actual_sha[..actual_sha.len().min(12)], &expected_sha[..expected_sha.len().min(12)])),
+                        path: Some(bin_path.display().to_string()),
+                        target_command: None,
+                        error: None,
+                        path_position: None,
+                        locked: None,
                     });
                 }
                 Err(e) => {
@@ -1562,8 +1592,13 @@ pub fn build_doctor_report_in_dir(
                         severity: ShimIssueSeverity::Warning,
                         code: "shim_binary_unreadable".to_string(),
                         shim_name: Some(shim.name.clone()),
-                        message: format!("无法校验垫片 '{}' 的哈希: {e}", shim.name),
+                        message: format!("无法校验托管命令 '{}' 的哈希: {e}", shim.name),
                         detail: None,
+                        path: Some(bin_path.display().to_string()),
+                        target_command: None,
+                        error: Some(e),
+                        path_position: None,
+                        locked: None,
                     });
                 }
                 _ => {}
@@ -1590,10 +1625,15 @@ pub fn build_doctor_report_in_dir(
                     code: "target_missing".to_string(),
                     shim_name: Some(shim.name.clone()),
                     message: format!(
-                        "垫片 '{}' 的目标命令 '{}' 无法解析",
+                        "托管命令 '{}' 的目标命令 '{}' 无法解析",
                         shim.name, shim.target_command
                     ),
                     detail: Some(e.message().to_string()),
+                    path: None,
+                    target_command: Some(shim.target_command.clone()),
+                    error: Some(e.message().to_string()),
+                    path_position: None,
+                    locked: None,
                 });
             }
         }
@@ -1627,10 +1667,15 @@ pub fn build_doctor_report_in_dir(
                         code: "orphan_binary".to_string(),
                         shim_name: stem,
                         message: format!(
-                            "发现未在清单中登记的 Antlane 孤立垫片二进制: {}",
+                            "发现未在清单中登记的 Antlane 孤立托管可执行文件: {}",
                             orphan.display()
                         ),
                         detail: Some("运行 `antlane shim sync` 可尝试清理".to_string()),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: None,
+                        path_position: None,
+                        locked: Some(false),
                     });
                 } else {
                     issues.push(ShimDiagnosticIssue {
@@ -1645,6 +1690,11 @@ pub fn build_doctor_report_in_dir(
                             "`antlane shim sync` 不会自动删除此文件，请手动确认是否保留"
                                 .to_string(),
                         ),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: None,
+                        path_position: None,
+                        locked: Some(false),
                     });
                 }
             }
@@ -1655,12 +1705,17 @@ pub fn build_doctor_report_in_dir(
                         code: "orphan_binary".to_string(),
                         shim_name: stem,
                         message: format!(
-                            "发现待校验清理的孤立垫片二进制（当前被锁定无法读取）: {}",
+                            "发现待校验清理的孤立托管可执行文件（当前被锁定无法读取）: {}",
                             orphan.display()
                         ),
                         detail: Some(format!(
                             "解除占用后运行 `antlane shim sync` 将校验哈希并清理 ({read_err})"
                         )),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: Some(read_err),
+                        path_position: None,
+                        locked: Some(true),
                     });
                 } else {
                     issues.push(ShimDiagnosticIssue {
@@ -1671,7 +1726,12 @@ pub fn build_doctor_report_in_dir(
                             "发现未在清单中登记且当前无法读取的可执行文件: {}",
                             orphan.display()
                         ),
-                        detail: Some(read_err),
+                        detail: Some(read_err.clone()),
+                        path: Some(orphan.display().to_string()),
+                        target_command: None,
+                        error: Some(read_err),
+                        path_position: None,
+                        locked: Some(true),
                     });
                 }
             }
@@ -1758,7 +1818,7 @@ fn execute_self_shim(shims_dir: &Path, stem: &str, user_args: &[OsString]) -> i3
     };
     let Some(cfg) = manifest.find(stem).cloned() else {
         eprintln!(
-            "antlane shim ({stem}): 在 '{}' 中未找到垫片配置",
+            "antlane shim ({stem}): 在 '{}' 中未找到托管命令配置",
             shim_manifest_path(shims_dir).display()
         );
         return 127;
@@ -1857,7 +1917,7 @@ pub fn execute_shim_action(action: ShimAction) -> i32 {
         ShimAction::Edit(opts) => execute_shim_edit(&shims_dir, opts),
         ShimAction::Enable { name } => match toggle_shim_in_dir(&shims_dir, &name, true) {
             Ok(_) => {
-                println!("已启用垫片 '{name}'（通过 Antlane 代理运行）。");
+                println!("已启用托管命令 '{name}'（通过 Antlane 代理运行）。");
                 0
             }
             Err(e) => {
@@ -1867,7 +1927,7 @@ pub fn execute_shim_action(action: ShimAction) -> i32 {
         },
         ShimAction::Disable { name } => match toggle_shim_in_dir(&shims_dir, &name, false) {
             Ok(_) => {
-                println!("已停用垫片 '{name}'（当前处于直通模式，不经过 Antlane）。");
+                println!("已停用托管命令 '{name}'（当前处于直通模式，不经过 Antlane）。");
                 0
             }
             Err(e) => {
@@ -1877,7 +1937,7 @@ pub fn execute_shim_action(action: ShimAction) -> i32 {
         },
         ShimAction::Remove { name } => match delete_shim_in_dir(&shims_dir, &name) {
             Ok(_) => {
-                println!("已移除垫片 '{name}'。");
+                println!("已移除托管命令 '{name}'。");
                 0
             }
             Err(e) => {
@@ -1890,7 +1950,7 @@ pub fn execute_shim_action(action: ShimAction) -> i32 {
         ShimAction::Sync => match sync_shims_in_dir(&shims_dir, None) {
             Ok((manifest, updated)) => {
                 println!(
-                    "已同步垫片目录 '{}'：共 {} 个垫片，更新 {} 个二进制 (CLI v{})。",
+                    "已同步托管目录 '{}'：共 {} 个托管命令，更新 {} 个二进制 (CLI v{})。",
                     shims_dir.display(),
                     manifest.shims.len(),
                     updated,
@@ -1918,7 +1978,7 @@ fn execute_shim_add(shims_dir: &Path, opts: ShimAddOptions) -> i32 {
     let manifest = load_manifest_from(shims_dir).unwrap_or_default();
     if manifest.find(&norm).is_some() && !opts.force {
         eprintln!(
-            "antlane shim add: 垫片 '{norm}' 已存在（使用 `antlane shim edit {norm}` 修改或添加 --force 覆盖）。"
+            "antlane shim add: 托管命令 '{norm}' 已存在（使用 `antlane shim edit {norm}` 修改或添加 --force 覆盖）。"
         );
         return 1;
     }
@@ -1955,7 +2015,7 @@ fn execute_shim_add(shims_dir: &Path, opts: ShimAddOptions) -> i32 {
         Ok(m) => {
             let saved = m.find(&norm).expect("just saved");
             println!(
-                "已创建垫片 '{}' -> '{}' ({})",
+                "已创建托管命令 '{}' -> '{}' ({})",
                 saved.name,
                 saved.target_command,
                 shim_binary_path(shims_dir, &saved.name).display()
@@ -1963,7 +2023,7 @@ fn execute_shim_add(shims_dir: &Path, opts: ShimAddOptions) -> i32 {
             let path_status = compute_path_status(shims_dir, &m);
             if !path_status.hkcu_enabled {
                 eprintln!(
-                    "提示：垫片目录尚未加入用户 PATH，运行 `antlane shim path enable` 后即可直接调用 '{norm}'。"
+                    "提示：命令托管目录尚未加入用户 PATH，运行 `antlane shim path enable` 并重新打开终端后即可直接调用 '{norm}'。"
                 );
             }
             if path_status
@@ -1972,7 +2032,7 @@ fn execute_shim_add(shims_dir: &Path, opts: ShimAddOptions) -> i32 {
                 .any(|s| s == &norm)
             {
                 eprintln!(
-                    "警告：系统 PATH (HKLM) 中存在同名命令 '{norm}'，可能会遮蔽此用户垫片。"
+                    "警告：系统 PATH (HKLM) 中存在同名命令 '{norm}'，可能会遮蔽此用户托管入口。"
                 );
             }
             0
@@ -1987,7 +2047,7 @@ fn execute_shim_add(shims_dir: &Path, opts: ShimAddOptions) -> i32 {
 fn execute_shim_edit(shims_dir: &Path, opts: ShimEditOptions) -> i32 {
     match edit_shim_in_dir(shims_dir, &opts, None) {
         Ok(_) => {
-            println!("已更新垫片 '{}'。", opts.name.trim().to_ascii_lowercase());
+            println!("已更新托管命令 '{}'。", opts.name.trim().to_ascii_lowercase());
             0
         }
         Err(e) => {
@@ -2019,14 +2079,14 @@ fn execute_shim_list(shims_dir: &Path, json: bool) -> i32 {
     }
     if manifest.shims.is_empty() {
         println!(
-            "当前没有已配置的 CLI 垫片（目录: {}）。\n使用 `antlane shim add <命令名>` 创建。",
+            "当前没有已配置的 CLI 命令托管（目录: {}）。\n使用 `antlane shim add <命令名>` 创建。",
             shims_dir.display()
         );
         return 0;
     }
     let path_status = compute_path_status(shims_dir, &manifest);
     println!(
-        "CLI 垫片列表（共 {} 个，目录: {}，用户 PATH: {}）:",
+        "CLI 命令托管列表（共 {} 个，目录: {}，用户 PATH: {}）:",
         manifest.shims.len(),
         shims_dir.display(),
         if path_status.hkcu_enabled {
@@ -2087,7 +2147,7 @@ fn execute_shim_path(shims_dir: &Path, action: ShimPathSubAction) -> i32 {
         ShimPathSubAction::Status => {
             let manifest = load_manifest_from(shims_dir).unwrap_or_default();
             let status = compute_path_status(shims_dir, &manifest);
-            println!("垫片目录: {}", status.shims_dir);
+            println!("托管目录: {}", status.shims_dir);
             println!(
                 "目录存在: {}",
                 if status.shims_dir_exists { "是" } else { "否" }
@@ -2113,7 +2173,7 @@ fn execute_shim_path(shims_dir: &Path, action: ShimPathSubAction) -> i32 {
             );
             if !status.shadowed_by_system_path_shims.is_empty() {
                 println!(
-                    "被系统 PATH 遮蔽的垫片: {}",
+                    "被系统 PATH 遮蔽的托管命令: {}",
                     status.shadowed_by_system_path_shims.join(", ")
                 );
             }
@@ -2168,8 +2228,8 @@ fn execute_shim_doctor(shims_dir: &Path, json: bool) -> i32 {
             }
         }
     }
-    println!("Antlane CLI 垫片体检报告");
-    println!("  垫片目录:     {}", report.shims_dir);
+    println!("Antlane CLI 命令托管体检报告");
+    println!("  托管目录:     {}", report.shims_dir);
     println!(
         "  源 CLI 程序:  {}",
         report.cli_source_path.as_deref().unwrap_or("(未找到)")

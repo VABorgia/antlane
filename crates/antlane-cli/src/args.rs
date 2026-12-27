@@ -570,7 +570,7 @@ pub fn parse_shim_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
         "enable" | "disable" | "remove" | "rm" | "delete" => {
             let Some(name_os) = args.get(1) else {
                 return Err(ParseError(format!(
-                    "缺少垫片名称。用法: `antlane shim {sub} <名称>`"
+                    "缺少托管命令名称。用法: `antlane shim {sub} <名称>`"
                 )));
             };
             if matches!(name_os.to_str(), Some("-h" | "--help")) {
@@ -578,12 +578,12 @@ pub fn parse_shim_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
             }
             if args.len() > 2 {
                 return Err(ParseError(format!(
-                    "`antlane shim {sub}` 只接受单个垫片名称。"
+                    "`antlane shim {sub}` 只接受单个托管命令名称。"
                 )));
             }
             let name = name_os
                 .to_str()
-                .ok_or_else(|| ParseError("垫片名称包含无效字符".to_string()))?
+                .ok_or_else(|| ParseError("托管命令名称包含无效字符".to_string()))?
                 .to_string();
             match sub {
                 "enable" => Ok(ShimAction::Enable { name }),
@@ -602,7 +602,7 @@ pub fn parse_shim_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
 fn parse_shim_add_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
     if args.is_empty() {
         return Err(ParseError(
-            "缺少垫片名称。用法: `antlane shim add <名称> [选项]`".to_string(),
+            "缺少托管命令名称。用法: `antlane shim add <名称> [选项]`".to_string(),
         ));
     }
     let mut name: Option<String> = None;
@@ -621,7 +621,7 @@ fn parse_shim_add_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
     let mut i = 0usize;
     while i < args.len() {
         let Some(s) = args[i].to_str() else {
-            return Err(ParseError("垫片参数包含无效字符".to_string()));
+            return Err(ParseError("托管命令参数包含无效字符".to_string()));
         };
         if s == "-h" || s == "--help" {
             return Ok(ShimAction::Help);
@@ -670,7 +670,7 @@ fn parse_shim_add_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
 
     let Some(name) = name else {
         return Err(ParseError(
-            "缺少垫片名称。用法: `antlane shim add <名称> [选项]`".to_string(),
+            "缺少托管命令名称。用法: `antlane shim add <名称> [选项]`".to_string(),
         ));
     };
     if target.is_some() && proxy.is_some() {
@@ -695,7 +695,7 @@ fn parse_shim_add_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
 fn parse_shim_edit_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
     if args.is_empty() {
         return Err(ParseError(
-            "缺少垫片名称。用法: `antlane shim edit <名称> [选项]`".to_string(),
+            "缺少托管命令名称。用法: `antlane shim edit <名称> [选项]`".to_string(),
         ));
     }
     let mut name: Option<String> = None;
@@ -715,7 +715,7 @@ fn parse_shim_edit_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
     let mut i = 0usize;
     while i < args.len() {
         let Some(s) = args[i].to_str() else {
-            return Err(ParseError("垫片参数包含无效字符".to_string()));
+            return Err(ParseError("托管命令参数包含无效字符".to_string()));
         };
         if s == "-h" || s == "--help" {
             return Ok(ShimAction::Help);
@@ -774,7 +774,7 @@ fn parse_shim_edit_args(args: &[OsString]) -> Result<ShimAction, ParseError> {
 
     let Some(name) = name else {
         return Err(ParseError(
-            "缺少垫片名称。用法: `antlane shim edit <名称> [选项]`".to_string(),
+            "缺少托管命令名称。用法: `antlane shim edit <名称> [选项]`".to_string(),
         ));
     };
     if target.is_some() && proxy.is_some() {
@@ -1020,7 +1020,7 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
   antlane                            启动 Antlane 桌面端界面
   antlane run [选项] [--] <命令> [命令参数...]
                                      通过 Antlane 代理通道无感运行目标程序及其子进程
-  antlane shim <子命令>              管理透明 CLI 命令垫片（免输入 `antlane run`）
+  antlane shim <子命令>              管理透明 CLI 命令托管（免输入 `antlane run`）
   antlane preset list                列出所有配置方案及当前激活状态
   antlane preset use <名称或UUID>     切换当前激活的配置方案
   antlane inbound list [--json]      列出所有入站监听（含主 Mixed、WSL 2 与自定义监听）
@@ -1050,18 +1050,18 @@ Antlane CLI v{version} — Windows 透明分应用代理命令行启动器
 
 pub fn shim_help_text() -> &'static str {
     "\
-antlane shim — 管理透明 CLI 命令垫片（普通用户与管理员均可使用）
+antlane shim — 管理透明 CLI 命令托管（普通用户与管理员均可使用）
 
 用法:
-  antlane shim add <名称> [选项]        创建垫片并生成 <名称>.exe
-  antlane shim edit <名称> [选项]       修改已有垫片配置
-  antlane shim enable <名称>            启用垫片（通过 Antlane 代理运行）
-  antlane shim disable <名称>           停用垫片（直通模式，不经过 Antlane）
-  antlane shim remove <名称>            移除垫片及其二进制文件
-  antlane shim list [--json]            列出所有已配置的垫片
+  antlane shim add <名称> [选项]        创建托管命令并生成 <名称>.exe
+  antlane shim edit <名称> [选项]       修改已有托管命令配置
+  antlane shim enable <名称>            启用托管命令（通过 Antlane 代理运行）
+  antlane shim disable <名称>           停用托管命令（直通模式，不经过 Antlane）
+  antlane shim remove <名称>            移除托管命令及其二进制文件
+  antlane shim list [--json]            列出所有已配置的托管命令
   antlane shim path [status|enable|disable]
                                         管理用户 PATH (HKCU\\Environment\\Path)
-  antlane shim sync                     将所有垫片二进制同步到当前 Antlane CLI 版本
+  antlane shim sync                     将所有托管命令二进制同步到当前 Antlane CLI 版本
   antlane shim doctor [--json]          检查 PATH、系统遮蔽、目标命令与哈希一致性
 
 add / edit 常用选项:
@@ -1076,7 +1076,7 @@ add / edit 常用选项:
       --bypass-lan                      放行局域网白名单直连
   -C, --cwd <DIR>                       指定默认工作目录
       --extra-arg <ARG>                 附加前置参数（可重复传入）
-      --force                           （add）覆盖已存在的同名垫片"
+      --force                           （add）覆盖已存在的同名托管命令"
 }
 
 pub fn inbound_help_text() -> &'static str {

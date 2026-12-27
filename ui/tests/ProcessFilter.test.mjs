@@ -241,3 +241,37 @@ test("computeEffectiveProcessFilter merges pending uncommitted input text live",
   assert.equal(dedup.hasBothCategories, false);
   assert.equal(dedup.isActive, true);
 });
+
+test("process filter inputs use standard .input styling and keep action buttons inline at matched height", () => {
+  const rulesPage = fs.readFileSync(
+    path.resolve(import.meta.dirname, "..", "src/pages/RulesPage.tsx"),
+    "utf8",
+  );
+  const rows = [];
+  let cursor = 0;
+  while (true) {
+    const start = rulesPage.indexOf('<div className="rule-pf-input-row">', cursor);
+    if (start < 0) break;
+    const end = rulesPage.indexOf("</div>", start);
+    assert.ok(end > start);
+    rows.push(rulesPage.slice(start, end));
+    cursor = end;
+  }
+  assert.equal(rows.length, 2, "expected cmdline and CWD .rule-pf-input-row blocks");
+  for (const row of rows) {
+    assert.match(row, /className="input mono"/);
+    assert.doesNotMatch(row, /<Button[^>]*size="sm"/);
+  }
+  assert.match(rows[0], /t\("rules\.pfCmdAdd"\)/);
+  assert.match(rows[0], /t\("rules\.pfCmdPickBtn"\)/);
+  assert.match(rows[1], /t\("rules\.pfCmdAdd"\)/);
+  assert.match(rows[1], /t\("rules\.pfCwdBrowse"\)/);
+
+  const css = fs.readFileSync(
+    path.resolve(import.meta.dirname, "..", "src/styles.css"),
+    "utf8",
+  );
+  assert.doesNotMatch(css, /\.rule-pf-label-row\b/);
+  assert.match(css, /\.rule-pf-input-row\s+\.input\s*\{[^}]*flex:\s*1;[^}]*min-width:\s*0;/);
+  assert.match(css, /\.rule-pf-input-row\s+\.btn\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/);
+});

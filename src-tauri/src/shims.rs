@@ -8,7 +8,7 @@ use antlane_common::{
 pub async fn get_shims_snapshot() -> Result<ShimSnapshot, String> {
     tokio::task::spawn_blocking(shim::get_shims_snapshot)
         .await
-        .map_err(|e| format!("读取垫片状态失败: {e}"))?
+        .map_err(|e| format!("读取命令托管状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -19,7 +19,7 @@ pub async fn save_shim(input: ShimSaveInput) -> Result<ShimSnapshot, String> {
         shim::get_shims_snapshot()
     })
     .await
-    .map_err(|e| format!("保存垫片失败: {e}"))?
+    .map_err(|e| format!("保存命令托管失败: {e}"))?
 }
 
 #[tauri::command]
@@ -30,7 +30,7 @@ pub async fn toggle_shim(name: String, enabled: bool) -> Result<ShimSnapshot, St
         shim::get_shims_snapshot()
     })
     .await
-    .map_err(|e| format!("切换垫片状态失败: {e}"))?
+    .map_err(|e| format!("切换命令托管状态失败: {e}"))?
 }
 
 #[tauri::command]
@@ -41,7 +41,7 @@ pub async fn delete_shim(name: String) -> Result<ShimSnapshot, String> {
         shim::get_shims_snapshot()
     })
     .await
-    .map_err(|e| format!("删除垫片失败: {e}"))?
+    .map_err(|e| format!("删除命令托管失败: {e}"))?
 }
 
 #[tauri::command]
@@ -58,7 +58,7 @@ pub async fn sync_shims() -> Result<(ShimManifest, usize), String> {
         shim::sync_shims_in_dir(&dir, None)
     })
     .await
-    .map_err(|e| format!("同步垫片失败: {e}"))?
+    .map_err(|e| format!("同步命令托管失败: {e}"))?
 }
 
 #[tauri::command]
@@ -68,7 +68,7 @@ pub async fn run_shims_doctor() -> Result<ShimDoctorReport, String> {
         shim::run_doctor(&dir)
     })
     .await
-    .map_err(|e| format!("运行垫片体检失败: {e}"))?
+    .map_err(|e| format!("运行命令托管体检失败: {e}"))?
 }
 
 #[tauri::command]
