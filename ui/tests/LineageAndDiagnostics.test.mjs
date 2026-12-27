@@ -1020,4 +1020,101 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
       );
     }
   });
+
+  it("uses managed-command terminology, HK/MO/TW zh-TW phrasing, and matching placeholders for wave A-C keys", async () => {
+    const outFile = path.join(tmpDir, "i18n.cjs");
+    const i18nSrc = fs.readFileSync(path.join(uiRoot, "src/i18n.ts"), "utf8");
+    await esbuild.build({
+      stdin: {
+        contents: `${i18nSrc}\nexport { dictionaries };\n`,
+        resolveDir: path.join(uiRoot, "src"),
+        loader: "ts",
+      },
+      bundle: true,
+      format: "cjs",
+      platform: "node",
+      outfile: outFile,
+    });
+    const { dictionaries: translations } = require(outFile);
+    const zhCN = translations["zh-CN"];
+    const zhTW = translations["zh-TW"];
+    const en = translations.en;
+    const ru = translations.ru;
+
+    // 1. No literal "垫片"/"墊片" anywhere in zh-CN or zh-TW UI translations
+    for (const [k, v] of Object.entries(zhCN)) {
+      assert.ok(!v.includes("垫片"), `zh-CN["${k}"] still contains "垫片": ${v}`);
+    }
+    for (const [k, v] of Object.entries(zhTW)) {
+      assert.ok(!v.includes("墊片"), `zh-TW["${k}"] still contains "墊片": ${v}`);
+    }
+
+    // 2. No literal backticks in shims.headerSubtitle across locales
+    for (const [loc, dict] of Object.entries(translations)) {
+      assert.ok(
+        !dict["shims.headerSubtitle"].includes("`"),
+        `${loc} shims.headerSubtitle should not contain literal backticks`,
+      );
+    }
+
+    // 3. Collect all wave A/B/C keys and verify zh-TW terminology + placeholder parity
+    const waveKeyPrefixes = ["shims.", "rules.pf", "rules.procPicker", "conn.diag.", "conn.quick.", "lineage."];
+    const waveExactKeys = new Set([
+      "rules.tabShims",
+      "rules.cliSharedRuntimeFilterBtn",
+      "conn.subTabsAria",
+      "conn.tab.logs",
+      "conn.tab.lineage",
+      "conn.detailRootPath",
+      "conn.detailInheritanceSource",
+      "conn.detailShim",
+      "conn.detailSplitLane",
+      "dash.openLineageBtn",
+      "mihomoProxies.loadingTitle",
+      "mihomoProxies.loadingDesc",
+    ]);
+    const bannedZhTW = [
+      /(?<!處理)程序血緣/,
+      "受控程序",
+      "父程序路徑",
+      "後台服務",
+      "去敏",
+      "策略組",
+      "二進位檔",
+      "體檢",
+      "配置方案",
+      "回退",
+      "過濾",
+      "單條",
+      "告警",
+      "已退出",
+    ];
+    const extractPlaceholders = (s) =>
+      [...new Set((s.match(/\{[a-zA-Z0-9_]+\}/g) ?? []))].sort().join(",");
+
+    for (const key of Object.keys(zhCN)) {
+      const isWave =
+        waveExactKeys.has(key) || waveKeyPrefixes.some((p) => key.startsWith(p));
+      if (!isWave) continue;
+      for (const bad of bannedZhTW) {
+        const hit = bad instanceof RegExp ? bad.test(zhTW[key]) : zhTW[key].includes(bad);
+        assert.ok(
+          !hit,
+          `zh-TW["${key}"] should avoid "${bad}": ${zhTW[key]}`,
+        );
+      }
+      const expected = extractPlaceholders(zhCN[key]);
+      for (const [loc, dict] of [
+        ["zh-TW", zhTW],
+        ["en", en],
+        ["ru", ru],
+      ]) {
+        assert.equal(
+          extractPlaceholders(dict[key]),
+          expected,
+          `placeholder mismatch for "${key}" in ${loc}`,
+        );
+      }
+    }
+  });
 });
