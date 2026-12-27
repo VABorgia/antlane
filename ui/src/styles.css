@@ -8108,6 +8108,41 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   font-weight: 500;
 }
 
+.lane-card-row dd.is-ok {
+  color: var(--accent);
+}
+
+.lane-card-row dd.is-warn {
+  color: var(--warn);
+}
+
+.lane-card-row dd.is-bad {
+  color: var(--danger);
+}
+
+.rule-probe-card {
+  --lane-c: var(--accent);
+  z-index: 3000;
+  min-width: 232px;
+  max-width: min(300px, calc(100vw - 16px));
+}
+
+.rule-probe-card.is-ok {
+  --lane-c: var(--accent);
+}
+
+.rule-probe-card.is-warn {
+  --lane-c: var(--warn);
+}
+
+.rule-probe-card.is-bad {
+  --lane-c: var(--danger);
+}
+
+.rule-probe-card .lane-card-row dd {
+  font-variant-numeric: tabular-nums;
+}
+
 /* Exit IP & AI probes */
 .dash-exit-actions {
   display: flex;
@@ -8650,6 +8685,12 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 1;
+  cursor: default;
+}
+
+.rule-exit-capsule:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .rule-exit-flag {

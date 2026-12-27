@@ -1,9 +1,12 @@
+import type { TranslationKey } from "./i18n";
 import {
   TRAFFIC_OTHER_DOMAINS_KEY,
   TRAFFIC_UNRESOLVED_DOMAIN_KEY,
   type AppRule,
   type ExitDriftMode,
   type ExitGuardAction,
+  type ExitIpInfo,
+  type Locale,
   type RuleExitGuardConfig,
   type RuleExitGuardPhase,
   type RuleExitGuardStatus,
@@ -322,4 +325,294 @@ export function canAddTrafficDomainToSplitLane(opts: {
 export function buildSplitLaneDraftNameForDomain(domain: string): string {
   const cleaned = domain.trim().replace(/^\+\./, "").replace(/^\*\./, "");
   return cleaned.length > 48 ? cleaned.slice(0, 48) : cleaned;
+}
+
+export const EXIT_PROBE_AI_SERVICE_LABELS: Record<string, string> = {
+  chatgpt: "ChatGPT",
+  claude: "Claude",
+  gemini: "Gemini",
+};
+
+export interface RuleExitProbeCardRow {
+  key: string;
+  label: string;
+  value: string;
+  tone?: "ok" | "warn" | "bad" | "muted";
+  mono?: boolean;
+}
+
+export interface RuleExitProbeCardModel {
+  flag: string;
+  title: string;
+  dotTone: "ok" | "warn" | "bad";
+  rows: RuleExitProbeCardRow[];
+}
+
+export function formatLocalizedCountryName(
+  countryCode: string | null | undefined,
+  locale: Locale,
+  fallbackCountry?: string | null,
+): string {
+  const upper = (countryCode ?? "").trim().toUpperCase();
+  if (upper) {
+    try {
+      const displayNames = new Intl.DisplayNames([locale], { type: "region" });
+      const localized = displayNames.of(upper);
+      if (localized && localized !== upper) {
+        return `${localized} (${upper})`;
+      }
+    } catch {
+      // ignore Intl errors on unsupported platforms
+    }
+    const fallback = (fallbackCountry ?? "").trim();
+    if (fallback && fallback.toUpperCase() !== upper) {
+      return `${fallback} (${upper})`;
+    }
+    return upper;
+  }
+  return (fallbackCountry ?? "").trim();
+}
+
+function formatAiServiceLabel(service: string): string {
+  const key = service.trim().toLowerCase();
+  if (EXIT_PROBE_AI_SERVICE_LABELS[key]) {
+    return EXIT_PROBE_AI_SERVICE_LABELS[key];
+  }
+  if (!key) return service;
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+export function buildRuleExitProbeCardModel(
+  probe: ExitIpInfo,
+  locale: Locale,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): RuleExitProbeCardModel {
+  const flag = countryCodeToFlagEmoji(probe.country_code);
+  const rows: RuleExitProbeCardRow[] = [];
+
+  if (probe.ip) {
+    rows.push({
+      key: "ip",
+      label: t("exitGuard.probeRowIp"),
+      value: probe.ip,
+      mono: true,
+    });
+  }
+
+  const countryName = formatLocalizedCountryName(
+    probe.country_code,
+    locale,
+    probe.country,
+  );
+  const city = (probe.city ?? "").trim();
+  const includeCity =
+    Boolean(city) &&
+    city.toLowerCase() !== (probe.country ?? "").trim().toLowerCase() &&
+    !countryName.toLowerCase().includes(city.toLowerCase());
+  const countryWithFlag = [flag, countryName].filter(Boolean).join(" ");
+  const locationValue = [countryWithFlag, includeCity ? city : ""]
+    .filter(Boolean)
+    .join(" · ");
+  if (locationValue) {
+    rows.push({
+      key: "location",
+      label: t("exitGuard.probeRowLocation"),
+      value: locationValue,
+    });
+  }
+
+  let hasBad = false;
+  let hasWarn = false;
+
+  if (typeof probe.risk_score === "number" && Number.isFinite(probe.risk_score)) {
+    const clamped = Math.max(0, Math.min(100, Math.round(probe.risk_score)));
+    const riskKey: TranslationKey =
+      clamped <= 25
+        ? "dash.exitRiskLow"
+        : clamped <= 60
+          ? "dash.exitRiskMid"
+          : "dash.exitRiskHigh";
+    const tone: "ok" | "warn" | "bad" =
+      clamped <= 25 ? "ok" : clamped <= 60 ? "warn" : "bad";
+    if (tone === "bad") hasBad = true;
+    else if (tone === "warn") hasWarn = true;
+    rows.push({
+      key: "risk",
+      label: t("exitGuard.probeRowRisk"),
+      value: t(riskKey, { score: clamped }),
+      tone,
+    });
+  }
+
+  if (probe.network_type) {
+    let netLabel: string | null = null;
+    let netTone: "ok" | "warn" | undefined;
+    if (probe.network_type === "residential") {
+      netLabel = t("dash.exitTypeResidential");
+      netTone = "ok";
+    } else if (probe.network_type === "mobile") {
+      netLabel = t("dash.exitTypeMobile");
+      netTone = "ok";
+    } else if (probe.network_type === "datacenter") {
+      netLabel = t("dash.exitTypeDatacenter");
+      netTone = "warn";
+    }
+    if (netLabel) {
+      rows.push({
+        key: "network",
+        label: t("exitGuard.probeRowNetType"),
+        value: netLabel,
+        tone: netTone,
+      });
+    }
+  }
+
+  const ispBase = (probe.isp || probe.organization || "").trim();
+  if (ispBase) {
+    const asnText =
+      typeof probe.asn === "number" &&
+      probe.asn > 0 &&
+      !ispBase.toUpperCase().includes(`AS${probe.asn}`)
+        ? `AS${probe.asn}`
+        : "";
+    rows.push({
+      key: "isp",
+      label: t("exitGuard.probeRowIsp"),
+      value: asnText ? `${ispBase} · ${asnText}` : ispBase,
+    });
+  }
+
+  const aiProbes = probe.ai_probes ?? [];
+  if (aiProbes.length > 0) {
+    const seen = new Set<string>();
+    const ordered: typeof aiProbes = [];
+    for (const svc of EXIT_GUARD_AI_SERVICES) {
+      const found = aiProbes.find((p) => p.service.toLowerCase() === svc);
+      if (found) {
+        seen.add(svc);
+        ordered.push(found);
+      }
+    }
+    for (const item of aiProbes) {
+      const k = item.service.toLowerCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        ordered.push(item);
+      }
+    }
+    for (const item of ordered) {
+      let statusText: string;
+      let tone: "ok" | "warn" | "bad" | "muted";
+      if (item.status === "available") {
+        statusText = t("dash.aiProbeAvailable");
+        tone = "ok";
+      } else if (item.status === "restricted") {
+        statusText = t("dash.aiProbeRestricted");
+        tone = "bad";
+        hasBad = true;
+      } else if (item.status === "error") {
+        statusText = t("dash.aiProbeError");
+        tone = "warn";
+        hasWarn = true;
+      } else {
+        statusText = t("dash.aiProbeUnknown");
+        tone = "muted";
+        hasWarn = true;
+      }
+      if (item.region_inferred) {
+        statusText = `${statusText}${t("exitGuard.probeStatusInferredSuffix")}`;
+      }
+      rows.push({
+        key: `ai-${item.service.toLowerCase()}`,
+        label: formatAiServiceLabel(item.service),
+        value: statusText,
+        tone,
+      });
+    }
+  }
+
+  if (typeof probe.latency_ms === "number" && probe.latency_ms > 0) {
+    rows.push({
+      key: "latency",
+      label: t("exitGuard.probeRowLatency"),
+      value: `${Math.round(probe.latency_ms)} ms`,
+      tone: "muted",
+      mono: true,
+    });
+  }
+
+  const dotTone: "ok" | "warn" | "bad" = hasBad
+    ? "bad"
+    : hasWarn
+      ? "warn"
+      : "ok";
+
+  return {
+    flag,
+    title: t("exitGuard.probeCardTitle"),
+    dotTone,
+    rows,
+  };
+}
+
+export interface ProbeCardPositionInput {
+  anchorRect: {
+    left: number;
+    top: number;
+    bottom: number;
+    width: number;
+    height: number;
+  };
+  cardWidth: number;
+  cardHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  safeTop: number;
+  gap?: number;
+  margin?: number;
+}
+
+export interface ProbeCardPosition {
+  left: number;
+  top: number;
+  width: number;
+  placement: "bottom" | "top";
+}
+
+function clampProbeCoord(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+export function computeProbeCardPosition(
+  input: ProbeCardPositionInput,
+): ProbeCardPosition {
+  const { anchorRect, cardWidth, cardHeight, viewportWidth, viewportHeight, safeTop } =
+    input;
+  const gap = input.gap ?? 6;
+  const margin = input.margin ?? 8;
+  const maxAllowed = Math.max(0, viewportWidth - margin * 2);
+  const desired = Math.min(Math.max(cardWidth || 260, 232), 300);
+  const width = Math.round(Math.min(desired, maxAllowed));
+  const maxBottom = viewportHeight - margin;
+  const spaceBelow = maxBottom - (anchorRect.bottom + gap);
+  const spaceAbove = anchorRect.top - gap - safeTop;
+
+  const placement: "bottom" | "top" =
+    spaceBelow >= cardHeight || spaceBelow >= spaceAbove ? "bottom" : "top";
+  const rawTop =
+    placement === "bottom"
+      ? anchorRect.bottom + gap
+      : anchorRect.top - gap - cardHeight;
+  const top = Math.round(
+    clampProbeCoord(rawTop, safeTop, Math.max(safeTop, maxBottom - cardHeight)),
+  );
+  const left = Math.round(
+    clampProbeCoord(
+      anchorRect.left,
+      margin,
+      Math.max(margin, viewportWidth - width - margin),
+    ),
+  );
+
+  return { left, top, width, placement };
 }
