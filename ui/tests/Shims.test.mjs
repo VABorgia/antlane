@@ -402,4 +402,24 @@ describe("Shims UI conventions", () => {
     assert.ok(!panel.includes("{issue.message}"));
     assert.ok(!panel.includes("{issue.detail}"));
   });
+
+  it("wraps both delete and doctor modals with modal-body padding", () => {
+    const panel = fs.readFileSync(
+      path.join(uiRoot, "src/components/ShimsTabPanel.tsx"),
+      "utf8",
+    );
+    const modalTags = panel.match(/<Modal\b[\s\S]*?>/g) ?? [];
+    assert.equal(modalTags.length, 2, `Expected 2 Modal tags in ShimsTabPanel.tsx, found ${modalTags.length}`);
+    for (const tag of modalTags) {
+      assert.match(
+        tag,
+        /bodyClassName="modal-body"/,
+        `Expected Modal to pass bodyClassName="modal-body": ${tag}`,
+      );
+    }
+    assert.ok(panel.includes("shims-doctor-meta-row"));
+    assert.ok(panel.includes("shims.doctorSeverity.error"));
+    assert.ok(panel.includes("shims.doctorSeverity.warning"));
+    assert.ok(panel.includes("shims.doctorSeverity.info"));
+  });
 });

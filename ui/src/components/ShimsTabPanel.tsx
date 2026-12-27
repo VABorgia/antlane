@@ -899,6 +899,8 @@ export function ShimsTabPanel({
       <Modal
         open={deleteTarget !== null}
         title={t("shims.deleteModalTitle")}
+        size="sm"
+        bodyClassName="modal-body"
         onClose={() => {
           if (!deleting) setDeleteTarget(null);
         }}
@@ -922,6 +924,7 @@ export function ShimsTabPanel({
       <Modal
         open={doctorModalReport !== null}
         title={t("shims.doctorModalTitle")}
+        bodyClassName="modal-body"
         onClose={() => setDoctorModalReport(null)}
         footer={
           <Button variant="primary" onClick={() => setDoctorModalReport(null)}>
@@ -932,14 +935,14 @@ export function ShimsTabPanel({
         {doctorModalReport && (
           <div className="shims-doctor-body">
             <div className="shims-doctor-meta">
-              <div>
-                <span className="shims-doctor-label">{t("shims.doctorSourceLabel")}: </span>
-                <span className="mono">
+              <div className="shims-doctor-meta-row">
+                <span className="shims-doctor-label">{t("shims.doctorSourceLabel")}</span>
+                <span className="shims-doctor-meta-value mono">
                   {doctorModalReport.cli_source_path ?? t("shims.doctorSourceMissing")}
                 </span>
               </div>
-              <div>
-                <span className="shims-doctor-label">{t("shims.doctorStatusLabel")}: </span>
+              <div className="shims-doctor-meta-row">
+                <span className="shims-doctor-label">{t("shims.doctorStatusLabel")}</span>
                 <Badge tone={doctorModalReport.healthy ? "accent" : "warn"}>
                   {doctorModalReport.healthy
                     ? t("shims.doctorHealthy")
@@ -956,6 +959,12 @@ export function ShimsTabPanel({
               <div className="shims-doctor-issues">
                 {doctorModalReport.issues.map((issue, idx) => {
                   const formatted = formatShimDoctorIssue(issue, t);
+                  const severityKey =
+                    issue.severity === "error"
+                      ? "shims.doctorSeverity.error"
+                      : issue.severity === "warning"
+                        ? "shims.doctorSeverity.warning"
+                        : "shims.doctorSeverity.info";
                   return (
                     <div key={`${issue.code}-${idx}`} className="shims-doctor-issue">
                       <Badge
@@ -967,7 +976,7 @@ export function ShimsTabPanel({
                               : "info"
                         }
                       >
-                        {issue.severity.toUpperCase()}
+                        {t(severityKey)}
                       </Badge>
                       <div className="shims-doctor-issue-text">
                         <div className="shims-doctor-issue-msg">

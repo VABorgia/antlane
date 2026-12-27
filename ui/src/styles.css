@@ -9199,15 +9199,30 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .shims-doctor-meta {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 12px 14px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--pane-bg);
   font-size: 12.5px;
 }
 
+.shims-doctor-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.shims-doctor-meta-value {
+  min-width: 0;
+  color: var(--text);
+  word-break: break-all;
+}
+
 .shims-doctor-label {
+  flex-shrink: 0;
   color: var(--muted);
 }
 
@@ -9215,7 +9230,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: 8px;
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
@@ -9233,10 +9248,14 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--card-bg);
+}
+
+.shims-doctor-issue .badge {
+  flex-shrink: 0;
 }
 
 .shims-doctor-issue-text {
