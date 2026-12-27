@@ -1008,7 +1008,6 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
       "lineage.src.shim",
       "lineage.src.cli",
       "lineage.src.parent",
-      "dash.openLineageBtn",
     ];
     for (const key of requiredKeys) {
       const escaped = key.replace(/\./g, "\\.");
@@ -1077,7 +1076,6 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
       "conn.detailInheritanceSource",
       "conn.detailShim",
       "conn.detailSplitLane",
-      "dash.openLineageBtn",
       "mihomoProxies.loadingTitle",
       "mihomoProxies.loadingDesc",
     ]);
@@ -1124,5 +1122,11 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
         );
       }
     }
+    const dashPage = fs.readFileSync(
+      path.join(uiRoot, "src/pages/DashboardPage.tsx"),
+      "utf8",
+    );
+    assert.ok(!dashPage.includes("dash.openLineageBtn"));
+    assert.ok(!dashPage.includes("onOpenLineage"));
   });
 });
