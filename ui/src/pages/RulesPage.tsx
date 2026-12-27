@@ -3333,20 +3333,11 @@ export function RulesPage({
                     {pfOpen && (
                       <div className="rule-adv-net-body rule-pf-body">
                         <div className="rule-pf-group">
-                          <div className="rule-pf-label-row">
-                            <span className="rule-pf-label">{t("rules.pfCmdLabel")}</span>
-                            <Button
-                              size="sm"
-                              disabled={formDisabled}
-                              onClick={handleOpenProcessPickerForFilter}
-                            >
-                              {t("rules.pfCmdPickBtn")}
-                            </Button>
-                          </div>
+                          <span className="rule-pf-label">{t("rules.pfCmdLabel")}</span>
                           <div className="rule-pf-input-row">
                             <input
                               type="text"
-                              className="mono"
+                              className="input mono"
                               value={pfCmdInput}
                               disabled={formDisabled}
                               placeholder={t("rules.pfCmdPlaceholder")}
@@ -3362,11 +3353,16 @@ export function RulesPage({
                               }}
                             />
                             <Button
-                              size="sm"
                               disabled={formDisabled || !pfCmdInput.trim()}
                               onClick={handleAddPfCmdPattern}
                             >
                               {t("rules.pfCmdAdd")}
+                            </Button>
+                            <Button
+                              disabled={formDisabled}
+                              onClick={handleOpenProcessPickerForFilter}
+                            >
+                              {t("rules.pfCmdPickBtn")}
                             </Button>
                           </div>
                           {pfCmdPatterns.length > 0 ? (
@@ -3394,20 +3390,11 @@ export function RulesPage({
                         </div>
 
                         <div className="rule-pf-group">
-                          <div className="rule-pf-label-row">
-                            <span className="rule-pf-label">{t("rules.pfCwdLabel")}</span>
-                            <Button
-                              size="sm"
-                              disabled={formDisabled}
-                              onClick={handleBrowsePfCwd}
-                            >
-                              {t("rules.pfCwdBrowse")}
-                            </Button>
-                          </div>
+                          <span className="rule-pf-label">{t("rules.pfCwdLabel")}</span>
                           <div className="rule-pf-input-row">
                             <input
                               type="text"
-                              className="mono"
+                              className="input mono"
                               value={pfCwdInput}
                               disabled={formDisabled}
                               placeholder={t("rules.pfCwdPlaceholder")}
@@ -3423,11 +3410,16 @@ export function RulesPage({
                               }}
                             />
                             <Button
-                              size="sm"
                               disabled={formDisabled || !pfCwdInput.trim()}
                               onClick={() => handleAddPfCwdPrefix()}
                             >
                               {t("rules.pfCmdAdd")}
+                            </Button>
+                            <Button
+                              disabled={formDisabled}
+                              onClick={handleBrowsePfCwd}
+                            >
+                              {t("rules.pfCwdBrowse")}
                             </Button>
                           </div>
                           {pfCwdPrefixes.length > 0 ? (
