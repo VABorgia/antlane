@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.7.0] - 2026-12-27
+
+### 中文说明
+
+#### 新增
+
+- **透明 CLI 命令托管（`antlane shim`）**：新增「应用规则 → 命令托管」子页签与命令行 `antlane shim` 子命令（普通用户与管理员均可使用）。可在用户 `PATH`（`HKCU\Environment\Path`）下为 AI CLI 及常用终端工具（如 `claude`、`codex`、`git`、`curl` 等）生成 `<名称>.exe` 托管入口，启用并重开终端后无需输入 `antlane run` 即可直接经 Antlane 透明代理运行；支持快速 CLI 发现、目标自动检测、独立出口绑定（含策略组/节点、跨订阅静态节点与独立代理）、严格防泄漏与子进程/QUIC/直连选项、即时切换「代理中 / 直通模式」、二进制版本同步（`sync`）及健康体检（`doctor`，检查 `PATH` 顺序、`HKLM` 系统 `PATH` 遮蔽、目标解析与文件哈希一致性）。
+- **共享运行时精细进程过滤（命令行 / 工作目录）**：针对 `node.exe`、`python.exe`、`bun.exe`、`deno.exe`、`uv.exe`、`pwsh.exe`、`powershell.exe`、`cmd.exe`、`java.exe` 等共享运行时与脚本宿主，应用规则现支持配置最多 16 条命令行匹配模式（子串或 `*` / `?` 通配符）与最多 16 条 Windows 绝对工作目录（CWD）前缀，并支持「全部满足 (AND) / 任一满足 (OR)」组合条件；「运行中进程」选择器支持展开共享运行时活跃实例并一键预填过滤条件。此类过滤规则仅在服务运行期间动态生效，不安装 WFP 映像级持久网络锁，避免误伤同运行时的其他脚本，完整接入配置方案与加密备份还原。
+- **进程血缘检查器与连接诊断一键修复**：在「连接日志」中新增「进程血缘」子页签（仅管理员可见），以实时进程树视图展示最多 128 棵树 / 512 个节点，支持按「受控进程 / CLI 与托管 / 全部活跃」与「仅看有连接」筛选及检索，呈现 `PID / PPID`、存活与已退出墓碑桥接状态、服务端脱敏命令行、工作目录、继承来源徽标、生效规则/目标及近期高频域名 Top 5，并支持一键在实时连接中筛选、创建规则或加入父规则副通道；同时在「实时连接」详情中新增自动连接诊断与一键修复操作（涵盖 QUIC 回退、上游不支持 UDP、IPv6 防泄漏/DNS 重定向/严格会话阻断、Kill Switch 内核离线或指向 `DIRECT`、目标失效、出口守卫阻断、上游错误、DNS 失败封闭与未命中直连，跨方案及历史记录安全保持只读）。
+- **按规则出口探测多行本地化悬停卡片**：应用规则列表中的出口探测徽标现提供多行本地化悬停详情卡片，清晰展示出口 IP、归属地、风险评分/网络类型与 AI 服务可用性，并支持长字段自动换行、键盘焦点辅助访问与按 `Escape` 关闭。
+
+#### 变更
+
+- **项目开源许可证切换回 MIT**：项目开源许可证由 MITNC-1.0 切换回标准 MIT License。
+- **数据面、规则查找与流量统计性能全面优化**：为日志去重缓存引入容量上限与公平淘汰机制；为 UDP 透明中继引入缓冲区复用、收发公平调度与端口分片反向索引以加速关闭清理；预规范化并复用编译后的规则查表与过滤兄弟进程索引以减少热路径内存克隆；为流量统计引入按小时序列化缓存与增量变更持久化（含不可压缩小时跳过与压缩保护），降低长时运行下的 CPU、内存与磁盘 I/O 开销。
+
+#### 修复
+
+- **轻量模式重开窗口 IPC 丢连、规则缺失与内置内核内存飙升**：修复在轻量模式下关闭并重新打开主窗口时可能发生的 IPC 断连、应用规则列表缺失及内置 mihomo 内核内存异常上涨问题；同步加固代理节点快照版本追踪、手动刷新出错时的旧快照保留、切换配置方案时的竞态与错误态隔离，避免仪表盘残留显示旧方案的当前节点名称或触发无限重试。
+- **前端轮询与实时连接事件游标一致性**：序列化强制状态刷新并引入单调版本校验，修复高并发刷新或恢复轮询时过时响应覆盖最新连接事件游标、丢失近期事件或触发组件重复挂载的问题。
+
+---
+
+### English
+
+#### Added
+
+- **Transparent CLI Command Shims (`antlane shim`)**: Adds the **App Rules → CLI Shims** sub-tab and `antlane shim` CLI subcommands (available to both standard users and administrators). Generates `<name>.exe` shim entrypoints managed in User `PATH` (`HKCU\Environment\Path`) so AI CLIs and terminal tools (such as `claude`, `codex`, `git`, and `curl`) run transparently through Antlane without typing `antlane run` every time; includes quick CLI discovery, target auto-detection, per-shim routing (policy groups/nodes, cross-profile static nodes, or standalone proxies), strict anti-leak and child/QUIC/bypass toggles, instant Proxied/Passthrough switching, binary version syncing (`sync`), and health diagnostics (`doctor` checking `PATH` order, `HKLM` system `PATH` shadowing, target resolution, and SHA-256 hash integrity).
+- **Fine-Grained Process Filtering for Shared Runtimes (Cmdline / CWD)**: Application rules targeting shared runtimes and script hosts (`node.exe`, `python.exe`, `bun.exe`, `deno.exe`, `uv.exe`, `pwsh.exe`, `powershell.exe`, `cmd.exe`, `java.exe`) can now match up to 16 command-line patterns (substring or `*` / `?` wildcards) and up to 16 absolute Windows working-directory (CWD) prefixes with **All (AND)** / **Any (OR)** combine logic, with live instance expansion and one-click filter prefill in the **Running Processes** picker. Filtered rules operate dynamically at runtime without installing image-level persistent WFP Kill Switch locks so unrelated scripts remain unaffected, and are persisted across presets and encrypted backups.
+- **Process Lineage Inspector & Connection Diagnostics with One-Click Actions**: Adds an administrator-only **Process Lineage** sub-tab under **Connection Logs** visualizing up to 128 live process trees / 512 nodes with scope filters (Controlled / CLI & Shims / All Active), active-only toggle, and search, showing `PID / PPID`, live vs. exited tombstone bridges, server-redacted command lines, CWD, inheritance badges, effective rule/target, top 5 recent domains, and one-click actions (filter Live Connections, create rule, or add to parent Split-Lane). Also adds structured root-cause diagnostics and one-click remediation actions in **Live Connections** details (covering QUIC fallbacks, unsupported upstream UDP, IPv6 leak/DNS-redirect/strict-session blocks, Kill Switch offline or `DIRECT` blocks, stale targets, Exit Guard blocks, upstream errors, DNS fail-closed, and unmatched direct traffic, staying safely read-only for cross-preset or legacy records).
+- **Localized Multiline Hover Card for Per-Rule Exit Probes**: Replaces single-line tooltips on per-rule exit probe badges in **App Rules** with a localized multiline hover card displaying exit IP, location, risk/network classification, and AI availability, with long-value wrapping, keyboard accessibility, and `Escape` dismissal.
+
+#### Changed
+
+- **Project License Switched Back to MIT**: Reverts the project license from MITNC-1.0 back to the standard MIT License.
+- **Data-Plane, Rule Lookup & Traffic Stats Performance**: Bounds log deduplication caches with fair eviction; adds UDP relay buffer reuse, fair send/receive scheduling, and port-sharded reverse indexing for faster socket close cleanup; pre-normalizes compiled rule lookups and shares filtered sibling indices to eliminate hot-path map cloning; and caches serialized hourly traffic-stat deltas with guarded compaction to reduce long-running CPU, memory, and disk I/O overhead.
+
+#### Fixed
+
+- **Lightweight-Mode Reopen IPC Drops, Missing Rules & Mihomo Memory Spikes**: Fixes IPC drops, missing application rules, and built-in mihomo memory spikes when reopening the main window in Lightweight Mode; hardens proxy snapshot version tracking, preserves existing proxy snapshots on manual refresh errors, isolates preset hot-switch races, and prevents stale active node names on the Dashboard or infinite retry loops.
+- **Frontend Polling & Recent Connection Event Cursor Consistency**: Serializes forced status refreshes and guards recent-event resume snapshots with monotonic versioning, preventing stale responses from overwriting the event cursor, dropping recent events, or remounting proxy panels unnecessarily.
+
 ## [1.6.2] - 2026-12-26
 
 ### 中文说明
