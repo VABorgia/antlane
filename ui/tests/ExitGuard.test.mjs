@@ -83,11 +83,13 @@ function collectExitGuardSegmentedControls(sourceText) {
 let tmpDir;
 let helpers;
 let types;
+let i18n;
 
 before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-exit-guard-test-"));
   const helpersOut = path.join(tmpDir, "exitGuardHelpers.cjs");
   const typesOut = path.join(tmpDir, "types.cjs");
+  const i18nOut = path.join(tmpDir, "i18n.cjs");
   await esbuild.build({
     entryPoints: [path.join(uiRoot, "src/exitGuardHelpers.ts")],
     bundle: true,
@@ -102,8 +104,16 @@ before(async () => {
     format: "cjs",
     outfile: typesOut,
   });
+  await esbuild.build({
+    entryPoints: [path.join(uiRoot, "src/i18n.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: i18nOut,
+  });
   helpers = require(helpersOut);
   types = require(typesOut);
+  i18n = require(i18nOut);
 });
 
 after(() => {
@@ -411,5 +421,140 @@ describe("Exit Guard UI helpers", () => {
         );
       }
     }
+  });
+
+  it("builds localized multiline hover card models for rule exit probes across all 4 locales", () => {
+    const sampleProbe = {
+      ip: "79.176.74.8",
+      country_code: "IL",
+      city: "Jerusalem",
+      isp: "Zenlayer Inc",
+      asn: 21859,
+      via_kind: "rule",
+      via_label: "Proxy",
+      provider: "ipapi",
+      latency_ms: 142,
+      checked_at_ms: 1700000000000,
+      risk_score: 0,
+      network_type: "datacenter",
+      ai_probes: [
+        { service: "gemini", status: "available", latency_ms: 100 },
+        { service: "chatgpt", status: "available", latency_ms: 110, region_inferred: true },
+        { service: "claude", status: "restricted", latency_ms: 120 },
+      ],
+    };
+
+    for (const loc of ["zh-CN", "zh-TW", "en", "ru"]) {
+      const t = (key, params) => i18n.translate(loc, key, params);
+      const model = helpers.buildRuleExitProbeCardModel(sampleProbe, loc, t);
+      assert.equal(model.flag, "🇮🇱");
+      assert.equal(model.dotTone, "bad", `restricted AI probe should yield bad dotTone for ${loc}`);
+      assert.deepEqual(
+        model.rows.map((r) => r.key),
+        ["ip", "location", "risk", "network", "isp", "ai-chatgpt", "ai-claude", "ai-gemini", "latency"],
+      );
+      const riskRow = model.rows.find((r) => r.key === "risk");
+      const netRow = model.rows.find((r) => r.key === "network");
+      const chatgptRow = model.rows.find((r) => r.key === "ai-chatgpt");
+      const claudeRow = model.rows.find((r) => r.key === "ai-claude");
+      const ispRow = model.rows.find((r) => r.key === "isp");
+      assert.equal(riskRow.tone, "ok");
+      assert.equal(netRow.tone, "warn");
+      assert.equal(chatgptRow.tone, "ok");
+      assert.equal(claudeRow.tone, "bad");
+      assert.equal(ispRow.value, "Zenlayer Inc · AS21859");
+      assert.ok(chatgptRow.value.includes(t("exitGuard.probeStatusInferredSuffix")));
+      if (loc !== "en") {
+        assert.ok(!riskRow.value.includes("Risk:"), `${loc} leaked English Risk label`);
+        assert.ok(!netRow.value.includes("datacenter"), `${loc} leaked raw datacenter`);
+        assert.ok(!chatgptRow.value.includes("available"), `${loc} leaked raw available`);
+        assert.ok(!claudeRow.value.includes("restricted"), `${loc} leaked raw restricted`);
+      }
+    }
+
+    // Verify clean probe gets ok dotTone and warning risk gets warn dotTone
+    const enT = (key, params) => i18n.translate("en", key, params);
+    const cleanModel = helpers.buildRuleExitProbeCardModel(
+      { ...sampleProbe, risk_score: 10, ai_probes: [{ service: "chatgpt", status: "available", latency_ms: 80 }] },
+      "en",
+      enT,
+    );
+    assert.equal(cleanModel.dotTone, "ok");
+    const warnModel = helpers.buildRuleExitProbeCardModel(
+      { ...sampleProbe, risk_score: 45, ai_probes: [{ service: "chatgpt", status: "available", latency_ms: 80 }] },
+      "en",
+      enT,
+    );
+    assert.equal(warnModel.dotTone, "warn");
+  });
+
+  it("positions probe hover card cleanly for narrow anchors and viewport edges", () => {
+    const posBottom = helpers.computeProbeCardPosition({
+      anchorRect: { left: 400, top: 200, bottom: 220, width: 110, height: 20 },
+      cardWidth: 260,
+      cardHeight: 190,
+      viewportWidth: 1200,
+      viewportHeight: 800,
+      safeTop: 46,
+    });
+    assert.equal(posBottom.placement, "bottom");
+    assert.ok(posBottom.width >= 232, `Expected readable width >= 232, got ${posBottom.width}`);
+    assert.equal(posBottom.left, 400);
+    assert.equal(posBottom.top, 226);
+
+    const posTopRight = helpers.computeProbeCardPosition({
+      anchorRect: { left: 1100, top: 760, bottom: 780, width: 110, height: 20 },
+      cardWidth: 280,
+      cardHeight: 200,
+      viewportWidth: 1200,
+      viewportHeight: 800,
+      safeTop: 46,
+    });
+    assert.equal(posTopRight.placement, "top");
+    assert.ok(posTopRight.left + posTopRight.width <= 1192);
+    assert.ok(posTopRight.top >= 46);
+  });
+
+  it("wires RuleExitProbeBadge without duplicate title tooltips", () => {
+    const rulesSrc = fs.readFileSync(path.join(uiRoot, "src/pages/RulesPage.tsx"), "utf8");
+    const badgeSrc = fs.readFileSync(
+      path.join(uiRoot, "src/components/RuleExitProbeBadge.tsx"),
+      "utf8",
+    );
+    const appSrc = fs.readFileSync(path.join(uiRoot, "src/App.tsx"), "utf8");
+    assert.ok(rulesSrc.includes("<RuleExitProbeBadge"));
+    assert.ok(!rulesSrc.includes("Risk: ${probe.risk_score}"));
+    assert.ok(!rulesSrc.includes("Type: ${probe.network_type}"));
+    assert.ok(!badgeSrc.includes("title="));
+    assert.match(appSrc, /<RulesPage[\s\S]*?locale=\{locale\}/);
+
+    // P2: probe card values must wrap cleanly (no single-line truncation on full IPv6/ISP)
+    const stylesSrc = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    const ddBlock = stylesSrc.match(/\.rule-probe-card\s+\.lane-card-row\s+dd\s*\{([^}]*)\}/);
+    assert.ok(ddBlock, "Expected .rule-probe-card .lane-card-row dd rule in styles.css");
+    assert.match(ddBlock[1], /white-space:\s*normal;/);
+    assert.match(ddBlock[1], /overflow-wrap:\s*anywhere;/);
+
+    const ipv6 = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+    const enT = (key, params) => i18n.translate("en", key, params);
+    const ipv6Model = helpers.buildRuleExitProbeCardModel(
+      {
+        ip: ipv6,
+        via_kind: "rule",
+        via_label: "Proxy",
+        provider: "ipapi",
+        latency_ms: 88,
+        checked_at_ms: 1700000000000,
+      },
+      "en",
+      enT,
+    );
+    assert.equal(ipv6Model.rows.find((r) => r.key === "ip")?.value, ipv6);
+
+    // P3: Escape dismissal and aria-describedby association
+    assert.ok(badgeSrc.includes("useId()"));
+    assert.ok(badgeSrc.includes("aria-describedby={tooltipVisible ? tooltipId : undefined}"));
+    assert.ok(badgeSrc.includes("id={tooltipId}"));
+    assert.ok(badgeSrc.includes('e.key === "Escape"'));
   });
 });

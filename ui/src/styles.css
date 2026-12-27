@@ -8108,6 +8108,47 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   font-weight: 500;
 }
 
+.lane-card-row dd.is-ok {
+  color: var(--accent);
+}
+
+.lane-card-row dd.is-warn {
+  color: var(--warn);
+}
+
+.lane-card-row dd.is-bad {
+  color: var(--danger);
+}
+
+.rule-probe-card {
+  --lane-c: var(--accent);
+  z-index: 3000;
+  min-width: 232px;
+  max-width: min(340px, calc(100vw - 16px));
+}
+
+.rule-probe-card.is-ok {
+  --lane-c: var(--accent);
+}
+
+.rule-probe-card.is-warn {
+  --lane-c: var(--warn);
+}
+
+.rule-probe-card.is-bad {
+  --lane-c: var(--danger);
+}
+
+.rule-probe-card .lane-card-row dd {
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
 /* Exit IP & AI probes */
 .dash-exit-actions {
   display: flex;
@@ -8650,6 +8691,12 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 1;
+  cursor: default;
+}
+
+.rule-exit-capsule:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .rule-exit-flag {
@@ -9199,15 +9246,30 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 .shims-doctor-meta {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 12px 14px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--pane-bg);
   font-size: 12.5px;
 }
 
+.shims-doctor-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.shims-doctor-meta-value {
+  min-width: 0;
+  color: var(--text);
+  word-break: break-all;
+}
+
 .shims-doctor-label {
+  flex-shrink: 0;
   color: var(--muted);
 }
 
@@ -9215,7 +9277,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: 8px;
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
@@ -9233,10 +9295,14 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--card-bg);
+}
+
+.shims-doctor-issue .badge {
+  flex-shrink: 0;
 }
 
 .shims-doctor-issue-text {
@@ -9383,14 +9449,13 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 0 8px;
-  height: 28px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  height: var(--control-height-sm);
+  padding-left: 4px;
   font-size: 12px;
-  color: var(--text);
+  font-weight: 500;
+  color: var(--text-secondary);
   cursor: pointer;
+  user-select: none;
 }
 
 .lineage-toggle-label {

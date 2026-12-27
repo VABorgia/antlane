@@ -3938,6 +3938,7 @@ export default function App() {
               onProbeRuleExit={handleProbeRuleExit}
               onAcceptRuleExitBaseline={handleAcceptRuleExitBaseline}
               onPauseRuleExitGuard={handlePauseRuleExitGuard}
+              locale={locale}
               t={t}
               onRefreshStatus={refreshStatus}
               onSaveMihomoPatch={saveMihomoConfigPatch}

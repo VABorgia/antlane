@@ -48,6 +48,7 @@ import {
   type InboundListenScope,
   type InboundListenerProtocol,
   type InstalledAppInfo,
+  type Locale,
   type MatchMode,
   type MihomoConfig,
   type MihomoProfile,
@@ -137,6 +138,7 @@ import {
   type ExitGuardDraft,
 } from "../exitGuardHelpers";
 import { RuleAppIcon } from "../components/RuleAppIcon";
+import { RuleExitProbeBadge } from "../components/RuleExitProbeBadge";
 import { ShimsTabPanel } from "../components/ShimsTabPanel";
 import {
   Badge,
@@ -273,6 +275,7 @@ interface RulesPageProps {
   onProbeRuleExit?: (ruleId: string) => Promise<void>;
   onAcceptRuleExitBaseline?: (ruleId: string) => Promise<void>;
   onPauseRuleExitGuard?: (ruleId: string, durationMinutes: number) => Promise<void>;
+  locale?: Locale;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   onRefreshStatus: (force?: boolean) => Promise<void>;
   onSaveMihomoPatch?: (patch: Partial<MihomoConfig>) => Promise<boolean>;
@@ -332,6 +335,7 @@ export function RulesPage({
   onProbeRuleExit,
   onAcceptRuleExitBaseline,
   onPauseRuleExitGuard,
+  locale = "zh-CN",
   t,
   onRefreshStatus,
   onSaveMihomoPatch = async () => false,
@@ -5452,21 +5456,6 @@ export function RulesPage({
                                       egStatus.phase === "alert" ||
                                       egStatus.phase === "paused");
                                   const driftTriggered = isExitGuardDriftTriggered(r, egStatus);
-                                  const probeTooltip = probe
-                                    ? [
-                                        `${probe.country_code || "?"} · ${probe.ip}`,
-                                        typeof probe.risk_score === "number"
-                                          ? `Risk: ${probe.risk_score}`
-                                          : null,
-                                        probe.network_type ? `Type: ${probe.network_type}` : null,
-                                        probe.isp || probe.organization || null,
-                                        ...(probe.ai_probes ?? []).map(
-                                          (a) => `${a.service.toUpperCase()}: ${a.status}`,
-                                        ),
-                                      ]
-                                        .filter(Boolean)
-                                        .join(" | ")
-                                    : undefined;
 
                                   return (
                                     <div className="rule-exit-guard-inline">
@@ -5485,58 +5474,11 @@ export function RulesPage({
                                       )}
 
                                       {probe && (
-                                        <span
-                                          className="rule-exit-capsule"
-                                          title={probeTooltip}
-                                        >
-                                          {countryCodeToFlagEmoji(probe.country_code) && (
-                                            <span className="rule-exit-flag">
-                                              {countryCodeToFlagEmoji(probe.country_code)}
-                                            </span>
-                                          )}
-                                          <span className="mono">
-                                            {probe.country_code || probe.ip}
-                                          </span>
-                                          {typeof probe.risk_score === "number" && (
-                                            <span
-                                              className={`rule-exit-risk ${
-                                                probe.risk_score <= 25
-                                                  ? "is-low"
-                                                  : probe.risk_score <= 60
-                                                    ? "is-med"
-                                                    : "is-high"
-                                              }`}
-                                            >
-                                              {probe.risk_score}
-                                            </span>
-                                          )}
-                                          {probe.network_type === "datacenter" && (
-                                            <span className="rule-exit-net is-dc">DC</span>
-                                          )}
-                                          {(probe.ai_probes?.length ?? 0) > 0 && (
-                                            <span className="rule-exit-ai-dots">
-                                              {EXIT_GUARD_AI_SERVICES.map((svc) => {
-                                                const item = probe.ai_probes?.find(
-                                                  (p) => p.service.toLowerCase() === svc,
-                                                );
-                                                if (!item) return null;
-                                                const dotCls =
-                                                  item.status === "available"
-                                                    ? "is-ok"
-                                                    : item.status === "restricted"
-                                                      ? "is-bad"
-                                                      : "is-unk";
-                                                return (
-                                                  <span
-                                                    key={svc}
-                                                    className={`rule-exit-ai-dot ${dotCls}`}
-                                                    title={`${svc.toUpperCase()}: ${item.status}`}
-                                                  />
-                                                );
-                                              })}
-                                            </span>
-                                          )}
-                                        </span>
+                                        <RuleExitProbeBadge
+                                          probe={probe}
+                                          locale={locale}
+                                          t={t}
+                                        />
                                       )}
 
                                       {onProbeRuleExit && (
