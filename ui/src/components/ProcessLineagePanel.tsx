@@ -8,6 +8,9 @@ import {
   findLineageNodeByFocus,
   flattenLineageNodes,
   getInheritanceLabelKey,
+  getInheritanceTooltipKey,
+  getLineageActionTooltipKey,
+  getTreeKindTooltipKey,
   type LineageScope,
   type PendingConnLogFilter,
   type PendingLineageFocus,
@@ -357,13 +360,16 @@ export function ProcessLineagePanel({
           </span>
           <span className="lineage-node-pid mono">#{node.pid}</span>
           {showTomb && (
-            <span className="lineage-micro-tag is-tombstone">
+            <span
+              className="lineage-micro-tag is-tombstone"
+              title={t("lineage.stateTombstone")}
+            >
               {t("lineage.exitedTag")}
             </span>
           )}
           <span
             className={`lineage-micro-tag is-src-${node.inheritance_source}`}
-            title={t(srcKey)}
+            title={t(getInheritanceTooltipKey(node.inheritance_source))}
           >
             {t(srcKey)}
           </span>
@@ -511,26 +517,51 @@ export function ProcessLineagePanel({
                     <span className="lineage-tree-label" title={tree.label}>
                       {tree.label}
                     </span>
-                    <span className="lineage-micro-tag is-kind">
+                    <span
+                      className="lineage-micro-tag is-kind"
+                      title={t(getTreeKindTooltipKey(tree.kind))}
+                    >
                       {t(treeKindLabelKey(tree.kind))}
                     </span>
                     <span
                       className={`lineage-micro-tag ${actionToneClass(tree.effective_action)}`}
+                      title={t(getLineageActionTooltipKey(tree.effective_action))}
                     >
                       {tree.effective_action.toUpperCase()}
                     </span>
                     {tree.kill_switch && (
-                      <span className="lineage-micro-tag is-ks">KS</span>
+                      <span
+                        className="lineage-micro-tag is-ks"
+                        title={t("lineage.tip.ks")}
+                      >
+                        KS
+                      </span>
                     )}
                     <span className="lineage-tree-stats mono">
-                      <span>{tree.total_live_processes}p</span>
+                      <span
+                        title={t("lineage.metricProcsTip", {
+                          count: tree.total_live_processes,
+                        })}
+                      >
+                        {tree.total_live_processes}p
+                      </span>
                       {tree.total_active_connections > 0 && (
-                        <span className="lineage-metric-conn">
+                        <span
+                          className="lineage-metric-conn"
+                          title={t("lineage.metricConnsTip", {
+                            count: tree.total_active_connections,
+                          })}
+                        >
                           {tree.total_active_connections}c
                         </span>
                       )}
                       {tree.total_recent_blocked > 0 && (
-                        <span className="lineage-metric-blocked">
+                        <span
+                          className="lineage-metric-blocked"
+                          title={t("lineage.metricBlockedTip", {
+                            count: tree.total_recent_blocked,
+                          })}
+                        >
                           !{tree.total_recent_blocked}
                         </span>
                       )}

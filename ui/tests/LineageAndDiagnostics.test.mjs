@@ -1129,4 +1129,56 @@ describe("UI conventions (CSS geometry & 4-locale i18n)", () => {
     assert.ok(!dashPage.includes("dash.openLineageBtn"));
     assert.ok(!dashPage.includes("onOpenLineage"));
   });
+
+  it("removes outer box from lineage active-only toggle and adds badge tooltips across all 4 locales", () => {
+    const stylesSrc = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    const toggleBlock = stylesSrc.match(/\.lineage-active-toggle\s*\{([^}]*)\}/);
+    assert.ok(toggleBlock, "Expected .lineage-active-toggle rule in styles.css");
+    assert.doesNotMatch(toggleBlock[1], /\bborder\s*:/);
+    assert.doesNotMatch(toggleBlock[1], /\bbackground\s*:/);
+
+    const panelSrc = fs.readFileSync(
+      path.join(uiRoot, "src/components/ProcessLineagePanel.tsx"),
+      "utf8",
+    );
+    assert.ok(panelSrc.includes("getTreeKindTooltipKey(tree.kind)"));
+    assert.ok(panelSrc.includes("getLineageActionTooltipKey(tree.effective_action)"));
+    assert.ok(panelSrc.includes('t("lineage.tip.ks")'));
+    assert.ok(panelSrc.includes('t("lineage.metricProcsTip"'));
+    assert.ok(panelSrc.includes('t("lineage.metricConnsTip"'));
+    assert.ok(panelSrc.includes('t("lineage.metricBlockedTip"'));
+    assert.ok(panelSrc.includes('t("lineage.stateTombstone")'));
+    assert.ok(panelSrc.includes("getInheritanceTooltipKey(node.inheritance_source)"));
+
+    const sources = [
+      "direct_match",
+      "parent_chain",
+      "tombstone_bridge",
+      "nested_job_object",
+      "cli_run_session",
+      "shim_session",
+      "default_policy",
+      "unmatched",
+    ];
+    for (const src of sources) {
+      assert.notEqual(
+        lineage.getInheritanceTooltipKey(src),
+        lineage.getInheritanceLabelKey(src),
+        `Expected descriptive tooltip key for ${src}`,
+      );
+    }
+    const kinds = [
+      "app_rule",
+      "shim_session",
+      "cli_run_session",
+      "default_policy",
+      "active_unmatched",
+    ];
+    for (const kind of kinds) {
+      assert.match(lineage.getTreeKindTooltipKey(kind), /^lineage\.tip\.kind\./);
+    }
+    for (const act of ["proxy", "direct", "block"]) {
+      assert.equal(lineage.getLineageActionTooltipKey(act), `lineage.tip.action.${act}`);
+    }
+  });
 });

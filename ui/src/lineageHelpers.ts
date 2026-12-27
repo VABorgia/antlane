@@ -85,6 +85,57 @@ export function getInheritanceLabelKey(
   }
 }
 
+export function getInheritanceTooltipKey(
+  source: LineageInheritanceSource | null | undefined,
+): TranslationKey {
+  switch (source) {
+    case "direct_match":
+      return "lineage.tip.src.direct";
+    case "parent_chain":
+      return "lineage.tip.src.parent";
+    case "tombstone_bridge":
+      return "lineage.tip.src.tombstone";
+    case "nested_job_object":
+      return "lineage.tip.src.job";
+    case "cli_run_session":
+      return "lineage.tip.src.cli";
+    case "shim_session":
+      return "lineage.tip.src.shim";
+    case "default_policy":
+      return "lineage.tip.src.default";
+    default:
+      return "lineage.tip.src.unmatched";
+  }
+}
+
+export function getTreeKindTooltipKey(
+  kind: ProcessLineageTree["kind"],
+): TranslationKey {
+  switch (kind) {
+    case "app_rule":
+      return "lineage.tip.kind.appRule";
+    case "shim_session":
+      return "lineage.tip.kind.shimSession";
+    case "cli_run_session":
+      return "lineage.tip.kind.cliRunSession";
+    case "default_policy":
+      return "lineage.tip.kind.defaultPolicy";
+    case "active_unmatched":
+      return "lineage.tip.kind.unmatched";
+  }
+}
+
+export function getLineageActionTooltipKey(action: string): TranslationKey {
+  switch (action.toLowerCase()) {
+    case "proxy":
+      return "lineage.tip.action.proxy";
+    case "block":
+      return "lineage.tip.action.block";
+    default:
+      return "lineage.tip.action.direct";
+  }
+}
+
 function matchesScope(tree: ProcessLineageTree, scope: LineageScope): boolean {
   if (scope === "all") return true;
   if (scope === "sessions") {

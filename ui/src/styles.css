@@ -9402,14 +9402,13 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 0 8px;
-  height: 28px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  height: var(--control-height-sm);
+  padding-left: 4px;
   font-size: 12px;
-  color: var(--text);
+  font-weight: 500;
+  color: var(--text-secondary);
   cursor: pointer;
+  user-select: none;
 }
 
 .lineage-toggle-label {
