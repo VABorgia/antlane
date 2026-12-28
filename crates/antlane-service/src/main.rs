@@ -102,6 +102,26 @@ fn main() -> Result<()> {
                 exit_if_unsafe_service_path_error(wrapped)?;
             }
         }
+        "check-windivert-current" => {
+            let target_dir = match parse_check_windivert_current_args(&args[2..]) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            };
+            let clean_dir = updater::strip_verbatim_prefix(&target_dir);
+            let files_ok = are_windivert_files_current_in_dir(
+                &clean_dir,
+                antlane_core::windivert_ffi::WINDIVERT_DLL_SHA256,
+                antlane_core::windivert_ffi::WINDIVERT64_SYS_SHA256,
+            );
+            let scm_ok = files_ok && is_windivert_scm_current_for_dir(&clean_dir);
+            if files_ok && scm_ok {
+                std::process::exit(0);
+            }
+            std::process::exit(1);
+        }
         "start-service" => {
             init_logging();
             if let Err(e) = start_windows_service_or_daemon_if_disabled() {
@@ -166,7 +186,7 @@ fn main() -> Result<()> {
         }
         other => {
             eprintln!(
-                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|verify-install-dir|disable-unsafe-service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary|export-backup|manage-path]"
+                "Unknown subcommand '{other}'. Usage: antlane-service.exe [daemon|service|verify-install-dir|check-windivert-current|disable-unsafe-service|install-service|start-service|uninstall-service|unlock-all|wfp-status|status|stop|apply-update|set-mihomo-binary|export-backup|manage-path]"
             );
             std::process::exit(2);
         }
@@ -1514,6 +1534,109 @@ fn reset_foreign_windivert_driver_service_best_effort(expected_exe_path: &Path) 
     }
 }
 
+fn parse_check_windivert_current_args(args: &[String]) -> Result<PathBuf> {
+    let mut target_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target-dir" => {
+                if target_dir.is_some() {
+                    bail!("Duplicate --target-dir flag");
+                }
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--target-dir requires a directory path"))?;
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    bail!("--target-dir requires a non-empty directory path");
+                }
+                target_dir = Some(PathBuf::from(trimmed));
+                i += 2;
+            }
+            other => {
+                bail!(
+                    "Unknown flag '{other}'. Usage: antlane-service check-windivert-current --target-dir <dir>"
+                );
+            }
+        }
+    }
+    target_dir.ok_or_else(|| {
+        anyhow!("Usage: antlane-service check-windivert-current --target-dir <dir>")
+    })
+}
+
+fn is_regular_non_reparse_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_file() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+        Err(_) => false,
+    }
+}
+
+fn is_non_reparse_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+        Err(_) => false,
+    }
+}
+
+fn are_windivert_files_current_in_dir(
+    dir: &Path,
+    expected_dll_sha256: &str,
+    expected_sys_sha256: &str,
+) -> bool {
+    if !is_non_reparse_dir(dir) {
+        return false;
+    }
+    let dll_path = dir.join("WinDivert.dll");
+    let sys_path = dir.join("WinDivert64.sys");
+    if !is_regular_non_reparse_file(&dll_path) || !is_regular_non_reparse_file(&sys_path) {
+        return false;
+    }
+    let Ok(dll_hash) = updater::sha256_file_hex(&dll_path) else {
+        return false;
+    };
+    if !dll_hash.eq_ignore_ascii_case(expected_dll_sha256) {
+        return false;
+    }
+    let Ok(sys_hash) = updater::sha256_file_hex(&sys_path) else {
+        return false;
+    };
+    sys_hash.eq_ignore_ascii_case(expected_sys_sha256)
+}
+
+fn is_windivert_scm_current_for_dir(target_dir: &Path) -> bool {
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+    else {
+        return false;
+    };
+    let driver = match manager.open_service(
+        WINDIVERT_DRIVER_SERVICE,
+        ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS,
+    ) {
+        Ok(svc) => svc,
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            return true;
+        }
+        Err(_) => return false,
+    };
+    let Ok(cfg) = driver.query_config() else {
+        return false;
+    };
+    let Ok(status) = driver.query_status() else {
+        return false;
+    };
+    let expected_sys = target_dir.join("WinDivert64.sys");
+    let path_differs = windivert_driver_path_differs(&cfg.executable_path, &expected_sys);
+    !should_reset_windivert_driver_service(path_differs, status.current_state, cfg.start_type)
+}
+
 fn default_service_dependencies() -> Vec<ServiceDependency> {
     vec![
         ServiceDependency::Service(OsString::from("Tcpip")),
@@ -2634,6 +2757,64 @@ mod tests {
             ServiceState::Stopped,
             ServiceStartType::OnDemand,
         ));
+    }
+
+    #[test]
+    fn are_windivert_files_current_in_dir_checks_presence_and_hashes() {
+        use sha2::{Digest, Sha256};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_wd_current_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        assert!(!are_windivert_files_current_in_dir(&dir, "aa", "bb"));
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let dll_bytes = b"mock-windivert-dll";
+        let sys_bytes = b"mock-windivert64-sys";
+        let dll_hash = format!("{:x}", Sha256::digest(dll_bytes));
+        let sys_hash = format!("{:x}", Sha256::digest(sys_bytes));
+
+        std::fs::write(dir.join("WinDivert.dll"), dll_bytes).unwrap();
+        assert!(!are_windivert_files_current_in_dir(&dir, &dll_hash, &sys_hash));
+
+        std::fs::write(dir.join("WinDivert64.sys"), sys_bytes).unwrap();
+        assert!(are_windivert_files_current_in_dir(&dir, &dll_hash, &sys_hash));
+        assert!(are_windivert_files_current_in_dir(
+            &dir,
+            &dll_hash.to_ascii_uppercase(),
+            &sys_hash.to_ascii_uppercase(),
+        ));
+        assert!(!are_windivert_files_current_in_dir(&dir, &dll_hash, &"0".repeat(64)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_check_windivert_current_args_validates_target_dir() {
+        let ok = parse_check_windivert_current_args(&[
+            "--target-dir".into(),
+            r"C:\Program Files\Antlane".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok, PathBuf::from(r"C:\Program Files\Antlane"));
+
+        assert!(parse_check_windivert_current_args(&[]).is_err());
+        assert!(parse_check_windivert_current_args(&["--target-dir".into()]).is_err());
+        assert!(parse_check_windivert_current_args(&["--target-dir".into(), "   ".into()]).is_err());
+        assert!(parse_check_windivert_current_args(&[
+            "--target-dir".into(),
+            r"C:\A".into(),
+            "--target-dir".into(),
+            r"C:\B".into(),
+        ])
+        .is_err());
+        assert!(parse_check_windivert_current_args(&["--unknown".into()]).is_err());
     }
 
     #[test]

@@ -349,6 +349,7 @@ FunctionEnd
 !macroend
 
 Var MUTATION_MUTEX
+Var WINDIVERT_CURRENT
 
 !macro AcquireMutationMutex
   StrCpy $MUTATION_MUTEX 0
@@ -725,23 +726,35 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   Pop $0
   !insertmacro RunProcHelper "stop-service" "" 15000
 
+  ; Skip stopping/deleting the WinDivert driver service and overwriting its files during in-place
+  ; upgrades when both files and SCM registration are already current (avoids unnecessary AV alerts).
+  StrCpy $WINDIVERT_CURRENT 0
+  nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" check-windivert-current --target-dir "$R8"'
+  Pop $0
+  ${If} $0 == 0
+    StrCpy $WINDIVERT_CURRENT 1
+    DetailPrint "WinDivert driver files in $R8 are already up to date; preserving existing files."
+  ${EndIf}
+
   ; Ensure WinDivert kernel driver service is stopped and cleared from SCM (avoids 1072 delete-pending
   ; races on in-place upgrades and stale ImagePath when migrating from a portable directory).
-  !insertmacro WaitServiceStopped "WinDivert" StrContains
-  nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
-  Pop $0
-  Pop $1
-  ${If} $0 != 1060
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
+  ${If} $WINDIVERT_CURRENT == 0
+    !insertmacro WaitServiceStopped "WinDivert" StrContains
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
     Pop $0
-    !insertmacro WaitServiceDeleted "WinDivert" $2
-    ${If} $2 != 1
-      DetailPrint "Error: WinDivert service did not finish deleting."
-      SetErrorLevel 1
-      ${IfNot} ${Silent}
-        MessageBox MB_OK|MB_ICONSTOP "$(STR_WINDIVERT_BUSY)"
+    Pop $1
+    ${If} $0 != 1060
+      nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
+      Pop $0
+      !insertmacro WaitServiceDeleted "WinDivert" $2
+      ${If} $2 != 1
+        DetailPrint "Error: WinDivert service did not finish deleting."
+        SetErrorLevel 1
+        ${IfNot} ${Silent}
+          MessageBox MB_OK|MB_ICONSTOP "$(STR_WINDIVERT_BUSY)"
+        ${EndIf}
+        Abort
       ${EndIf}
-      Abort
     ${EndIf}
   ${EndIf}
 
@@ -757,8 +770,10 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   File "${STAGE_DIR}\antlane.exe"
   File "${STAGE_DIR}\antlane.com"
   File "${STAGE_DIR}\antlane-service.exe"
-  File "${STAGE_DIR}\WinDivert.dll"
-  File "${STAGE_DIR}\WinDivert64.sys"
+  ${If} $WINDIVERT_CURRENT == 0
+    File "${STAGE_DIR}\WinDivert.dll"
+    File "${STAGE_DIR}\WinDivert64.sys"
+  ${EndIf}
   File "${STAGE_DIR}\mihomo.exe"
   File "${STAGE_DIR}\geoip.metadb"
   File "${STAGE_DIR}\geoip.dat"
