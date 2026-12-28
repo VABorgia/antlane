@@ -13508,12 +13508,40 @@ mod tests {
                 process_filter: None,
             });
         }
+        // Seed ambiguous synthetic entries in socket_pids for every (src_ip, src_port) tested
+        // so lookup_cached_ipv6_socket_pid deterministically returns Ambiguous without querying
+        // the live Windows UDP socket table (e.g. a real DHCPv6 listener on [::]:546).
+        for (src_ip, src_port) in [
+            ("2001:db8::1", 54321u16),
+            ("2001:db8::1", 546u16),
+            ("2001:db8::1", 547u16),
+            ("fe80::1", 546u16),
+            ("fe80::1", 547u16),
+            ("fe80::1", 5353u16),
+        ] {
+            let local_ip: Ipv6Addr = src_ip.parse().unwrap();
+            for pid in [900_001u32, 900_002u32] {
+                state.record_socket_pid(
+                    true,
+                    17,
+                    src_port,
+                    SocketPidEntry {
+                        pid,
+                        v4_eligibility: DualStackV4Eligibility::PureV6Only {
+                            local_ip,
+                            remote_ip: None,
+                            remote_port: 0,
+                        },
+                    },
+                );
+            }
+        }
         let mut addr = WinDivertAddress::default();
         addr.set_outbound(true);
         addr.set_ipv6(true);
 
         // Negative control: normal unicast IPv6 UDP (including ports 546/547 to global unicast)
-        // with unresolved PID must drop under strict block.
+        // with ambiguous PID must drop deterministically under strict block.
         let unicast_v6 = build_test_ipv6_packet(
             17,
             "2001:db8::1".parse().unwrap(),
