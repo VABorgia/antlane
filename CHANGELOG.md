@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.7.1] - 2026-12-28
+
+### 中文说明
+
+#### 修复
+
+- **后台服务运行期间初次连接 Wi-Fi 或租约过期无法获取 DHCP 地址**：在 WinDivert `NETWORK` 层内核过滤表达式中直接排除出站 IPv4 DHCP（UDP 67/68）、未指定源/目的地址（`0.0.0.0`）、组播（`224.0.0.0/4`）与受限广播（`255.255.255.255`），并同步排除出站 IPv6 组播（`ff00::/8`）及链路本地 DHCPv6（`fe80::/10` 的 UDP 546/547，兼容非标准源端口），同时在用户态补齐对应纵深放行，修复 `AntlaneService` 运行时因 WinDivert 回注受限广播丢包导致的 DHCP 广播超时（`Event 1001` / `0x79`），同时保持公网单播、ULA 与 `240.0.0.0/4` 流量继续受应用规则与防泄漏策略管控。
+- **应用更新与覆盖安装重写未变更驱动触发杀毒误报拦截及更新完整性加固**：应用内更新改为优先在内存中校验压缩包条目，对目标目录中已存在且 SHA-256 一致的 `WinDivert64.sys`、`WinDivert.dll`、`mihomo.exe` 及 GeoIP 数据文件跳过落盘与重写；NSIS 安装程序覆盖安装时独立校验 `WinDivert.dll`、`WinDivert64.sys` 与 SCM 服务注册状态，驱动未变更时保留现有文件与注册，避免重复写盘与重建驱动触发安全软件拦截。同时将更新暂存目录固定为便于加入白名单的 `current` 路径、为更新器就绪握手引入随机令牌、在替换前二次校验清单内全部暂存与保留文件的存在性和 SHA-256（若文件被隔离或缺失则立即中止并安全回滚），并为疑似杀软拦截错误补充包含固定路径与 SHA-256 的多语言排障提示。
+
+---
+
+### English
+
+#### Fixed
+
+- **DHCP Acquisition Timeouts on Initial Wi-Fi Connect or Expired Leases**: Excludes outbound IPv4 DHCP (UDP 67/68), unspecified addresses (`0.0.0.0`), multicast (`224.0.0.0/4`), and limited broadcast (`255.255.255.255`)—along with outbound IPv6 multicast (`ff00::/8`) and link-local DHCPv6 (`fe80::/10` on UDP 546/547, supporting non-standard source ports)—directly in the WinDivert `NETWORK`-layer kernel filter (with matching user-space safeguards). Fixes DHCP broadcast timeouts (`DHCP-Client Event 1001` / `0x79`) caused by Windows dropping broadcast packets reinjected through WinDivert while `AntlaneService` is running, without relaxing app rules or anti-leak policies on global unicast, ULA, or `240.0.0.0/4` traffic.
+- **Antivirus Interception During Updates/Upgrades & Updater Integrity Hardening**: Verifies archive entries in memory during in-app updates and skips rewriting unchanged `WinDivert64.sys`, `WinDivert.dll`, `mihomo.exe`, and GeoIP files whose SHA-256 already matches the installed copies; updates the NSIS installer to independently verify `WinDivert.dll`, `WinDivert64.sys`, and SCM driver registration so unchanged driver files and service registrations are preserved during upgrades rather than rewritten and recreated. Stabilizes staging directories to fixed allowlist-friendly `current` paths, secures updater readiness handshakes with random tokens, re-verifies all manifest-listed staged and preserved files right before replacement (aborting and rolling back cleanly if any file goes missing or is quarantined), and adds localized troubleshooting hints with the fixed path and SHA-256 on suspected antivirus I/O blocks.
+
 ## [1.7.0] - 2026-12-27
 
 ### 中文说明
