@@ -72,7 +72,7 @@ pub const DEFAULT_POLICY_RULE_NAME: &str = "默认策略";
 pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
 pub const FLOW_LAYER_FILTER: &str = "outbound and !loopback and udp";
 pub const NETWORK_LAYER_FILTER: &str =
-    "!loopback and ((ip and ((outbound and (tcp or udp)) or (!outbound and (tcp.DstPort == 19081 or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or udp)))";
+    "!loopback and ((ip and ((outbound and (tcp or (udp and udp.DstPort != 67 and udp.DstPort != 68 and ip.SrcAddr != 0.0.0.0 and ip.DstAddr != 0.0.0.0 and ip.DstAddr < 224.0.0.0))) or (!outbound and (tcp.DstPort == 19081 or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or (udp and udp.DstPort != 546 and udp.DstPort != 547 and ipv6.SrcAddr != :: and ipv6.DstAddr != :: and ipv6.DstAddr < ff00::))))";
 pub const FORWARD_LAYER_FILTER: &str = "(ip and (tcp or udp)) or (ipv6 and (tcp or udp))";
 
 const NETWORK_RECV_BATCH_MAX: usize = 64;
@@ -88,7 +88,7 @@ const _: () = {
 
 pub fn build_network_layer_filter(relay_port: u16) -> String {
     format!(
-        "!loopback and ((ip and ((outbound and (tcp or udp)) or (!outbound and (tcp.DstPort == {relay_port} or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or udp)))"
+        "!loopback and ((ip and ((outbound and (tcp or (udp and udp.DstPort != 67 and udp.DstPort != 68 and ip.SrcAddr != 0.0.0.0 and ip.DstAddr != 0.0.0.0 and ip.DstAddr < 224.0.0.0))) or (!outbound and (tcp.DstPort == {relay_port} or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or (udp and udp.DstPort != 546 and udp.DstPort != 547 and ipv6.SrcAddr != :: and ipv6.DstAddr != :: and ipv6.DstAddr < ff00::))))"
     )
 }
 
@@ -8324,7 +8324,14 @@ fn handle_outbound_ipv6_packet(
 
     let src_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[8..24]).unwrap_or([0; 16]));
     let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
-    if dst_ip.is_loopback() || dst_ip.is_unspecified() {
+    if dst_ip.is_loopback()
+        || dst_ip.is_unspecified()
+        || (next_hdr == 17
+            && (src_ip.is_unspecified()
+                || dst_ip.is_multicast()
+                || dst_port == 546
+                || dst_port == 547))
+    {
         return PacketAction::ReinjectInPlace;
     }
 
@@ -9239,7 +9246,8 @@ fn handle_outbound_ipv4_udp(
     let src_port = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
     let dst_port = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
 
-    if dst_ip.is_loopback()
+    if src_ip.is_unspecified()
+        || dst_ip.is_loopback()
         || dst_ip.is_unspecified()
         || dst_ip.is_multicast()
         || dst_ip.is_broadcast()
@@ -13174,8 +13182,32 @@ mod tests {
     }
 
     #[test]
+    fn network_layer_filter_constant_matches_builder() {
+        assert_eq!(
+            NETWORK_LAYER_FILTER,
+            build_network_layer_filter(DEFAULT_RELAY_PORT)
+        );
+    }
+
+    fn load_windivert_api_for_test() -> Option<Arc<WinDivertApi>> {
+        match WinDivertApi::load() {
+            Ok(api) => Some(api),
+            Err(e) => {
+                let has_local_dll = WinDivertApi::candidate_dll_paths()
+                    .iter()
+                    .any(|p| p.exists());
+                assert!(
+                    !has_local_dll,
+                    "WinDivert.dll exists locally but failed to load: {e}"
+                );
+                None
+            }
+        }
+    }
+
+    #[test]
     fn verify_interceptor_filters_compile_in_windivert_dll() {
-        let Ok(api) = WinDivertApi::load() else {
+        let Some(api) = load_windivert_api_for_test() else {
             return;
         };
         api.compile_filter(SOCKET_LAYER_FILTER, WINDIVERT_LAYER_SOCKET)
@@ -13193,6 +13225,286 @@ mod tests {
             .expect("build_network_layer_filter(29081) must compile cleanly");
         api.compile_filter(FORWARD_LAYER_FILTER, WINDIVERT_LAYER_NETWORK_FORWARD)
             .expect("FORWARD_LAYER_FILTER must compile cleanly");
+    }
+
+    fn build_test_ipv4_packet(
+        proto: u8,
+        src_ip: Ipv4Addr,
+        src_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+    ) -> Vec<u8> {
+        let transport_len = if proto == 6 { 20usize } else { 8usize };
+        let total_len = 20 + transport_len;
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x45; // IPv4, IHL=5 (20 bytes)
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[8] = 64; // TTL
+        pkt[9] = proto;
+        pkt[12..16].copy_from_slice(&src_ip.octets());
+        pkt[16..20].copy_from_slice(&dst_ip.octets());
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        if proto == 6 {
+            pkt[32] = 0x50; // TCP data offset = 5 (20 bytes)
+            pkt[33] = 0x02; // SYN
+        } else {
+            pkt[24..26].copy_from_slice(&(transport_len as u16).to_be_bytes());
+        }
+        pkt
+    }
+
+    fn build_test_ipv6_packet(
+        next_hdr: u8,
+        src_ip: Ipv6Addr,
+        src_port: u16,
+        dst_ip: Ipv6Addr,
+        dst_port: u16,
+    ) -> Vec<u8> {
+        let transport_len = if next_hdr == 6 { 20usize } else { 8usize };
+        let mut pkt = vec![0u8; 40 + transport_len];
+        pkt[0] = 0x60; // IPv6
+        pkt[4..6].copy_from_slice(&(transport_len as u16).to_be_bytes());
+        pkt[6] = next_hdr;
+        pkt[7] = 64; // Hop limit
+        pkt[8..24].copy_from_slice(&src_ip.octets());
+        pkt[24..40].copy_from_slice(&dst_ip.octets());
+        pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+        if next_hdr == 6 {
+            pkt[52] = 0x50; // TCP data offset = 5 (20 bytes)
+            pkt[53] = 0x02; // SYN
+        } else {
+            pkt[44..46].copy_from_slice(&(transport_len as u16).to_be_bytes());
+        }
+        pkt
+    }
+
+    #[test]
+    fn network_layer_filter_excludes_dhcp_broadcast_and_multicast_udp_while_capturing_unicast() {
+        let Some(api) = load_windivert_api_for_test() else {
+            return;
+        };
+        let filter = build_network_layer_filter(DEFAULT_RELAY_PORT);
+
+        let eval_v4 = |outbound: bool,
+                       proto: u8,
+                       src_ip: &str,
+                       src_port: u16,
+                       dst_ip: &str,
+                       dst_port: u16| {
+            let pkt = build_test_ipv4_packet(
+                proto,
+                src_ip.parse().unwrap(),
+                src_port,
+                dst_ip.parse().unwrap(),
+                dst_port,
+            );
+            let mut addr = WinDivertAddress::default();
+            addr.set_outbound(outbound);
+            addr.set_ipv6(false);
+            api.eval_filter(&filter, &pkt, &addr)
+                .expect("WinDivertHelperEvalFilter must succeed for IPv4 packet")
+        };
+
+        let eval_v6 = |outbound: bool,
+                       next_hdr: u8,
+                       src_ip: &str,
+                       src_port: u16,
+                       dst_ip: &str,
+                       dst_port: u16| {
+            let pkt = build_test_ipv6_packet(
+                next_hdr,
+                src_ip.parse().unwrap(),
+                src_port,
+                dst_ip.parse().unwrap(),
+                dst_port,
+            );
+            let mut addr = WinDivertAddress::default();
+            addr.set_outbound(outbound);
+            addr.set_ipv6(true);
+            api.eval_filter(&filter, &pkt, &addr)
+                .expect("WinDivertHelperEvalFilter must succeed for IPv6 packet")
+        };
+
+        // Bypassed (must return false)
+        assert!(
+            !eval_v4(true, 17, "0.0.0.0", 68, "255.255.255.255", 67),
+            "DHCP DISCOVER/REQUEST must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v4(true, 17, "192.168.1.50", 68, "192.168.1.1", 67),
+            "DHCP unicast RENEW must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v4(true, 17, "192.168.1.1", 67, "192.168.1.50", 68),
+            "DHCP dst port 68 must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v4(true, 17, "192.168.1.50", 55555, "255.255.255.255", 9999),
+            "IPv4 limited broadcast UDP must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v4(true, 17, "0.0.0.0", 50000, "192.168.1.1", 53),
+            "IPv4 unspecified src UDP must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v4(true, 17, "192.168.1.50", 50000, "0.0.0.0", 53),
+            "IPv4 unspecified dst UDP must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v4(true, 17, "192.168.1.50", 5353, "224.0.0.251", 5353),
+            "IPv4 mDNS multicast UDP must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v4(true, 17, "192.168.1.50", 50000, "239.255.255.250", 1900),
+            "IPv4 SSDP multicast UDP must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(true, 17, "fe80::1", 546, "ff02::1:2", 547),
+            "DHCPv6 multicast must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(true, 17, "fe80::1", 546, "fe80::2", 547),
+            "DHCPv6 unicast dst 547 must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(true, 17, "fe80::2", 547, "fe80::1", 546),
+            "DHCPv6 unicast dst 546 must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(true, 17, "fe80::1", 5353, "ff02::fb", 5353),
+            "IPv6 multicast UDP must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(true, 17, "::", 546, "2001:4860:4860::8888", 53),
+            "IPv6 unspecified src UDP must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(true, 17, "fe80::1", 50000, "::", 53),
+            "IPv6 unspecified dst UDP must be excluded in kernel filter"
+        );
+
+        // Captured (must return true)
+        assert!(eval_v4(true, 17, "192.168.1.50", 54321, "8.8.8.8", 53));
+        assert!(eval_v4(true, 17, "192.168.1.50", 54321, "1.1.1.1", 443));
+        assert!(eval_v4(true, 17, "192.168.1.50", 54321, "223.5.5.5", 853));
+        assert!(eval_v4(true, 17, "192.168.1.50", 54321, "198.18.0.5", 443));
+        assert!(eval_v4(true, 6, "192.168.1.50", 54321, "1.1.1.1", 443));
+        assert!(eval_v4(
+            false,
+            6,
+            "1.1.1.1",
+            443,
+            "192.168.1.50",
+            DEFAULT_RELAY_PORT
+        ));
+        assert!(eval_v4(false, 6, "172.20.118.42", 54321, "172.20.112.1", 53));
+        assert!(eval_v4(false, 17, "172.20.118.42", 54321, "172.20.112.1", 53));
+        assert!(eval_v6(
+            true,
+            17,
+            "2001:db8::1",
+            54321,
+            "2001:4860:4860::8888",
+            53
+        ));
+        assert!(eval_v6(true, 17, "fe80::1", 54321, "fe80::2", 53));
+        assert!(eval_v6(
+            true,
+            17,
+            "2001:db8::1",
+            54321,
+            "2606:4700:4700::1111",
+            443
+        ));
+        assert!(eval_v6(
+            true,
+            6,
+            "2001:db8::1",
+            54321,
+            "2606:4700:4700::1111",
+            443
+        ));
+    }
+
+    #[test]
+    fn outbound_ipv6_handler_bypasses_dhcpv6_and_multicast_udp_even_under_default_block() {
+        let state = make_forward_test_state();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.engine_enabled = true;
+            cfg.default_app_policy = DefaultAppPolicy::Block;
+            cfg.rules.push(AppRule {
+                id: Uuid::new_v4(),
+                name: "StrictBlock".into(),
+                enabled: true,
+                match_mode: MatchMode::ExecutablePath,
+                pattern: r"C:\nonexistent-strict-block.exe".into(),
+                include_children: false,
+                kill_switch: false,
+                mihomo_target: None,
+                action: RuleAction::Block,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+                exit_guard: None,
+                process_filter: None,
+            });
+        }
+        let mut addr = WinDivertAddress::default();
+        addr.set_outbound(true);
+        addr.set_ipv6(true);
+
+        // Negative control: normal unicast IPv6 UDP with unresolved PID must drop under strict block.
+        let unicast_v6 = build_test_ipv6_packet(
+            17,
+            "2001:db8::1".parse().unwrap(),
+            54321,
+            "2001:4860:4860::8888".parse().unwrap(),
+            443,
+        );
+        assert!(matches!(
+            handle_outbound_ipv6_packet(&unicast_v6, &addr, &state),
+            PacketAction::Drop
+        ));
+
+        let dhcpv6_mcast = build_test_ipv6_packet(
+            17,
+            "fe80::1".parse().unwrap(),
+            546,
+            "ff02::1:2".parse().unwrap(),
+            547,
+        );
+        assert!(matches!(
+            handle_outbound_ipv6_packet(&dhcpv6_mcast, &addr, &state),
+            PacketAction::ReinjectInPlace
+        ));
+
+        let dhcpv6_ucast = build_test_ipv6_packet(
+            17,
+            "fe80::1".parse().unwrap(),
+            546,
+            "fe80::2".parse().unwrap(),
+            547,
+        );
+        assert!(matches!(
+            handle_outbound_ipv6_packet(&dhcpv6_ucast, &addr, &state),
+            PacketAction::ReinjectInPlace
+        ));
+
+        let mdns_v6 = build_test_ipv6_packet(
+            17,
+            "fe80::1".parse().unwrap(),
+            5353,
+            "ff02::fb".parse().unwrap(),
+            5353,
+        );
+        assert!(matches!(
+            handle_outbound_ipv6_packet(&mdns_v6, &addr, &state),
+            PacketAction::ReinjectInPlace
+        ));
     }
 
     #[test]

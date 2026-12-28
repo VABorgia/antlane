@@ -10,6 +10,8 @@ const WINDIVERT64_SYS_SHA256: &str =
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
+use windows_sys::Win32::Foundation::SetLastError;
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
@@ -178,6 +180,16 @@ impl WinDivertAddress {
         ((self.bitfield >> 20) & 1) != 0
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub fn set_ipv6(&mut self, val: bool) {
+        if val {
+            self.bitfield |= 1 << 20;
+        } else {
+            self.bitfield &= !(1 << 20);
+        }
+    }
+
     #[inline]
     pub fn set_ip_checksum(&mut self, val: bool) {
         if val {
@@ -292,6 +304,13 @@ type FnWinDivertHelperCompileFilter = unsafe extern "system" fn(
     *mut *const c_char,
     *mut u32,
 ) -> i32;
+#[cfg(test)]
+type FnWinDivertHelperEvalFilter = unsafe extern "system" fn(
+    *const c_char,
+    *const c_void,
+    u32,
+    *const WinDivertAddress,
+) -> i32;
 
 pub struct WinDivertApi {
     module: HMODULE,
@@ -308,6 +327,8 @@ pub struct WinDivertApi {
     parse_ipv6_fn: FnWinDivertHelperParseIPv6Address,
     format_ipv6_fn: FnWinDivertHelperFormatIPv6Address,
     compile_filter_fn: FnWinDivertHelperCompileFilter,
+    #[cfg(test)]
+    eval_filter_fn: FnWinDivertHelperEvalFilter,
 }
 
 unsafe impl Send for WinDivertApi {}
@@ -427,6 +448,9 @@ impl WinDivertApi {
                 load_proc(module, b"WinDivertHelperFormatIPv6Address\0")?;
             let compile_filter_fn: FnWinDivertHelperCompileFilter =
                 load_proc(module, b"WinDivertHelperCompileFilter\0")?;
+            #[cfg(test)]
+            let eval_filter_fn: FnWinDivertHelperEvalFilter =
+                load_proc(module, b"WinDivertHelperEvalFilter\0")?;
 
             Ok(Self {
                 module,
@@ -443,6 +467,8 @@ impl WinDivertApi {
                 parse_ipv6_fn,
                 format_ipv6_fn,
                 compile_filter_fn,
+                #[cfg(test)]
+                eval_filter_fn,
             })
         }
     }
@@ -565,6 +591,39 @@ impl WinDivertApi {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_filter(
+        &self,
+        filter: &str,
+        packet: &[u8],
+        addr: &WinDivertAddress,
+    ) -> Result<bool> {
+        let c_filter = CString::new(filter).context("Invalid WinDivert filter CString")?;
+        unsafe { SetLastError(0) };
+        let ok = unsafe {
+            (self.eval_filter_fn)(
+                c_filter.as_ptr(),
+                packet.as_ptr() as *const c_void,
+                packet.len() as u32,
+                addr as *const WinDivertAddress,
+            )
+        };
+        if ok != 0 {
+            Ok(true)
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == 0 {
+                Ok(false)
+            } else {
+                Err(anyhow!(
+                    "WinDivertHelperEvalFilter failed (win32 error={}): '{}'",
+                    err,
+                    filter
+                ))
+            }
+        }
     }
 }
 
