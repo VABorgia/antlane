@@ -111,12 +111,12 @@ antlane shim add claude --strict -t Japan
 # 檢視並切換組態方案
 antlane preset list
 antlane preset use Work
-
-# 緊急解除所有常駐的 WFP 系統核心網路鎖（需系統管理員 PowerShell）
-.\antlane-service.exe unlock-all
 ```
 
-> 完整的 `antlane run` / `antlane shim` / `antlane preset` / `antlane inbound` / `antlane-service.exe` 參數表與 CLI 使用建議見 [CLI 手冊](./docs/cli.md)；網路鎖應急復原說明見 [安全機制](./docs/security.md)。
+> 完整的 `antlane run` / `antlane shim` / `antlane preset` / `antlane inbound` / `antlane-service.exe` 參數表與 CLI 使用建議見 [CLI 手冊](./docs/cli.md)。
+
+> [!WARNING]
+> **緊急解除網路鎖**：僅當開啟 Kill Switch 的應用在服務離線/異常時無法連線，才需執行緊急解鎖。執行 `antlane-service.exe unlock-all`（或在桌面端點擊 **「設定 → 緊急解除網路鎖」**）除清除所有常駐 WFP 攔截規則外，還會持久化**關閉所有組態方案的 Kill Switch、停用已啟用的 `Block` 規則、將預設阻斷策略重設為直連，並停用網路自動化**（保留區域網路暴露防護）。復原後請在介面中重新開啟相關策略與自動化，或從備份/快照還原；安裝版、可攜版與原始碼建置的準確執行路徑見 [安全機制](./docs/security.md)。
 
 ---
 

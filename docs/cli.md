@@ -50,8 +50,8 @@ antlane run -p MyProxy -- -custom-tool.exe --help
 
 > [!TIP]
 > **CLI 工具（如 Claude Code、Codex）使用建议**：
-> - 如需配置持久化应用规则 + WFP 离线网络锁，优先使用**原生独立 `.exe` 安装**。出于 `LocalSystem` 服务的信任边界与开机一致性考虑，Antlane 仅对 Windows 默认共享 CLI 目录（如 `%USERPROFILE%\.local\bin`、`.cargo\bin`、`%LOCALAPPDATA%\Volta\bin`、`scoop\shims` 等）、管理员配置的系统级 `HKLM` 环境变量路径以及可识别的包管理器目录特征（Cargo / Scoop / Volta / Chocolatey / npm / pnpm / Go / Bun）自动跳过同级 `.exe` 扫描；若自定义多工具混放目录不在上述范围内，建议将其单独放置、关闭同级目录扫描，或改用 **命令托管（`antlane shim`）** / `antlane run --fail-closed <命令>`。
-> - 对于通过 **npm / 脚本包装器**（`.cmd` → `node.exe` → `node_modules`）安装或存在多层子进程跳转的 CLI 工具，推荐使用 **透明 CLI 命令托管（`antlane shim`）**（免去每次手动加前缀），或使用 `antlane run --fail-closed <命令>` 启动：整棵子进程树隔离继承代理并绑定内核 `KILL_ON_JOB_CLOSE` 防泄漏作业，无需锁定全局共享的 `node.exe`。
+> - 如需配置持久化应用规则 + WFP 离线网络锁，优先使用**原生独立 `.exe` 安装**。出于 `LocalSystem` 服务的信任边界与开机一致性考虑，Antlane 仅对 Windows 默认共享 CLI 目录（如 `%USERPROFILE%\.local\bin`、`.cargo\bin`、`%LOCALAPPDATA%\Volta\bin`、`scoop\shims` 等）、管理员配置的系统级 `HKLM` 环境变量路径以及可识别的包管理器目录特征（Cargo / Scoop / Volta / Chocolatey / npm / pnpm / Go / Bun）自动跳过同级 `.exe` 扫描；若自定义多工具混放目录不在上述范围内，建议将其单独放置、关闭同级目录扫描，或改用开启严格模式的 **命令托管（`antlane shim add <名称> --strict`）** / `antlane run --fail-closed <命令>`。
+> - 对于通过 **npm / 脚本包装器**（`.cmd` → `node.exe` → `node_modules`）安装或存在多层子进程跳转的 CLI 工具，推荐使用 **透明 CLI 命令托管** 并显式传入 `--strict`（`antlane shim add <名称> --strict`，免去每次手动加前缀；注意普通托管默认**不开启**严格模式），或使用 `antlane run --fail-closed <命令>` 启动：整棵子进程树才会隔离继承代理并绑定服务持有的内核 `KILL_ON_JOB_CLOSE` 防泄漏作业，无需锁定全局共享的 `node.exe`。
 > - 若确实需要为某个特定 `node.exe` / `python.exe` 等共享运行时实例创建应用规则，请启用 **精细进程过滤（命令行 / 工作目录）** 以避免影响其他脚本；此类过滤规则仅在运行时生效，不安装映像级持久 WFP 网络锁。
 
 ---
@@ -118,12 +118,21 @@ antlane shim doctor
 | `antlane-service.exe status` | 通过 Named Pipe IPC 查询当前引擎与诊断状态（输出 JSON） |
 | `antlane-service.exe stop` | 通过 IPC 优雅停止正在运行的守护进程 |
 | `antlane-service.exe wfp-status` | 查询当前生效的 Antlane WFP 内核规则（输出 JSON） |
-| `antlane-service.exe unlock-all` | **紧急解除**所有持久化的 Antlane WFP 内核封锁规则 |
+| `antlane-service.exe unlock-all` | **紧急解除**：清除所有持久化的 Antlane WFP 拦截规则，并持久化关闭所有配置方案的 Kill Switch、禁用已启用的 `Block` 规则、将默认阻断策略重置为直连及停用网络自动化 |
 
 > [!WARNING]
 > **紧急解除网络锁**：当目标应用因开启了「内核网络锁」且服务处于离线/异常状态而无法联网时，您可以通过以下任一方式立即恢复联网：
 > 1. 在桌面端进入 **「设置」** → 点击 **「紧急解除网络锁」**；
-> 2. 在**管理员权限**的 PowerShell 中执行：
+> 2. 在**管理员权限**的 PowerShell 中按您的安装方式执行：
 >    ```powershell
+>    # 标准安装版（默认安装目录）
+>    & "C:\Program Files\Antlane\antlane-service.exe" unlock-all
+>
+>    # 绿色便携版（在解压目录下执行，如 D:\Tools\Antlane\）
+>    .\antlane-service.exe unlock-all
+>
+>    # 从源码构建（在仓库根目录执行）
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
+>
+> **影响范围与恢复方式**：该操作除清除所有持久化 WFP 拦截规则外，还会将以下修改持久化写入配置：**关闭所有配置方案中的 Kill Switch、禁用已启用的 `Block` 规则、将默认 `Block` 应用策略重置为 `Direct`（直连）、并停用网络自动化**（保留局域网暴露防护）。恢复联网后，请前往桌面端重新开启所需方案的 Kill Switch / `Block` 规则、默认策略与网络自动化，或从备份/快照还原配置。

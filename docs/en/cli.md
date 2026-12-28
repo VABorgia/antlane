@@ -50,8 +50,8 @@ antlane run -p MyProxy -- -custom-tool.exe --help
 
 > [!TIP]
 > **Tips for CLI tools (e.g., Claude Code, Codex)**:
-> - When using persistent App Rules with WFP Kill Switch, prefer **native standalone `.exe` installs**. For `LocalSystem` trust-boundary and boot-time consistency, Antlane skips sibling `.exe` scanning only for default Windows shared CLI directories (e.g., `%USERPROFILE%\.local\bin`, `.cargo\bin`, `%LOCALAPPDATA%\Volta\bin`, `scoop\shims`), administrator-configured machine `HKLM` environment paths, and recognized package-manager markers (Cargo / Scoop / Volta / Chocolatey / npm / pnpm / Go / Bun). If you place multiple unrelated CLIs in a custom folder outside those, isolate the `.exe`, disable sibling scanning, or use **CLI Shims (`antlane shim`)** / `antlane run --fail-closed <command>`.
-> - For **npm / script-wrapped** CLIs (`.cmd` → `node.exe` → `node_modules`) or multi-hop child processes, use **transparent CLI Shims (`antlane shim`)** (no need to prefix commands manually) or launch via `antlane run --fail-closed <command>` for isolated process-tree proxying and kernel `KILL_ON_JOB_CLOSE` fail-closed protection without locking global `node.exe`.
+> - When using persistent App Rules with WFP Kill Switch, prefer **native standalone `.exe` installs**. For `LocalSystem` trust-boundary and boot-time consistency, Antlane skips sibling `.exe` scanning only for default Windows shared CLI directories (e.g., `%USERPROFILE%\.local\bin`, `.cargo\bin`, `%LOCALAPPDATA%\Volta\bin`, `scoop\shims`), administrator-configured machine `HKLM` environment paths, and recognized package-manager markers (Cargo / Scoop / Volta / Chocolatey / npm / pnpm / Go / Bun). If you place multiple unrelated CLIs in a custom folder outside those, isolate the `.exe`, disable sibling scanning, or use a strict **CLI Shim (`antlane shim add <name> --strict`)** / `antlane run --fail-closed <command>`.
+> - For **npm / script-wrapped** CLIs (`.cmd` → `node.exe` → `node_modules`) or multi-hop child processes, use **transparent CLI Shims** with `--strict` enabled (`antlane shim add <name> --strict` — plain shims have strict mode **off by default**) or launch via `antlane run --fail-closed <command>`: only in strict mode does Antlane bind the service-owned kernel `KILL_ON_JOB_CLOSE` fail-closed Job Object for isolated process-tree protection without locking global `node.exe`.
 > - If you need an App Rule for a specific `node.exe` / `python.exe` instance, enable **Fine-Grained Process Filtering (Cmdline / CWD)** so unrelated scripts are unaffected; filtered rules operate dynamically at runtime without installing image-level persistent WFP locks.
 
 ---
@@ -118,12 +118,21 @@ Using `antlane.com` (or `antlane.exe inbound`), you can inspect configured local
 | `antlane-service.exe status` | Query live engine & diagnostics status over Named Pipe IPC (JSON) |
 | `antlane-service.exe stop` | Gracefully stop a running daemon via IPC |
 | `antlane-service.exe wfp-status` | Inspect currently active Antlane WFP kernel filters (JSON) |
-| `antlane-service.exe unlock-all` | **Emergency unlock**: remove all persistent Antlane WFP block filters |
+| `antlane-service.exe unlock-all` | **Emergency unlock**: remove all persistent Antlane WFP block filters and persist disabling Kill Switch, enabled `Block` rules, `Block` default policies, and network automation across all presets |
 
 > [!WARNING]
 > **Emergency Unlock**: If a target app has Kill Switch armed and cannot connect while the background service is offline or stopped, restore connectivity immediately using either method:
 > 1. Open **Settings** in the GUI and click **Emergency Unlock**;
-> 2. Run in an **elevated Administrator PowerShell**:
+> 2. Run in an **elevated Administrator PowerShell** using the path for your installation type:
 >    ```powershell
+>    # Windows Installer (default install path)
+>    & "C:\Program Files\Antlane\antlane-service.exe" unlock-all
+>
+>    # Portable ZIP (run inside the extracted folder, e.g. D:\Tools\Antlane\)
+>    .\antlane-service.exe unlock-all
+>
+>    # Build from source (run from the repository root)
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
+>
+> **Scope of persisted changes & recovery**: In addition to removing all persistent WFP block filters, this command persists the following changes to disk: **disables Kill Switch in all presets, disables enabled `Block` rules, resets any `Block` default app policy to `Direct`, and disables network automation** (while keeping LAN Exposure Guard intact). After connectivity is restored, re-enable your desired Kill Switch / `Block` rules, default policy, and network automation in the GUI, or restore from a backup/snapshot.

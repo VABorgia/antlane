@@ -29,10 +29,19 @@
 > [!WARNING]
 > **紧急解除网络锁**：当目标应用因开启了「内核网络锁」且服务处于离线 / 异常状态而无法联网时，可通过以下任一方式立即恢复联网：
 > 1. 在桌面端进入 **「设置」** → 点击 **「紧急解除网络锁」**；
-> 2. 在**管理员权限**的 PowerShell 中执行：
+> 2. 在**管理员权限**的 PowerShell 中按您的安装方式执行：
 >    ```powershell
+>    # 标准安装版（默认安装目录）
+>    & "C:\Program Files\Antlane\antlane-service.exe" unlock-all
+>
+>    # 绿色便携版（在解压目录下执行，如 D:\Tools\Antlane\）
+>    .\antlane-service.exe unlock-all
+>
+>    # 从源码构建（在仓库根目录执行）
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
+>
+> **影响范围与恢复方式**：该操作除清除所有持久化 WFP 拦截规则外，还会将以下修改持久化写入配置：**关闭所有配置方案中的 Kill Switch、禁用已启用的 `Block` 规则、将默认 `Block` 应用策略重置为 `Direct`（直连）、并停用网络自动化**（保留局域网暴露防护）。恢复联网后，请前往桌面端重新开启所需方案的 Kill Switch / `Block` 规则、默认策略与网络自动化，或从备份/快照还原配置。
 
 ---
 
@@ -67,7 +76,7 @@
 
 ### 3.2 共享运行时过滤的非 WFP 安全边界
 - 启用命令行或工作目录（CWD）过滤的共享运行时规则（如 `node.exe`、`python.exe`、`pwsh.exe` 等）仅在服务运行期间动态生效，**不会安装 WFP 映像级持久网络锁**，避免误锁共享同一运行时的其他脚本。
-- 若需对 npm / 脚本包装类 CLI 实现严格防泄漏，请使用 `antlane shim` 或 `antlane run --fail-closed`，绑定服务持有的 `KILL_ON_JOB_CLOSE` 内核作业（详情见 [CLI 手册](./cli.md)）。
+- 若需对 npm / 脚本包装类 CLI 实现严格防泄漏，注意 `antlane shim` 默认**不开启**严格模式：请使用 `antlane shim add <名称> --strict`（或在 **「应用规则 → 命令托管」** 中开启严格防泄漏）或 `antlane run --fail-closed`，才会绑定服务持有的 `KILL_ON_JOB_CLOSE` 内核作业（详情见 [CLI 手册](./cli.md)）。
 
 ### 3.3 局域网暴露防护（LAN Exposure Guard）
 - 独立于网络自动切换规则，支持 **「仅公用网络」** 与 **「仅信任匹配网络」** 两种模式。

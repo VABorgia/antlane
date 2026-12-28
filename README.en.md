@@ -111,12 +111,12 @@ antlane shim add claude --strict -t Japan
 # List and switch configuration presets
 antlane preset list
 antlane preset use Work
-
-# Emergency unlock all persistent WFP Kill Switch filters (elevated PowerShell)
-.\antlane-service.exe unlock-all
 ```
 
-> See the [CLI Guide](./docs/en/cli.md) for full `antlane run` / `shim` / `preset` / `inbound` / `antlane-service.exe` options, and the [Security Guide](./docs/en/security.md) for Kill Switch recovery details.
+> See the [CLI Guide](./docs/en/cli.md) for full `antlane run` / `shim` / `preset` / `inbound` / `antlane-service.exe` options.
+
+> [!WARNING]
+> **Emergency Unlock**: Use only to restore connectivity when an app with Kill Switch enabled cannot connect while the service is offline or stopped. Running `antlane-service.exe unlock-all` (or clicking **Settings → Emergency Unlock** in the GUI) clears all persistent WFP block filters **and persists** disabling Kill Switch across **all presets**, disabling enabled `Block` rules, resetting a `Block` default app policy to `Direct`, and disabling network automation (LAN Exposure Guard stays intact). Afterward, re-enable those policies and automation in the GUI or restore from a backup/snapshot. See the [Security Guide](./docs/en/security.md) for exact Installer, Portable, and source-build command paths.
 
 ---
 

@@ -111,12 +111,12 @@ antlane shim add claude --strict -t Japan
 # Список и переключение пресетов
 antlane preset list
 antlane preset use Work
-
-# Экстренное снятие всех постоянных блокировок WFP (PowerShell от имени администратора)
-.\antlane-service.exe unlock-all
 ```
 
-> Полный справочник `antlane run` / `shim` / `preset` / `inbound` / `antlane-service.exe` доступен в [CLI Guide (EN)](./docs/en/cli.md), а аварийное восстановление сети — в [Security Guide (EN)](./docs/en/security.md).
+> Полный справочник `antlane run` / `shim` / `preset` / `inbound` / `antlane-service.exe` доступен в [CLI Guide (EN)](./docs/en/cli.md).
+
+> [!WARNING]
+> **Экстренная разблокировка (Emergency Unlock)**: используйте только для восстановления сети, если приложение с Kill Switch не может подключиться при остановленной или неисправной службе. Команда `antlane-service.exe unlock-all` (или кнопка **Settings → Emergency Unlock** в GUI) не только удаляет все постоянные фильтры WFP, но и **сохраняет на диск** отключение Kill Switch во **всех пресетах**, отключение активных правил `Block`, сброс политики по умолчанию `Block` на `Direct` и отключение сетевой автоматизации (защита LAN Exposure Guard сохраняется). После восстановления включите нужные политики и автоматизацию обратно в GUI или восстановите резервную копию. Точные пути запуска для установщика, портативной версии и сборки из исходников см. в [Security Guide (EN)](./docs/en/security.md).
 
 ---
 

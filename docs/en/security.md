@@ -29,10 +29,19 @@ This document details Antlane's kernel-level leak protection, DNS / QUIC / IPv6 
 > [!WARNING]
 > **Emergency Unlock**: If a target app has Kill Switch armed and cannot connect while the background service is offline or stopped, restore connectivity immediately using either method:
 > 1. Open **Settings** in the GUI and click **Emergency Unlock**;
-> 2. Run in an **elevated Administrator PowerShell**:
+> 2. Run in an **elevated Administrator PowerShell** using the path for your installation type:
 >    ```powershell
+>    # Windows Installer (default install path)
+>    & "C:\Program Files\Antlane\antlane-service.exe" unlock-all
+>
+>    # Portable ZIP (run inside the extracted folder, e.g. D:\Tools\Antlane\)
+>    .\antlane-service.exe unlock-all
+>
+>    # Build from source (run from the repository root)
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
+>
+> **Scope of persisted changes & recovery**: In addition to removing all persistent WFP block filters, this command persists the following changes to disk: **disables Kill Switch in all presets, disables enabled `Block` rules, resets any `Block` default app policy to `Direct`, and disables network automation** (while keeping LAN Exposure Guard intact). After connectivity is restored, re-enable your desired Kill Switch / `Block` rules, default policy, and network automation in the GUI, or restore from a backup/snapshot.
 
 ---
 
@@ -67,7 +76,7 @@ This document details Antlane's kernel-level leak protection, DNS / QUIC / IPv6 
 
 ### 3.2 Shared-Runtime Non-WFP Boundary
 - Rules with active command-line or working-directory (CWD) filters on shared runtimes (`node.exe`, `python.exe`, `pwsh.exe`, etc.) apply dynamically at runtime only and **do not install image-level persistent WFP Kill Switch filters**, preventing accidental blocking of unrelated scripts sharing the runtime.
-- For strict fail-closed protection on npm / script-wrapped CLIs, use `antlane shim` or `antlane run --fail-closed`, which bind a service-owned `KILL_ON_JOB_CLOSE` Job Object (see the [CLI Guide](./cli.md)).
+- For strict fail-closed protection on npm / script-wrapped CLIs, note that `antlane shim` has strict mode **off by default**: use `antlane shim add <name> --strict` (or enable strict mode in **App Rules → CLI Shims**) or `antlane run --fail-closed` to bind the service-owned `KILL_ON_JOB_CLOSE` Job Object (see the [CLI Guide](./cli.md)).
 
 ### 3.3 LAN Exposure Guard
 - Independent from network auto-switching rules, supporting **Public Network Only** and **Strict Trusted Only** modes.
