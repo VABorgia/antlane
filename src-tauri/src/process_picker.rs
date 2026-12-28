@@ -708,10 +708,6 @@ fn query_process_instance_preview(pid: u32) -> RunningProcessInstance {
     }
 }
 
-pub fn list_running_processes_local() -> Vec<RunningProcessInfo> {
-    list_running_processes_local_with_instances(false)
-}
-
 pub fn list_running_processes_local_with_instances(
     include_instances: bool,
 ) -> Vec<RunningProcessInfo> {
@@ -812,7 +808,7 @@ mod tests {
 
     #[test]
     fn local_list_running_processes_deduplicates_and_excludes_protected_exes() {
-        let items = list_running_processes_local();
+        let items = list_running_processes_local_with_instances(false);
         let mut seen = std::collections::HashSet::new();
         for item in &items {
             assert!(is_absolute_win_path(&item.exe_path));
