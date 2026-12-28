@@ -8,14 +8,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    HANDLE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{OpenMutexW, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -32,10 +37,15 @@ const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ETAG_CACHE_ENTRIES: usize = 8;
 const MAX_WEB_ASSET_PROBES: usize = 3;
 const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IN_MEMORY_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_UNCOMPRESSED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 384 * 1024 * 1024;
 const LAST_ERROR_FILENAME: &str = "last-update-error.txt";
+const CURRENT_UPDATE_DIR_NAME: &str = "current";
+const FILE_MUTATION_MUTEX_NAME: &str = r"Global\AntlaneFileMutationLock";
 const AUTO_CHECK_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+
+const MANDATORY_STAGE_BINARIES: &[&str] = &["antlane.exe", "antlane-service.exe"];
 
 const ALLOWED_STAGE_FILES: &[&str] = &[
     "antlane.exe",
@@ -1250,6 +1260,144 @@ fn validate_repair_checksums(
     Ok(())
 }
 
+fn is_reparse_point(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok((meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn existing_target_file_matches_sha256(path: &Path, expected_hash: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return false;
+    }
+    sha256_file_hex(path)
+        .map(|actual| actual.eq_ignore_ascii_case(expected_hash))
+        .unwrap_or(false)
+}
+
+fn hash_zip_entry_in_memory<R: Read>(reader: R, cap: u64) -> Result<(u64, String), String> {
+    let mut limited = reader.take(cap.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut copied: u64 = 0;
+    loop {
+        let n = limited
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading archive entry: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > cap {
+            return Err("Decompressed size exceeded safety limit".to_string());
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((copied, bytes_to_hex(&hasher.finalize())))
+}
+
+fn format_updater_av_hint(
+    locale: crate::tray::AppLocale,
+    path: &Path,
+    expected_sha256: Option<&str>,
+    io_err: &std::io::Error,
+) -> Option<String> {
+    const ERROR_ACCESS_DENIED_CODE: i32 = 5;
+    const ERROR_VIRUS_INFECTED: i32 = 225;
+    const ERROR_VIRUS_DELETED: i32 = 226;
+
+    let suspected_av = matches!(
+        io_err.raw_os_error(),
+        Some(ERROR_VIRUS_INFECTED | ERROR_VIRUS_DELETED | ERROR_ACCESS_DENIED_CODE)
+    ) || io_err.kind() == std::io::ErrorKind::NotFound;
+    if !suspected_av {
+        return None;
+    }
+
+    let path_str = path.to_string_lossy();
+    let sha_suffix = expected_sha256
+        .map(|h| format!(" (SHA-256: {h})"))
+        .unwrap_or_default();
+    let msg = match locale {
+        crate::tray::AppLocale::ZhCn => {
+            format!("疑似被杀毒软件拦截：'{path_str}'{sha_suffix}。可将此固定路径或 SHA-256 加入白名单后重试。")
+        }
+        crate::tray::AppLocale::ZhTw => {
+            format!("疑似遭防毒軟體攔截：'{path_str}'{sha_suffix}。可將此固定路徑或 SHA-256 加入白名單後重試。")
+        }
+        crate::tray::AppLocale::En => {
+            format!("Possible antivirus interception at '{path_str}'{sha_suffix}. You can allowlist this fixed path or SHA-256 and retry.")
+        }
+        crate::tray::AppLocale::Ru => {
+            format!("Возможная блокировка антивирусом: '{path_str}'{sha_suffix}. Добавьте этот фиксированный путь или SHA-256 в исключения и повторите.")
+        }
+    };
+    Some(msg)
+}
+
+fn attach_updater_av_hint(
+    base_msg: String,
+    locale: crate::tray::AppLocale,
+    path: &Path,
+    expected_sha256: Option<&str>,
+    io_err: &std::io::Error,
+) -> String {
+    if let Some(hint) = format_updater_av_hint(locale, path, expected_sha256, io_err) {
+        format!("{base_msg} {hint}")
+    } else {
+        base_msg
+    }
+}
+
+fn update_in_progress_error(locale: crate::tray::AppLocale) -> String {
+    match locale {
+        crate::tray::AppLocale::ZhCn => {
+            "另一个 Antlane 安装、卸载或更新操作正在进行，请稍候完成后重试。".to_string()
+        }
+        crate::tray::AppLocale::ZhTw => {
+            "另一個 Antlane 安裝、解除安裝或更新操作正在進行，請稍候完成後重試。".to_string()
+        }
+        crate::tray::AppLocale::En => {
+            "Another Antlane installation, uninstallation, or update is currently in progress. Please wait for it to finish and retry."
+                .to_string()
+        }
+        crate::tray::AppLocale::Ru => {
+            "Сейчас выполняется другая установка, удаление или обновление Antlane. Дождитесь завершения и повторите попытку."
+                .to_string()
+        }
+    }
+}
+
+fn is_file_mutation_lock_held() -> bool {
+    let wide: Vec<u16> = FILE_MUTATION_MUTEX_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr());
+        if !handle.is_null() {
+            CloseHandle(handle);
+            return true;
+        }
+        let err = GetLastError();
+        if err == ERROR_ACCESS_DENIED {
+            return true;
+        }
+        err != ERROR_FILE_NOT_FOUND
+    }
+}
+
+#[derive(Debug, Default)]
+struct ExtractedStageResult {
+    staged_hashes: HashMap<String, String>,
+    unchanged_target_hashes: HashMap<String, String>,
+}
+
 #[cfg(test)]
 fn extract_and_verify_zip(
     zip_path: &Path,
@@ -1264,6 +1412,7 @@ fn extract_and_verify_zip(
     )
 }
 
+#[cfg(test)]
 fn extract_and_verify_zip_with_requirements(
     zip_path: &Path,
     stage_dir: &Path,
@@ -1271,19 +1420,39 @@ fn extract_and_verify_zip_with_requirements(
     requirement: RepairRequirement,
 ) -> Result<HashMap<String, String>, String> {
     let file = File::open(zip_path).map_err(|e| format!("Failed opening archive: {e}"))?;
+    let res = extract_and_verify_zip_from_reader(
+        file,
+        stage_dir,
+        None,
+        checksums,
+        requirement,
+        crate::tray::AppLocale::En,
+    )?;
+    Ok(res.staged_hashes)
+}
+
+fn extract_and_verify_zip_from_reader<R: Read + Seek>(
+    reader: R,
+    stage_dir: &Path,
+    target_dir: Option<&Path>,
+    checksums: &HashMap<String, String>,
+    requirement: RepairRequirement,
+    locale: crate::tray::AppLocale,
+) -> Result<ExtractedStageResult, String> {
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Invalid release zip archive: {e}"))?;
+        zip::ZipArchive::new(reader).map_err(|e| format!("Invalid release zip archive: {e}"))?;
 
     let allowed: HashSet<&str> = ALLOWED_STAGE_FILES.iter().copied().collect();
     let mut seen_files: HashSet<String> = HashSet::new();
-    let mut verified_hashes: HashMap<String, String> = HashMap::new();
+    let mut staged_hashes: HashMap<String, String> = HashMap::new();
+    let mut unchanged_target_hashes: HashMap<String, String> = HashMap::new();
     let mut total_uncompressed: u64 = 0;
 
     fs::create_dir_all(stage_dir)
         .map_err(|e| format!("Failed creating stage directory: {e}"))?;
 
     for idx in 0..archive.len() {
-        let entry = archive
+        let mut entry = archive
             .by_index(idx)
             .map_err(|e| format!("Failed reading zip entry #{idx}: {e}"))?;
         if entry.is_symlink() {
@@ -1329,11 +1498,50 @@ fn extract_and_verify_zip_with_requirements(
         let entry_mtime = entry.last_modified().and_then(zip_datetime_to_system_time);
         let remaining_budget = MAX_UNCOMPRESSED_TOTAL_BYTES.saturating_sub(total_uncompressed);
         let entry_cap = MAX_UNCOMPRESSED_FILE_BYTES.min(remaining_budget);
+
+        let is_mandatory_stage = MANDATORY_STAGE_BINARIES
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(canonical_name));
+        if !is_mandatory_stage {
+            if let (Some(expected_hash), Some(tdir)) = (checksums.get(&lower_key), target_dir) {
+                if existing_target_file_matches_sha256(&tdir.join(canonical_name), expected_hash) {
+                    let (copied, actual_hash) = hash_zip_entry_in_memory(&mut entry, entry_cap)
+                        .map_err(|e| format!("{e} while verifying {canonical_name}"))?;
+                    total_uncompressed = total_uncompressed.saturating_add(copied);
+                    if &actual_hash != expected_hash {
+                        return Err(format!(
+                            "Checksum mismatch for archive entry {canonical_name}: expected {expected_hash}, got {actual_hash}"
+                        ));
+                    }
+                    crate::app_log::info(&format!(
+                        "Skipping extraction of unchanged file (verified in memory): {canonical_name}"
+                    ));
+                    unchanged_target_hashes.insert(lower_key, actual_hash);
+                    continue;
+                }
+            }
+        }
+
+        let expected_hash_opt = checksums.get(&lower_key).map(String::as_str);
         let out_path = stage_dir.join(canonical_name);
-        let mut out_file = File::create(&out_path)
-            .map_err(|e| format!("Failed creating staged file {}: {e}", out_path.display()))?;
-        let copied = std::io::copy(&mut entry.take(entry_cap + 1), &mut out_file)
-            .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+        let mut out_file = File::create(&out_path).map_err(|e| {
+            attach_updater_av_hint(
+                format!("Failed creating staged file {}: {e}", out_path.display()),
+                locale,
+                &out_path,
+                expected_hash_opt,
+                &e,
+            )
+        })?;
+        let copied = std::io::copy(&mut entry.take(entry_cap + 1), &mut out_file).map_err(|e| {
+            attach_updater_av_hint(
+                format!("Failed extracting {}: {e}", out_path.display()),
+                locale,
+                &out_path,
+                expected_hash_opt,
+                &e,
+            )
+        })?;
         if copied > entry_cap {
             return Err(format!(
                 "Decompressed size exceeded safety limit while extracting {canonical_name}"
@@ -1341,15 +1549,49 @@ fn extract_and_verify_zip_with_requirements(
         }
         total_uncompressed = total_uncompressed.saturating_add(copied);
 
-        out_file
-            .flush()
-            .map_err(|e| format!("Failed flushing {}: {e}", out_path.display()))?;
+        out_file.flush().map_err(|e| {
+            attach_updater_av_hint(
+                format!("Failed flushing {}: {e}", out_path.display()),
+                locale,
+                &out_path,
+                expected_hash_opt,
+                &e,
+            )
+        })?;
         if let Some(mtime) = entry_mtime {
             let _ = out_file.set_modified(mtime);
         }
         drop(out_file);
 
-        let actual_hash = sha256_file_hex(&out_path)?;
+        let actual_hash = {
+            let mut file = File::open(&out_path).map_err(|e| {
+                attach_updater_av_hint(
+                    format!("Failed opening {}: {e}", out_path.display()),
+                    locale,
+                    &out_path,
+                    expected_hash_opt,
+                    &e,
+                )
+            })?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = file.read(&mut buf).map_err(|e| {
+                    attach_updater_av_hint(
+                        format!("Failed reading {}: {e}", out_path.display()),
+                        locale,
+                        &out_path,
+                        expected_hash_opt,
+                        &e,
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            bytes_to_hex(&hasher.finalize())
+        };
         let is_mandatory_bin = MANDATORY_HASH_BINARIES
             .iter()
             .any(|b| b.eq_ignore_ascii_case(canonical_name));
@@ -1364,10 +1606,10 @@ fn extract_and_verify_zip_with_requirements(
                 "SHA256SUMS.txt does not list expected hash for extracted binary {canonical_name}"
             ));
         }
-        verified_hashes.insert(lower_key, actual_hash);
+        staged_hashes.insert(lower_key, actual_hash);
     }
 
-    for required in ["antlane.exe", "antlane-service.exe"] {
+    for required in MANDATORY_STAGE_BINARIES {
         if !stage_dir.join(required).is_file() {
             return Err(format!(
                 "Update archive does not contain required binary: {required}"
@@ -1382,19 +1624,19 @@ fn extract_and_verify_zip_with_requirements(
     };
     for required in repair_files {
         let lower = required.to_ascii_lowercase();
-        if !stage_dir.join(required).is_file() {
+        let in_stage = stage_dir.join(required).is_file() && staged_hashes.contains_key(&lower);
+        let unchanged_ok = unchanged_target_hashes.contains_key(&lower);
+        if !checksums.contains_key(&lower) || (!in_stage && !unchanged_ok) {
             return Err(format!(
-                "{repair_label} repair archive does not contain required file: {required}"
-            ));
-        }
-        if !checksums.contains_key(&lower) || !verified_hashes.contains_key(&lower) {
-            return Err(format!(
-                "{repair_label} repair archive failed hash verification coverage for: {required}"
+                "{repair_label} repair archive does not contain or verify required file: {required}"
             ));
         }
     }
 
-    Ok(verified_hashes)
+    Ok(ExtractedStageResult {
+        staged_hashes,
+        unchanged_target_hashes,
+    })
 }
 
 pub fn format_windows_arg(arg: &str) -> String {
@@ -1551,15 +1793,87 @@ fn read_and_clear_error_file(error_file: &Path) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+fn expected_ready_payload(token: &str) -> String {
+    format!("READY {token}")
+}
+
+fn is_valid_ready_file(ready_file: &Path, expected_token: &str) -> bool {
+    if is_reparse_point(ready_file).unwrap_or(true) {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(ready_file) else {
+        return false;
+    };
+    content.trim() == expected_ready_payload(expected_token)
+}
+
+fn prepare_clean_work_dir(base_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    if is_reparse_point(base_dir).unwrap_or(true) {
+        return Err(format!(
+            "Refusing symlink or reparse point update base directory: {}",
+            base_dir.display()
+        ));
+    }
+    fs::create_dir_all(base_dir)
+        .map_err(|e| format!("Failed creating updates directory: {e}"))?;
+
+    // Best-effort cleanup of legacy `update-*` directories.
+    if let Ok(entries) = fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().starts_with("update-")
+                || is_reparse_point(&path).unwrap_or(true)
+            {
+                continue;
+            }
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    let work_dir = base_dir.join(CURRENT_UPDATE_DIR_NAME);
+    if is_reparse_point(&work_dir).unwrap_or(true) {
+        return Err(format!(
+            "Refusing symlink or reparse point update directory: {}",
+            work_dir.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&work_dir) {
+        let remove_res = if meta.is_dir() {
+            fs::remove_dir_all(&work_dir)
+        } else {
+            fs::remove_file(&work_dir)
+        };
+        remove_res.map_err(|e| {
+            format!(
+                "Failed clearing previous update directory '{}': {e}",
+                work_dir.display()
+            )
+        })?;
+    }
+
+    fs::create_dir(&work_dir)
+        .map_err(|e| format!("Failed creating fresh update folder '{}': {e}", work_dir.display()))?;
+    let stage_dir = work_dir.join("stage");
+    fs::create_dir(&stage_dir)
+        .map_err(|e| format!("Failed creating fresh stage folder '{}': {e}", stage_dir.display()))?;
+    Ok((work_dir, stage_dir))
+}
+
 fn wait_for_updater_handshake_with_probe(
     ready_file: &Path,
+    expected_token: &str,
     error_file: &Path,
     timeout: Duration,
     mut has_exited: impl FnMut() -> bool,
 ) -> Result<(), HandshakeError> {
     let deadline = Instant::now() + timeout;
     loop {
-        if ready_file.is_file() {
+        if is_valid_ready_file(ready_file, expected_token) {
             return Ok(());
         }
         if has_exited() {
@@ -1574,7 +1888,7 @@ fn wait_for_updater_handshake_with_probe(
         std::thread::sleep(Duration::from_millis(50).min(deadline - now));
     }
 
-    if ready_file.is_file() {
+    if is_valid_ready_file(ready_file, expected_token) {
         return Ok(());
     }
     if let Some(msg) = read_and_clear_error_file(error_file) {
@@ -1593,9 +1907,18 @@ fn launch_elevated_updater(
     new_version: &str,
     error_file: &Path,
     ready_file: &Path,
+    ready_token: &str,
     verified_hashes: &HashMap<String, String>,
+    unchanged_target_hashes: &HashMap<String, String>,
 ) -> Result<(), HandshakeError> {
-    let _ = fs::remove_file(ready_file);
+    if let Err(err) = fs::remove_file(ready_file) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(HandshakeError::UpdaterExited(format!(
+                "Failed removing stale updater ready marker '{}': {err}",
+                ready_file.display()
+            )));
+        }
+    }
 
     let mut args = vec![
         "apply-update".to_string(),
@@ -1612,6 +1935,8 @@ fn launch_elevated_updater(
         format_windows_arg(&error_file.to_string_lossy()),
         "--ready-file".to_string(),
         format_windows_arg(&ready_file.to_string_lossy()),
+        "--ready-token".to_string(),
+        format_windows_arg(ready_token),
     ];
 
     let mut sorted_keys: Vec<&String> = verified_hashes.keys().collect();
@@ -1619,6 +1944,15 @@ fn launch_elevated_updater(
     for key in sorted_keys {
         if let Some(hash) = verified_hashes.get(key) {
             args.push("--verify-sha256".to_string());
+            args.push(format_windows_arg(&format!("{key}={hash}")));
+        }
+    }
+
+    let mut existing_keys: Vec<&String> = unchanged_target_hashes.keys().collect();
+    existing_keys.sort();
+    for key in existing_keys {
+        if let Some(hash) = unchanged_target_hashes.get(key) {
+            args.push("--verify-existing-sha256".to_string());
             args.push(format_windows_arg(&format!("{key}={hash}")));
         }
     }
@@ -1663,17 +1997,28 @@ fn launch_elevated_updater(
 
     let proc_guard = ProcessHandleGuard(sei.hProcess);
     let handle_raw = proc_guard.0;
-    wait_for_updater_handshake_with_probe(ready_file, error_file, Duration::from_secs(30), || {
-        !handle_raw.is_null() && unsafe { WaitForSingleObject(handle_raw, 0) == WAIT_OBJECT_0 }
-    })
+    wait_for_updater_handshake_with_probe(
+        ready_file,
+        ready_token,
+        error_file,
+        Duration::from_secs(30),
+        || {
+            !handle_raw.is_null() && unsafe { WaitForSingleObject(handle_raw, 0) == WAIT_OBJECT_0 }
+        },
+    )
 }
 
-async fn download_zip(
+enum DownloadedZip {
+    InMemory(Vec<u8>),
+    OnDisk(PathBuf),
+}
+
+async fn download_zip_payload(
     app: &AppHandle,
     url: &str,
-    zip_path: &Path,
+    spill_path: &Path,
     proxy: Option<&UpdateProxySpec>,
-) -> Result<(u64, Option<u64>, String), String> {
+) -> Result<(u64, Option<u64>, String, DownloadedZip), String> {
     if !is_allowed_github_url(url) {
         return Err(format!("Blocked non-GitHub URL: {url}"));
     }
@@ -1697,8 +2042,25 @@ async fn download_zip(
         }
     }
 
-    let mut zip_file = File::create(zip_path)
-        .map_err(|e| format!("Failed creating {}: {e}", zip_path.display()))?;
+    let use_disk_immediately = total_bytes.is_some_and(|t| t > MAX_IN_MEMORY_ZIP_BYTES);
+    let mut mem_buf: Vec<u8> = if use_disk_immediately {
+        Vec::new()
+    } else if let Some(total) = total_bytes {
+        let mut v = Vec::new();
+        let _ = v.try_reserve(total as usize);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut disk_file: Option<File> = if use_disk_immediately {
+        Some(
+            File::create(spill_path)
+                .map_err(|e| format!("Failed creating {}: {e}", spill_path.display()))?,
+        )
+    } else {
+        None
+    };
+
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
@@ -1712,14 +2074,33 @@ async fn download_zip(
             Ok(chunk) => {
                 downloaded = downloaded.saturating_add(chunk.len() as u64);
                 if downloaded > MAX_ZIP_BYTES {
-                    drop(zip_file);
-                    let _ = fs::remove_file(zip_path);
+                    drop(disk_file);
+                    let _ = fs::remove_file(spill_path);
                     return Err("Downloaded archive exceeded 256 MB safety limit".to_string());
                 }
-                if let Err(e) = zip_file.write_all(&chunk) {
-                    drop(zip_file);
-                    let _ = fs::remove_file(zip_path);
-                    return Err(format!("Failed writing update package: {e}"));
+                if disk_file.is_none() && downloaded > MAX_IN_MEMORY_ZIP_BYTES {
+                    // Spill buffered archive to disk only when larger than the in-memory budget.
+                    let mut f = File::create(spill_path)
+                        .map_err(|e| format!("Failed creating {}: {e}", spill_path.display()))?;
+                    if !mem_buf.is_empty() {
+                        if let Err(e) = f.write_all(&mem_buf) {
+                            drop(f);
+                            let _ = fs::remove_file(spill_path);
+                            return Err(format!("Failed writing update package: {e}"));
+                        }
+                        mem_buf.clear();
+                        mem_buf.shrink_to_fit();
+                    }
+                    disk_file = Some(f);
+                }
+                if let Some(ref mut f) = disk_file {
+                    if let Err(e) = f.write_all(&chunk) {
+                        drop(disk_file);
+                        let _ = fs::remove_file(spill_path);
+                        return Err(format!("Failed writing update package: {e}"));
+                    }
+                } else {
+                    mem_buf.extend_from_slice(&chunk);
                 }
                 hasher.update(&chunk);
 
@@ -1734,17 +2115,21 @@ async fn download_zip(
                 }
             }
             Err(e) => {
-                drop(zip_file);
-                let _ = fs::remove_file(zip_path);
+                drop(disk_file);
+                let _ = fs::remove_file(spill_path);
                 return Err(format!("Download interrupted: {e}"));
             }
         }
     }
 
-    zip_file
-        .flush()
-        .map_err(|e| format!("Failed flushing update package: {e}"))?;
-    drop(zip_file);
+    let payload = if let Some(mut f) = disk_file {
+        f.flush()
+            .map_err(|e| format!("Failed flushing update package: {e}"))?;
+        drop(f);
+        DownloadedZip::OnDisk(spill_path.to_path_buf())
+    } else {
+        DownloadedZip::InMemory(mem_buf)
+    };
 
     emit_progress(
         app,
@@ -1756,6 +2141,7 @@ async fn download_zip(
         downloaded,
         total_bytes,
         bytes_to_hex(&hasher.finalize()),
+        payload,
     ))
 }
 
@@ -2361,31 +2747,17 @@ async fn install_release_tag(
         .ok_or_else(|| "Unable to determine application install directory".to_string())?
         .to_path_buf();
 
+    let locale = current_app_locale(&app);
+    if is_file_mutation_lock_held() {
+        return Err(update_in_progress_error(locale));
+    }
+
     let base_dir = resolve_updates_base_dir(&target_dir)?;
+    let (work_dir, stage_dir) = prepare_clean_work_dir(&base_dir)?;
     for candidate in candidate_updates_base_dirs() {
         let _ = fs::remove_file(candidate.join(LAST_ERROR_FILENAME));
     }
     let error_file = base_dir.join(LAST_ERROR_FILENAME);
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let safe_tag: String = target
-        .tag
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let work_dir = base_dir.join(format!("update-{safe_tag}-{nonce}"));
-    let stage_dir = work_dir.join("stage");
-    fs::create_dir_all(&stage_dir)
-        .map_err(|e| format!("Failed creating temporary update folder: {e}"))?;
     let mut work_guard = WorkDirGuard::new(work_dir.clone());
 
     emit_progress(&app, "downloading", 0, None);
@@ -2417,12 +2789,13 @@ async fn install_release_tag(
             )
         })?;
 
-    let zip_path = work_dir.join("package.zip");
-    let (downloaded, _, actual_zip_hash) =
-        download_zip(&app, &target.asset_url, &zip_path, proxy.as_ref()).await?;
+    let spill_zip_path = work_dir.join("package.zip");
+    let (downloaded, _, actual_zip_hash, zip_payload) =
+        download_zip_payload(&app, &target.asset_url, &spill_zip_path, proxy.as_ref()).await?;
 
     emit_progress(&app, "verifying", downloaded, Some(downloaded));
     if actual_zip_hash != expected_zip_hash {
+        drop(zip_payload);
         return Err(format!(
             "SHA-256 verification failed for {}: expected {}, got {}",
             target.asset_name, expected_zip_hash, actual_zip_hash
@@ -2431,32 +2804,47 @@ async fn install_release_tag(
 
     emit_progress(&app, "extracting", downloaded, Some(downloaded));
     let stage_dir_clone = stage_dir.clone();
-    let zip_path_clone = zip_path.clone();
+    let target_dir_for_extract = target_dir.clone();
     let checksums_clone = checksums.clone();
-    let verified_hashes = tokio::task::spawn_blocking(move || {
-        extract_and_verify_zip_with_requirements(
-            &zip_path_clone,
+    let extracted = tokio::task::spawn_blocking(move || match zip_payload {
+        DownloadedZip::InMemory(bytes) => extract_and_verify_zip_from_reader(
+            Cursor::new(bytes),
             &stage_dir_clone,
+            Some(&target_dir_for_extract),
             &checksums_clone,
             repair_requirement,
-        )
+            locale,
+        ),
+        DownloadedZip::OnDisk(path) => {
+            let file = File::open(&path).map_err(|e| format!("Failed opening archive: {e}"))?;
+            extract_and_verify_zip_from_reader(
+                file,
+                &stage_dir_clone,
+                Some(&target_dir_for_extract),
+                &checksums_clone,
+                repair_requirement,
+                locale,
+            )
+        }
     })
     .await
     .map_err(|e| format!("Extraction task failed: {e}"))??;
 
-    let locale = app.state::<crate::tray::AppLifecycleState>().locale();
     let trusted_service_exe = crate::service_bootstrap::find_service_exe(locale)?;
 
     emit_progress(&app, "launching_updater", downloaded, Some(downloaded));
     let gui_pid = std::process::id();
     let new_version = target.tag.trim_start_matches(['v', 'V']).to_string();
-    let ready_file = work_dir.join("updater.ready");
+    let ready_token = uuid::Uuid::new_v4().simple().to_string();
+    let ready_file = work_dir.join(format!("updater-{ready_token}.ready"));
     let trusted_svc_clone = trusted_service_exe.clone();
     let target_dir_clone = target_dir.clone();
     let stage_dir_clone = stage_dir.clone();
     let error_file_clone = error_file.clone();
     let ready_file_clone = ready_file.clone();
-    let hashes_clone = verified_hashes.clone();
+    let ready_token_clone = ready_token.clone();
+    let hashes_clone = extracted.staged_hashes.clone();
+    let unchanged_hashes_clone = extracted.unchanged_target_hashes.clone();
     let launch_res = tokio::task::spawn_blocking(move || {
         launch_elevated_updater(
             &trusted_svc_clone,
@@ -2466,7 +2854,9 @@ async fn install_release_tag(
             &new_version,
             &error_file_clone,
             &ready_file_clone,
+            &ready_token_clone,
             &hashes_clone,
+            &unchanged_hashes_clone,
         )
     })
     .await
@@ -3065,13 +3455,15 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Ready file present -> Ok
-        let ready = dir.join("updater.ready");
+        // 1. Ready file with matching token -> Ok
+        let ready = dir.join("updater-tok123.ready");
         let err_file = dir.join("last-update-error.txt");
-        fs::write(&ready, "READY\n").unwrap();
+        let token = "tok123";
+        fs::write(&ready, "READY tok123\n").unwrap();
         assert_eq!(
             wait_for_updater_handshake_with_probe(
                 &ready,
+                token,
                 &err_file,
                 Duration::from_millis(200),
                 || false,
@@ -3080,10 +3472,28 @@ mod tests {
         );
         fs::remove_file(&ready).unwrap();
 
+        // 1b. Stale bare READY or wrong token MUST NOT succeed when updater exited
+        for stale in ["READY\n", "READY other-token\n", ""] {
+            fs::write(&ready, stale).unwrap();
+            let stale_res = wait_for_updater_handshake_with_probe(
+                &ready,
+                token,
+                &err_file,
+                Duration::from_millis(200),
+                || true,
+            );
+            assert!(
+                matches!(stale_res, Err(HandshakeError::UpdaterExited(_))),
+                "stale ready content {stale:?} must not pass handshake"
+            );
+            fs::remove_file(&ready).unwrap();
+        }
+
         // 2. Updater exits early with lock error recorded in error_file -> UpdaterExited & cleans file
         fs::write(&err_file, "Another Antlane installation is in progress.\n").unwrap();
         let exited = wait_for_updater_handshake_with_probe(
             &ready,
+            token,
             &err_file,
             Duration::from_millis(200),
             || true,
@@ -3099,6 +3509,7 @@ mod tests {
         // 3. Timeout while still running -> TimedOutStillRunning
         let timed_out = wait_for_updater_handshake_with_probe(
             &ready,
+            token,
             &err_file,
             Duration::from_millis(60),
             || false,
@@ -3109,6 +3520,42 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_clean_work_dir_fails_when_stale_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "antlane_gui_clean_work_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let (work, stage) = prepare_clean_work_dir(&base).unwrap();
+        assert_eq!(work, base.join(CURRENT_UPDATE_DIR_NAME));
+        assert_eq!(stage, work.join("stage"));
+
+        // Lock a stale file inside current\stage -> prepare_clean_work_dir must fail instead of proceeding.
+        let locked_file = stage.join("README.md");
+        fs::write(&locked_file, b"stale").unwrap();
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap();
+        assert!(prepare_clean_work_dir(&base).is_err());
+
+        drop(lock_handle);
+        let (work2, stage2) = prepare_clean_work_dir(&base).unwrap();
+        assert_eq!(work2, work);
+        assert!(!stage2.join("README.md").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -3374,5 +3821,186 @@ mod tests {
             select_updates(&current, releases, true).latest_tag.as_deref(),
             Some("v1.6.2")
         );
+    }
+
+    #[test]
+    fn extract_from_memory_skips_unchanged_optional_files_and_verifies_hashes() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "antlane_gui_mem_extract_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let target = root.join("target");
+        let stage = root.join("stage");
+        fs::create_dir_all(&target).unwrap();
+
+        let gui = b"gui-v2";
+        let svc = b"svc-v2";
+        let sys = b"windivert64-sys-unchanged";
+        let dll = b"windivert-dll-unchanged";
+        let mihomo = b"mihomo-unchanged";
+        let geoip = b"geoip-unchanged";
+
+        // Target already has identical core binaries + WinDivert + mihomo + geoip.
+        fs::write(target.join("antlane.exe"), gui).unwrap();
+        fs::write(target.join("antlane-service.exe"), svc).unwrap();
+        fs::write(target.join("WinDivert64.sys"), sys).unwrap();
+        fs::write(target.join("WinDivert.dll"), dll).unwrap();
+        fs::write(target.join("mihomo.exe"), mihomo).unwrap();
+        fs::write(target.join("geoip.metadb"), geoip).unwrap();
+
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("antlane.exe", gui.as_slice()),
+                ("antlane-service.exe", svc.as_slice()),
+                ("WinDivert64.sys", sys.as_slice()),
+                ("WinDivert.dll", dll.as_slice()),
+                ("mihomo.exe", mihomo.as_slice()),
+                ("geoip.metadb", geoip.as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let mut sums = HashMap::new();
+        for (name, data) in [
+            ("antlane.exe", gui.as_slice()),
+            ("antlane-service.exe", svc.as_slice()),
+            ("windivert64.sys", sys.as_slice()),
+            ("windivert.dll", dll.as_slice()),
+            ("mihomo.exe", mihomo.as_slice()),
+            ("geoip.metadb", geoip.as_slice()),
+        ] {
+            sums.insert(name.to_string(), bytes_to_hex(&Sha256::digest(data)));
+        }
+
+        let res = extract_and_verify_zip_from_reader(
+            Cursor::new(zip_bytes.clone()),
+            &stage,
+            Some(&target),
+            &sums,
+            RepairRequirement::None,
+            crate::tray::AppLocale::En,
+        )
+        .unwrap();
+
+        // Mandatory core binaries are always staged even when identical.
+        assert!(stage.join("antlane.exe").is_file());
+        assert!(stage.join("antlane-service.exe").is_file());
+        assert!(res.staged_hashes.contains_key("antlane.exe"));
+        assert!(res.staged_hashes.contains_key("antlane-service.exe"));
+
+        // Unchanged optional files (including WinDivert64.sys) must NOT be written to stage_dir.
+        for skipped in ["WinDivert64.sys", "WinDivert.dll", "mihomo.exe", "geoip.metadb"] {
+            assert!(!stage.join(skipped).exists(), "{skipped} should not be extracted");
+            assert!(res.unchanged_target_hashes.contains_key(&skipped.to_ascii_lowercase()));
+        }
+
+        // Repair mode (BundledMihomo) succeeds when geoip.metadb is already matching and mihomo.exe is missing in target.
+        fs::remove_file(target.join("mihomo.exe")).unwrap();
+        let repair_stage = root.join("stage_repair");
+        let repair_res = extract_and_verify_zip_from_reader(
+            Cursor::new(zip_bytes),
+            &repair_stage,
+            Some(&target),
+            &sums,
+            RepairRequirement::BundledMihomo,
+            crate::tray::AppLocale::En,
+        )
+        .unwrap();
+        assert!(repair_stage.join("mihomo.exe").is_file());
+        assert!(repair_res.staged_hashes.contains_key("mihomo.exe"));
+        assert!(!repair_stage.join("geoip.metadb").exists());
+        assert!(repair_res.unchanged_target_hashes.contains_key("geoip.metadb"));
+
+        // Tampered ZIP entry for an unchanged target file MUST still be rejected in memory.
+        let mut tampered_zip = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut tampered_zip));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("antlane.exe", gui.as_slice()),
+                ("antlane-service.exe", svc.as_slice()),
+                ("WinDivert64.sys", b"tampered-driver".as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let tampered_stage = root.join("stage_tampered");
+        assert!(extract_and_verify_zip_from_reader(
+            Cursor::new(tampered_zip),
+            &tampered_stage,
+            Some(&target),
+            &sums,
+            RepairRequirement::None,
+            crate::tray::AppLocale::En,
+        )
+        .is_err());
+        assert!(!tampered_stage.join("WinDivert64.sys").exists());
+
+        // Changed/missing WinDivert64.sys in target IS extracted normally.
+        fs::write(target.join("WinDivert64.sys"), b"older-driver").unwrap();
+        let changed_stage = root.join("stage_changed");
+        let mut changed_zip = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut changed_zip));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("antlane.exe", gui.as_slice()),
+                ("antlane-service.exe", svc.as_slice()),
+                ("WinDivert64.sys", sys.as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let changed_res = extract_and_verify_zip_from_reader(
+            Cursor::new(changed_zip),
+            &changed_stage,
+            Some(&target),
+            &sums,
+            RepairRequirement::None,
+            crate::tray::AppLocale::En,
+        )
+        .unwrap();
+        assert!(changed_stage.join("WinDivert64.sys").is_file());
+        assert!(changed_res.staged_hashes.contains_key("windivert64.sys"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_updater_av_hint_covers_av_errors_and_locales() {
+        let path = Path::new(r"C:\Users\u\AppData\Local\Antlane\updates\current\stage\WinDivert64.sys");
+        let hash = "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
+
+        for code in [225, 226, 5] {
+            let err = std::io::Error::from_raw_os_error(code);
+            let zh = format_updater_av_hint(crate::tray::AppLocale::ZhCn, path, Some(hash), &err)
+                .unwrap();
+            assert!(zh.contains("WinDivert64.sys") && zh.contains(hash) && zh.contains("杀毒软件"));
+            let en = format_updater_av_hint(crate::tray::AppLocale::En, path, Some(hash), &err)
+                .unwrap();
+            assert!(en.contains("WinDivert64.sys") && en.contains(hash) && en.contains("antivirus"));
+        }
+
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert!(format_updater_av_hint(crate::tray::AppLocale::ZhTw, path, None, &not_found).is_some());
+        assert!(format_updater_av_hint(crate::tray::AppLocale::Ru, path, None, &not_found).is_some());
+
+        let disk_full = std::io::Error::from_raw_os_error(112);
+        assert!(format_updater_av_hint(crate::tray::AppLocale::En, path, Some(hash), &disk_full).is_none());
     }
 }

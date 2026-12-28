@@ -43,6 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThrea
 
 const SERVICE_NAME: &str = "AntlaneService";
 const WINDIVERT_DRIVER_SERVICE: &str = "WinDivert";
+const PRIVATE_STAGE_CURRENT_DIR: &str = "current";
 const TOKEN_MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const UNINSTALL_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Antlane";
 
@@ -72,9 +73,23 @@ struct ApplyUpdateArgs {
     wait_gui_pid: Option<u32>,
     restart_gui: bool,
     verify_sha256: HashMap<String, String>,
+    verify_existing_sha256: HashMap<String, String>,
     error_file: Option<PathBuf>,
     ready_file: Option<PathBuf>,
+    ready_token: Option<String>,
     new_version: Option<String>,
+}
+
+fn parse_ready_token_arg(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!("Invalid --ready-token: {raw}");
+    }
+    Ok(raw.to_string())
 }
 
 fn parse_new_version_arg(raw: &str) -> Result<String> {
@@ -119,8 +134,10 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
     let mut wait_gui_pid: Option<u32> = None;
     let mut restart_gui = false;
     let mut verify_sha256 = HashMap::new();
+    let mut verify_existing_sha256 = HashMap::new();
     let mut error_file: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
+    let mut ready_token: Option<String> = None;
     let mut new_version: Option<String> = None;
 
     let mut i = 0;
@@ -161,6 +178,14 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
                 let (name, hash) = parse_verify_sha256_pair(val)?;
                 verify_sha256.insert(name, hash);
             }
+            "--verify-existing-sha256" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("Missing value for --verify-existing-sha256"))?;
+                let (name, hash) = parse_verify_sha256_pair(val)?;
+                verify_existing_sha256.insert(name, hash);
+            }
             "--error-file" => {
                 i += 1;
                 let val = args
@@ -174,6 +199,13 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
                     .get(i)
                     .ok_or_else(|| anyhow!("Missing value for --ready-file"))?;
                 ready_file = Some(PathBuf::from(val));
+            }
+            "--ready-token" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("Missing value for --ready-token"))?;
+                ready_token = Some(parse_ready_token_arg(val)?);
             }
             "--new-version" => {
                 i += 1;
@@ -195,8 +227,10 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
         wait_gui_pid,
         restart_gui,
         verify_sha256,
+        verify_existing_sha256,
         error_file,
         ready_file,
+        ready_token,
         new_version,
     })
 }
@@ -353,8 +387,98 @@ fn sha256_file(path: &Path) -> Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(bytes_to_hex(&sha256_file(path)?))
+}
+
+fn format_antivirus_io_hint(
+    err: &std::io::Error,
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Option<String> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_VIRUS_INFECTED: i32 = 225;
+    const ERROR_VIRUS_DELETED: i32 = 226;
+
+    let suspected_av = matches!(
+        err.raw_os_error(),
+        Some(ERROR_VIRUS_INFECTED | ERROR_VIRUS_DELETED | ERROR_ACCESS_DENIED)
+    ) || err.kind() == std::io::ErrorKind::NotFound;
+    if !suspected_av {
+        return None;
+    }
+
+    let clean = strip_verbatim_prefix(path);
+    let sha_note = expected_sha256
+        .map(|h| format!(" (SHA-256: {h})"))
+        .unwrap_or_default();
+    Some(format!(
+        "Possible antivirus/security software interception at '{}'{sha_note}. You can allowlist this fixed path or SHA-256 and retry.",
+        clean.display()
+    ))
+}
+
+fn attach_av_hint_io(
+    err: std::io::Error,
+    context_msg: String,
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> anyhow::Error {
+    if let Some(hint) = format_antivirus_io_hint(&err, path, expected_sha256) {
+        anyhow!("{context_msg}: {err}. {hint}")
+    } else {
+        anyhow!("{context_msg}: {err}")
+    }
+}
+
+fn verify_unchanged_target_files(
+    canon_target: &Path,
+    expected_existing: &HashMap<String, String>,
+) -> Result<()> {
+    let mut keys: Vec<&String> = expected_existing.keys().collect();
+    keys.sort();
+    for lower_name in keys {
+        let Some(&canonical_name) = ALLOWED_UPDATE_FILES
+            .iter()
+            .find(|allowed| allowed.eq_ignore_ascii_case(lower_name))
+        else {
+            bail!("Disallowed filename in --verify-existing-sha256: {lower_name}");
+        };
+        let expected_hash = &expected_existing[lower_name];
+        let target_path = canon_target.join(canonical_name);
+        if let Err(err) = ensure_existing_regular_file(&target_path) {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if let Some(hint) =
+                    format_antivirus_io_hint(io_err, &target_path, Some(expected_hash))
+                {
+                    bail!(
+                        "Unchanged file '{canonical_name}' missing or invalid in target directory before update: {err}. {hint}"
+                    );
+                }
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Unchanged file '{canonical_name}' missing or invalid in target directory before update"
+                )
+            });
+        }
+        let actual_hash = sha256_file_hex(&target_path).map_err(|e| {
+            if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                if let Some(hint) =
+                    format_antivirus_io_hint(io_err, &target_path, Some(expected_hash))
+                {
+                    return anyhow!("{e}. {hint}");
+                }
+            }
+            e
+        })?;
+        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+            bail!(
+                "SHA-256 mismatch for unchanged target file '{canonical_name}': expected {expected_hash}, got {actual_hash}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn private_stage_root() -> PathBuf {
@@ -401,35 +525,106 @@ fn stage_to_private_admin_dir_at(
             .with_context(|| format!("Failed hardening ACL on {}", private_root.display()))?;
     }
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let private_dir = private_root.join(format!("run-{}-{nonce}", std::process::id()));
-    fs::create_dir_all(&private_dir)
-        .with_context(|| format!("Failed creating private stage dir {}", private_dir.display()))?;
+    // Best-effort cleanup of legacy `run-*` staging dirs while holding the exclusive mutation lock.
+    if let Ok(entries) = fs::read_dir(private_root) {
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().starts_with("run-") {
+                continue;
+            }
+            if is_reparse_point(&entry_path).unwrap_or(true) {
+                continue;
+            }
+            if entry_path.is_dir() {
+                let _ = fs::remove_dir_all(&entry_path);
+            } else {
+                let _ = fs::remove_file(&entry_path);
+            }
+        }
+    }
+
+    // Strictly remove any previous `current` staging dir so stale/locked files can never survive.
+    let private_dir = private_root.join(PRIVATE_STAGE_CURRENT_DIR);
+    ensure_not_reparse_point(&private_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&private_dir) {
+        if meta.is_dir() {
+            fs::remove_dir_all(&private_dir).with_context(|| {
+                format!(
+                    "Failed clearing previous private stage directory {}",
+                    private_dir.display()
+                )
+            })?;
+        } else {
+            fs::remove_file(&private_dir).with_context(|| {
+                format!(
+                    "Failed removing stale entry at private stage path {}",
+                    private_dir.display()
+                )
+            })?;
+        }
+    }
+    fs::create_dir(&private_dir)
+        .with_context(|| format!("Failed creating fresh private stage dir {}", private_dir.display()))?;
     ensure_not_reparse_point(&private_dir)?;
     if enforce_admin_acl {
         antlane_core::engine::harden_admin_only_dir(&private_dir)
             .with_context(|| format!("Failed hardening ACL on {}", private_dir.display()))?;
     }
 
+    for key in expected_hashes.keys() {
+        let is_allowed = ALLOWED_UPDATE_FILES
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(key));
+        if !is_allowed {
+            bail!("Disallowed filename in --verify-sha256: {key}");
+        }
+    }
+
     let copy_res: Result<()> = (|| {
         for &name in ALLOWED_UPDATE_FILES {
+            let expected_opt = expected_hashes.get(&name.to_lowercase());
             let src = canon_stage.join(name);
             if !src.exists() {
+                if let Some(expected) = expected_opt {
+                    let err = std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("manifest-listed staged file missing: {}", src.display()),
+                    );
+                    return Err(attach_av_hint_io(
+                        err,
+                        format!("Required staged file '{name}' is missing before private staging"),
+                        &src,
+                        Some(expected),
+                    ));
+                }
                 continue;
             }
             ensure_existing_regular_file(&src)?;
 
-            let Some(expected) = expected_hashes.get(&name.to_lowercase()) else {
+            let Some(expected) = expected_opt else {
                 bail!("Missing --verify-sha256 digest for staged file {name}");
             };
 
             let dst = private_dir.join(name);
-            fs::copy(&src, &dst)
-                .with_context(|| format!("Failed staging {name} into protected directory"))?;
-            let actual_hex = sha256_file_hex(&dst)?;
+            fs::copy(&src, &dst).map_err(|err| {
+                attach_av_hint_io(
+                    err,
+                    format!("Failed staging {name} into protected directory"),
+                    &dst,
+                    Some(expected),
+                )
+            })?;
+            let actual_hex = sha256_file_hex(&dst).map_err(|e| {
+                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                    if let Some(hint) = format_antivirus_io_hint(io_err, &dst, Some(expected)) {
+                        return anyhow!("{e}. {hint}");
+                    }
+                }
+                e
+            })?;
             if &actual_hex != expected {
                 bail!(
                     "SHA-256 verification failed in protected staging for {name}: expected {expected}, got {actual_hex}"
@@ -1371,12 +1566,27 @@ struct ReplaceStageError {
     rollback: RollbackReport,
 }
 
-/// Replace allowlisted files from `private_stage_dir` into `canon_target` transactionally,
-/// skipping byte-identical files and returning the backup transaction handle so callers
-/// can commit backups only after the restarted backend is verified healthy.
+#[cfg(test)]
 fn replace_staged_files_with_hook<F>(
     canon_target: &Path,
     private_stage_dir: &Path,
+    before_copy: F,
+) -> std::result::Result<ReplacedFilesTxn, ReplaceStageError>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    replace_staged_files_verified_with_hook(canon_target, private_stage_dir, None, before_copy)
+}
+
+/// Replace allowlisted files from `private_stage_dir` into `canon_target` transactionally,
+/// skipping byte-identical files and returning the backup transaction handle so callers
+/// can commit backups only after the restarted backend is verified healthy.
+/// When `verified_staged_hashes` is `Some`, ONLY files present in that map are considered,
+/// and their SHA-256 digests are re-checked immediately before replacement.
+fn replace_staged_files_verified_with_hook<F>(
+    canon_target: &Path,
+    private_stage_dir: &Path,
+    verified_staged_hashes: Option<&HashMap<String, String>>,
     mut before_copy: F,
 ) -> std::result::Result<ReplacedFilesTxn, ReplaceStageError>
 where
@@ -1410,17 +1620,66 @@ where
     };
 
     let result: Result<()> = (|| {
-        for &name in ALLOWED_UPDATE_FILES {
-            let stage_path = private_stage_dir.join(name);
-            if !stage_path.exists() {
-                continue;
+        if let Some(map) = verified_staged_hashes {
+            for key in map.keys() {
+                let is_allowed = ALLOWED_UPDATE_FILES
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(key));
+                if !is_allowed {
+                    bail!("Disallowed filename in --verify-sha256: {key}");
+                }
             }
-            ensure_existing_regular_file(&stage_path)?;
+        }
+
+        for &name in ALLOWED_UPDATE_FILES {
+            let lower_name = name.to_ascii_lowercase();
+            let expected_hex = match verified_staged_hashes {
+                Some(map) => {
+                    let Some(hash) = map.get(&lower_name) else {
+                        continue;
+                    };
+                    Some(hash.as_str())
+                }
+                None => None,
+            };
+
+            let stage_path = private_stage_dir.join(name);
+            if let Some(expected) = expected_hex {
+                if let Err(err) = ensure_existing_regular_file(&stage_path) {
+                    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                        if let Some(hint) =
+                            format_antivirus_io_hint(io_err, &stage_path, Some(expected))
+                        {
+                            bail!(
+                                "Manifest-listed staged file '{name}' is missing or invalid before replacement: {err}. {hint}"
+                            );
+                        }
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Manifest-listed staged file '{name}' is missing or invalid before replacement"
+                        )
+                    });
+                }
+            } else {
+                if !stage_path.exists() {
+                    continue;
+                }
+                ensure_existing_regular_file(&stage_path)?;
+            }
 
             let dest_path = canon_target.join(name);
             ensure_not_reparse_point(&dest_path)?;
 
             let stage_hash = sha256_file(&stage_path)?;
+            if let Some(expected) = expected_hex {
+                let actual = bytes_to_hex(&stage_hash);
+                if !actual.eq_ignore_ascii_case(expected) {
+                    bail!(
+                        "SHA-256 verification failed for staged file {name} before replace: expected {expected}, got {actual}"
+                    );
+                }
+            }
 
             if dest_path.is_file() {
                 if let Ok(dest_hash) = sha256_file(&dest_path) {
@@ -1461,15 +1720,31 @@ where
             retry_io(10, Duration::from_millis(200), || {
                 fs::copy(&stage_path, &dest_path).map(|_| ())
             })
-            .with_context(|| {
-                format!(
-                    "Failed copying staged file {} -> {}",
-                    stage_path.display(),
-                    dest_path.display()
+            .map_err(|err| {
+                let stage_hex = bytes_to_hex(&stage_hash);
+                attach_av_hint_io(
+                    err,
+                    format!(
+                        "Failed copying staged file {} -> {}",
+                        stage_path.display(),
+                        dest_path.display()
+                    ),
+                    &dest_path,
+                    Some(&stage_hex),
                 )
             })?;
 
-            let installed_hash = sha256_file(&dest_path)?;
+            let installed_hash = sha256_file(&dest_path).map_err(|e| {
+                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                    let stage_hex = bytes_to_hex(&stage_hash);
+                    if let Some(hint) =
+                        format_antivirus_io_hint(io_err, &dest_path, Some(&stage_hex))
+                    {
+                        return anyhow!("{e}. {hint}");
+                    }
+                }
+                e
+            })?;
             if installed_hash != stage_hash {
                 bail!(
                     "SHA-256 verification failed after copying {}",
@@ -2054,8 +2329,13 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
             true,
         )?;
         let _stage_guard = PrivateStageGuard(private_stage_dir.clone());
+        verify_unchanged_target_files(&canon_target, &parsed.verify_existing_sha256)?;
         // Signal the waiting GUI only after acquiring the shared mutation lock and securing staging.
-        write_status_file_best_effort(parsed.ready_file.as_deref(), "READY\n");
+        let ready_payload = match parsed.ready_token.as_deref() {
+            Some(token) => format!("READY {token}\n"),
+            None => "READY\n".to_string(),
+        };
+        write_status_file_best_effort(parsed.ready_file.as_deref(), &ready_payload);
 
         info!(
             "Applying Antlane update: stage={} -> private={} -> target={}",
@@ -2068,7 +2348,23 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
         let backend_snap = stop_backend_gracefully(&canon_target)?;
 
         let outcome = apply_update_with_restart(
-            || replace_staged_files_with_hook(&canon_target, &private_stage_dir, |_| Ok(())),
+            || {
+                // Re-verify skipped target files right before replacement to close the shutdown TOCTOU window.
+                if let Err(cause) =
+                    verify_unchanged_target_files(&canon_target, &parsed.verify_existing_sha256)
+                {
+                    return Err(ReplaceStageError {
+                        cause,
+                        rollback: RollbackReport::default(),
+                    });
+                }
+                replace_staged_files_verified_with_hook(
+                    &canon_target,
+                    &private_stage_dir,
+                    Some(&parsed.verify_sha256),
+                    |_| Ok(()),
+                )
+            },
             || restart_backend_after_update(&canon_target, backend_snap),
             || {
                 let _ = stop_backend_gracefully(&canon_target);
@@ -2165,6 +2461,261 @@ mod tests {
             format!("evil.exe={h1}"),
         ];
         assert!(parse_args(&bad).is_err());
+
+        let existing_args = vec![
+            "--target-dir".into(),
+            r"C:\Antlane".into(),
+            "--stage-dir".into(),
+            r"C:\Temp\stage".into(),
+            "--verify-existing-sha256".into(),
+            format!("WinDivert64.sys={h2}"),
+        ];
+        let parsed_existing = parse_args(&existing_args).unwrap();
+        assert_eq!(
+            parsed_existing.verify_existing_sha256.get("windivert64.sys"),
+            Some(&"b".repeat(64))
+        );
+
+        let bad_existing = vec![
+            "--target-dir".into(),
+            r"C:\Antlane".into(),
+            "--stage-dir".into(),
+            r"C:\Temp\stage".into(),
+            "--verify-existing-sha256".into(),
+            format!("evil.sys={h1}"),
+        ];
+        assert!(parse_args(&bad_existing).is_err());
+    }
+
+    #[test]
+    fn verify_unchanged_target_files_checks_presence_and_sha256() {
+        let target = make_temp_dir("verify_existing_target");
+        let sys_bytes = b"windivert-driver-bytes";
+        let sys_hash = bytes_to_hex(&Sha256::digest(sys_bytes));
+        fs::write(target.join("WinDivert64.sys"), sys_bytes).unwrap();
+
+        let mut expected = HashMap::new();
+        expected.insert("windivert64.sys".into(), sys_hash.clone());
+        verify_unchanged_target_files(&target, &expected).unwrap();
+
+        // Mismatch fails
+        expected.insert("windivert64.sys".into(), "0".repeat(64));
+        assert!(verify_unchanged_target_files(&target, &expected).is_err());
+
+        // Missing file fails
+        expected.clear();
+        expected.insert("windivert.dll".into(), sys_hash);
+        assert!(verify_unchanged_target_files(&target, &expected).is_err());
+
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn format_antivirus_io_hint_matches_av_and_access_errors() {
+        let p = Path::new(r"\\?\C:\ProgramData\Antlane\update-stage\current\WinDivert64.sys");
+        let h = "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2";
+
+        for code in [225, 226, 5] {
+            let err = std::io::Error::from_raw_os_error(code);
+            let hint = format_antivirus_io_hint(&err, p, Some(h)).unwrap();
+            assert!(hint.contains(r"C:\ProgramData\Antlane\update-stage\current\WinDivert64.sys"));
+            assert!(hint.contains(h));
+        }
+
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert!(format_antivirus_io_hint(&not_found, p, None).is_some());
+
+        let disk_full = std::io::Error::from_raw_os_error(112); // ERROR_DISK_FULL
+        assert!(format_antivirus_io_hint(&disk_full, p, Some(h)).is_none());
+    }
+
+    #[test]
+    fn parse_args_validates_ready_token() {
+        let ok = parse_args(&[
+            "--target-dir".into(),
+            r"C:\Antlane".into(),
+            "--stage-dir".into(),
+            r"C:\Temp\stage".into(),
+            "--ready-token".into(),
+            "abc123_XYZ-456".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.ready_token.as_deref(), Some("abc123_XYZ-456"));
+
+        for bad_tok in ["", "has space", "bad/token", "bad\ntoken"] {
+            assert!(
+                parse_args(&[
+                    "--target-dir".into(),
+                    r"C:\Antlane".into(),
+                    "--stage-dir".into(),
+                    r"C:\Temp\stage".into(),
+                    "--ready-token".into(),
+                    bad_tok.into(),
+                ])
+                .is_err(),
+                "expected invalid ready token '{bad_tok}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_staged_files_verified_ignores_unverified_residuals_and_rechecks_existing() {
+        let target = make_temp_dir("verified_replace_target");
+        let stage = make_temp_dir("verified_replace_stage");
+
+        let old_gui = b"old-gui";
+        let old_svc = b"old-svc";
+        let new_gui = b"new-gui";
+        let new_svc = b"new-svc";
+        fs::write(target.join("antlane.exe"), old_gui).unwrap();
+        fs::write(target.join("antlane-service.exe"), old_svc).unwrap();
+
+        fs::write(stage.join("antlane.exe"), new_gui).unwrap();
+        fs::write(stage.join("antlane-service.exe"), new_svc).unwrap();
+        // Unverified leftover file in stage dir must never be installed.
+        fs::write(stage.join("README.md"), b"stale-unverified-readme").unwrap();
+
+        let mut verified = HashMap::new();
+        verified.insert("antlane.exe".into(), bytes_to_hex(&Sha256::digest(new_gui)));
+        verified.insert(
+            "antlane-service.exe".into(),
+            bytes_to_hex(&Sha256::digest(new_svc)),
+        );
+
+        let txn = replace_staged_files_verified_with_hook(
+            &target,
+            &stage,
+            Some(&verified),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), new_gui);
+        assert!(!target.join("README.md").exists());
+        txn.commit();
+
+        // Simulate WinDivert64.sys disappearing before replace runs -> abort cleanly and restart old backend.
+        let mut restart_calls = 0usize;
+        let mut existing = HashMap::new();
+        existing.insert("windivert64.sys".into(), "a".repeat(64));
+        let res = apply_update_with_restart(
+            || {
+                if let Err(cause) = verify_unchanged_target_files(&target, &existing) {
+                    return Err(ReplaceStageError {
+                        cause,
+                        rollback: RollbackReport::default(),
+                    });
+                }
+                replace_staged_files_verified_with_hook(
+                    &target,
+                    &stage,
+                    Some(&verified),
+                    |_| Ok(()),
+                )
+            },
+            || {
+                restart_calls += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_err());
+        assert_eq!(restart_calls, 1);
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn stage_to_private_admin_dir_fails_when_manifest_file_disappears_before_staging() {
+        let stage = make_temp_dir("missing_manifest_stage");
+        let priv_root = make_temp_dir("missing_manifest_priv");
+        let gui = b"gui-bin";
+        let svc = b"svc-bin";
+        let sys = b"windivert64-sys-bin";
+        fs::write(stage.join("antlane.exe"), gui).unwrap();
+        fs::write(stage.join("antlane-service.exe"), svc).unwrap();
+        // Simulate WinDivert64.sys quarantined/removed from stage before private staging.
+
+        let mut hashes = HashMap::new();
+        hashes.insert("antlane.exe".into(), bytes_to_hex(&Sha256::digest(gui)));
+        hashes.insert(
+            "antlane-service.exe".into(),
+            bytes_to_hex(&Sha256::digest(svc)),
+        );
+        hashes.insert("windivert64.sys".into(), bytes_to_hex(&Sha256::digest(sys)));
+
+        let err = stage_to_private_admin_dir_at(&stage, &priv_root, &hashes, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("WinDivert64.sys"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("missing") || msg.contains("antivirus"),
+            "unexpected error: {msg}"
+        );
+        assert!(!priv_root.join(PRIVATE_STAGE_CURRENT_DIR).exists());
+
+        // Unknown key in manifest must also be rejected.
+        let mut unknown = hashes;
+        unknown.insert("evil.exe".into(), "0".repeat(64));
+        assert!(stage_to_private_admin_dir_at(&stage, &priv_root, &unknown, false).is_err());
+
+        let _ = fs::remove_dir_all(&stage);
+        let _ = fs::remove_dir_all(&priv_root);
+    }
+
+    #[test]
+    fn apply_update_rolls_back_when_manifest_service_disappears_before_replace() {
+        let target = make_temp_dir("missing_svc_target");
+        let priv_stage = make_temp_dir("missing_svc_priv_stage");
+
+        let old_gui = b"old-gui";
+        let old_svc = b"old-svc";
+        let new_gui = b"new-gui";
+        let new_svc = b"new-svc";
+        fs::write(target.join("antlane.exe"), old_gui).unwrap();
+        fs::write(target.join("antlane-service.exe"), old_svc).unwrap();
+
+        // Simulate antlane-service.exe disappearing from private staging after READY.
+        fs::write(priv_stage.join("antlane.exe"), new_gui).unwrap();
+
+        let mut verified = HashMap::new();
+        verified.insert("antlane.exe".into(), bytes_to_hex(&Sha256::digest(new_gui)));
+        verified.insert(
+            "antlane-service.exe".into(),
+            bytes_to_hex(&Sha256::digest(new_svc)),
+        );
+
+        let mut restart_calls = 0usize;
+        let res = apply_update_with_restart(
+            || {
+                replace_staged_files_verified_with_hook(
+                    &target,
+                    &priv_stage,
+                    Some(&verified),
+                    |_| Ok(()),
+                )
+            },
+            || {
+                restart_calls += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_err(), "missing antlane-service.exe must fail update");
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("antlane-service.exe"),
+            "unexpected error: {msg}"
+        );
+        // Must roll back antlane.exe so GUI and service are never left in a mixed state.
+        assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), old_gui);
+        assert_eq!(
+            fs::read(target.join("antlane-service.exe")).unwrap(),
+            old_svc
+        );
+        assert_eq!(restart_calls, 1);
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&priv_stage);
     }
 
     #[test]
@@ -2438,8 +2989,40 @@ mod tests {
         );
 
         let priv_dir = stage_to_private_admin_dir_at(&stage, &priv_root, &hashes, false).unwrap();
+        assert_eq!(priv_dir, priv_root.join(PRIVATE_STAGE_CURRENT_DIR));
         assert!(priv_dir.join("antlane.exe").is_file());
         let _ = fs::remove_dir_all(&priv_dir);
+
+        // Stale legacy run-* and previous current dirs must be cleaned up automatically
+        let stale_legacy = priv_root.join("run-1234-5678");
+        let stale_current = priv_root.join(PRIVATE_STAGE_CURRENT_DIR);
+        fs::create_dir_all(&stale_legacy).unwrap();
+        fs::write(stale_legacy.join("stale.bin"), b"old").unwrap();
+        fs::create_dir_all(&stale_current).unwrap();
+        fs::write(stale_current.join("old.bin"), b"old").unwrap();
+        let priv_dir_clean =
+            stage_to_private_admin_dir_at(&stage, &priv_root, &hashes, false).unwrap();
+        assert_eq!(priv_dir_clean, priv_root.join(PRIVATE_STAGE_CURRENT_DIR));
+        assert!(!stale_legacy.exists());
+        assert!(!priv_dir_clean.join("old.bin").exists());
+        let _ = fs::remove_dir_all(&priv_dir_clean);
+
+        // Locked stale file inside `current` MUST fail staging instead of being silently left behind
+        fs::create_dir_all(&stale_current).unwrap();
+        let locked_path = stale_current.join("README.md");
+        fs::write(&locked_path, b"stale-locked").unwrap();
+        let lock_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        assert!(
+            stage_to_private_admin_dir_at(&stage, &priv_root, &hashes, false).is_err(),
+            "staging must fail when stale private stage dir cannot be cleared"
+        );
+        drop(lock_handle);
+        let _ = fs::remove_dir_all(&stale_current);
 
         // Missing hash on non-binary allowlisted file must reject
         let readme = b"readme content";

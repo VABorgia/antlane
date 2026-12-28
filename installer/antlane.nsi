@@ -349,6 +349,9 @@ FunctionEnd
 !macroend
 
 Var MUTATION_MUTEX
+Var WINDIVERT_DLL_CURRENT
+Var WINDIVERT_SYS_CURRENT
+Var WINDIVERT_SCM_CURRENT
 
 !macro AcquireMutationMutex
   StrCpy $MUTATION_MUTEX 0
@@ -725,23 +728,47 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   Pop $0
   !insertmacro RunProcHelper "stop-service" "" 15000
 
-  ; Ensure WinDivert kernel driver service is stopped and cleared from SCM (avoids 1072 delete-pending
-  ; races on in-place upgrades and stale ImagePath when migrating from a portable directory).
-  !insertmacro WaitServiceStopped "WinDivert" StrContains
-  nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
+  ; Independently inspect WinDivert.dll, WinDivert64.sys, and SCM registration (exit code 100..=107
+  ; bitmask: 1=DLL ok, 2=SYS ok, 4=SCM ok). Any other exit code fails safe to full reinstall.
+  StrCpy $WINDIVERT_DLL_CURRENT 0
+  StrCpy $WINDIVERT_SYS_CURRENT 0
+  StrCpy $WINDIVERT_SCM_CURRENT 0
+  nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" check-windivert-current --target-dir "$R8"'
   Pop $0
-  Pop $1
-  ${If} $0 != 1060
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
+  ${If} $0 >= 100
+  ${AndIf} $0 <= 107
+    IntOp $1 $0 - 100
+    IntOp $WINDIVERT_DLL_CURRENT $1 & 1
+    IntOp $WINDIVERT_SYS_CURRENT $1 & 2
+    IntOp $WINDIVERT_SCM_CURRENT $1 & 4
+    ${If} $WINDIVERT_SYS_CURRENT != 0
+      DetailPrint "WinDivert64.sys in $R8 is already up to date; preserving existing driver file."
+    ${EndIf}
+    ${If} $WINDIVERT_DLL_CURRENT != 0
+      DetailPrint "WinDivert.dll in $R8 is already up to date; preserving existing DLL."
+    ${EndIf}
+  ${EndIf}
+
+  ; Ensure WinDivert kernel driver service is stopped and cleared from SCM only when WinDivert64.sys
+  ; needs to be rewritten or the existing WinDivert SCM registration is stale/disabled.
+  ${If} $WINDIVERT_SYS_CURRENT == 0
+  ${OrIf} $WINDIVERT_SCM_CURRENT == 0
+    !insertmacro WaitServiceStopped "WinDivert" StrContains
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
     Pop $0
-    !insertmacro WaitServiceDeleted "WinDivert" $2
-    ${If} $2 != 1
-      DetailPrint "Error: WinDivert service did not finish deleting."
-      SetErrorLevel 1
-      ${IfNot} ${Silent}
-        MessageBox MB_OK|MB_ICONSTOP "$(STR_WINDIVERT_BUSY)"
+    Pop $1
+    ${If} $0 != 1060
+      nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WinDivert'
+      Pop $0
+      !insertmacro WaitServiceDeleted "WinDivert" $2
+      ${If} $2 != 1
+        DetailPrint "Error: WinDivert service did not finish deleting."
+        SetErrorLevel 1
+        ${IfNot} ${Silent}
+          MessageBox MB_OK|MB_ICONSTOP "$(STR_WINDIVERT_BUSY)"
+        ${EndIf}
+        Abort
       ${EndIf}
-      Abort
     ${EndIf}
   ${EndIf}
 
@@ -757,8 +784,12 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   File "${STAGE_DIR}\antlane.exe"
   File "${STAGE_DIR}\antlane.com"
   File "${STAGE_DIR}\antlane-service.exe"
-  File "${STAGE_DIR}\WinDivert.dll"
-  File "${STAGE_DIR}\WinDivert64.sys"
+  ${If} $WINDIVERT_DLL_CURRENT == 0
+    File "${STAGE_DIR}\WinDivert.dll"
+  ${EndIf}
+  ${If} $WINDIVERT_SYS_CURRENT == 0
+    File "${STAGE_DIR}\WinDivert64.sys"
+  ${EndIf}
   File "${STAGE_DIR}\mihomo.exe"
   File "${STAGE_DIR}\geoip.metadb"
   File "${STAGE_DIR}\geoip.dat"
