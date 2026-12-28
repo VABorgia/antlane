@@ -2,11 +2,14 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+export const DEFAULT_BOT_LOGINS = ["github-actions[bot]"];
+
 const TAG_REGEX = /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const SUBJECT_ISSUE_GROUP_REGEX = /\(issue\s+(#\d+(?:\s*,\s*#\d+)*)\)/gi;
 const TRAILER_ISSUE_LINE_REGEX =
   /^\s*(?:Refs|Ref|Fixes|Fix|Closes|Close|Resolves|Resolve):?\s+(#\d+(?:\s*,\s*#\d+)*)\s*$/i;
 const HASH_NUMBER_REGEX = /#(\d+)/g;
+const REVERT_COMMIT_SHA_REGEX = /This reverts commit ([0-9a-f]{7,40})\.?/gi;
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -46,6 +49,86 @@ export function extractIssuesFromCommitMessage(message) {
   return [...found].sort((a, b) => a - b);
 }
 
+export function extractRevertedShas(message) {
+  if (!message || typeof message !== "string") {
+    return [];
+  }
+  const shas = [];
+  for (const match of message.matchAll(REVERT_COMMIT_SHA_REGEX)) {
+    shas.push(match[1].toLowerCase());
+  }
+  return shas;
+}
+
+function findCommitBySha(commits, targetSha) {
+  const needle = targetSha.toLowerCase();
+  return commits.find((c) => c.sha.toLowerCase() === needle || c.sha.toLowerCase().startsWith(needle));
+}
+
+/**
+ * Computes active (non-reverted) issue numbers from commits ordered oldest-to-newest.
+ * Each commit is `{ sha, message }`. Handles revert-of-revert cleanly: reverting a
+ * revert restores the original commit's active status.
+ */
+export function extractActiveIssuesFromCommits(commits = []) {
+  const commitMap = new Map();
+  const revertsBySha = new Map();
+  const activeState = new Map();
+
+  for (const commit of commits) {
+    if (!commit || typeof commit.sha !== "string" || !commit.sha) {
+      continue;
+    }
+    const sha = commit.sha.toLowerCase();
+    commitMap.set(sha, commit);
+    const revertedShas = extractRevertedShas(commit.message);
+    if (revertedShas.length > 0) {
+      revertsBySha.set(sha, revertedShas);
+      activeState.set(sha, false);
+      for (const ref of revertedShas) {
+        const target = findCommitBySha([...commitMap.values()], ref);
+        if (!target) {
+          continue;
+        }
+        const targetSha = target.sha.toLowerCase();
+        if (revertsBySha.has(targetSha)) {
+          // Reverting a revert re-applies the commit(s) that the target revert had undone.
+          for (const restoredRef of revertsBySha.get(targetSha)) {
+            const restored = findCommitBySha([...commitMap.values()], restoredRef);
+            if (restored) {
+              activeState.set(restored.sha.toLowerCase(), true);
+            }
+          }
+        } else {
+          activeState.set(targetSha, false);
+        }
+      }
+    } else {
+      activeState.set(sha, true);
+    }
+  }
+
+  const found = new Set();
+  for (const [sha, isActive] of activeState.entries()) {
+    if (!isActive) {
+      continue;
+    }
+    const commit = commitMap.get(sha);
+    if (!commit) {
+      continue;
+    }
+    // Skip bare revert commits lacking a SHA body so they never falsely contribute an issue ref.
+    if (/^\s*Revert\b/i.test((commit.message ?? "").split(/\r?\n/)[0] ?? "")) {
+      continue;
+    }
+    for (const num of extractIssuesFromCommitMessage(commit.message)) {
+      found.add(num);
+    }
+  }
+
+  return [...found].sort((a, b) => a - b);
+}
+
 export function extractIssuesFromReleaseBody(body, repo) {
   const found = new Set();
   if (!body || typeof body !== "string" || !repo || typeof repo !== "string") {
@@ -62,31 +145,47 @@ export function extractIssuesFromReleaseBody(body, repo) {
   return [...found].sort((a, b) => a - b);
 }
 
-export function collectIssueNumbers({ commitMessages = [], releaseBody = "", repo = "" }) {
-  const found = new Set();
-  for (const msg of commitMessages) {
-    for (const num of extractIssuesFromCommitMessage(msg)) {
-      found.add(num);
-    }
-  }
-  for (const num of extractIssuesFromReleaseBody(releaseBody, repo)) {
-    found.add(num);
-  }
-  return [...found].sort((a, b) => a - b);
+export function findUnlistedCommitIssues({ commits = [], releaseIssueNumbers = [] }) {
+  const listed = new Set(releaseIssueNumbers);
+  return extractActiveIssuesFromCommits(commits).filter((num) => !listed.has(num));
 }
 
 export function releaseNotifyMarker(tag) {
   return `<!-- antlane-release-notify:${tag} -->`;
 }
 
-export function hasReleaseNotifyMarker(comments, tag) {
+export function findReleaseNotifyComment(
+  comments,
+  tag,
+  allowedBotLogins = DEFAULT_BOT_LOGINS,
+) {
   if (!Array.isArray(comments)) {
-    return false;
+    return null;
   }
+  const allowed = new Set(allowedBotLogins.map((login) => login.toLowerCase()));
   const marker = releaseNotifyMarker(tag);
-  return comments.some(
-    (comment) => typeof comment?.body === "string" && comment.body.includes(marker),
-  );
+  for (const comment of comments) {
+    const login = (comment?.user?.login ?? "").toLowerCase();
+    if (!allowed.has(login)) {
+      continue;
+    }
+    const body = comment?.body;
+    if (typeof body !== "string") {
+      continue;
+    }
+    if (body === marker || body.startsWith(`${marker}\n`) || body.startsWith(`${marker}\r\n`)) {
+      return comment;
+    }
+  }
+  return null;
+}
+
+export function hasReleaseNotifyMarker(
+  comments,
+  tag,
+  allowedBotLogins = DEFAULT_BOT_LOGINS,
+) {
+  return findReleaseNotifyComment(comments, tag, allowedBotLogins) !== null;
 }
 
 export function buildReleaseComment({ tag, releaseUrl, isPrerelease, willClose }) {
@@ -125,16 +224,50 @@ export function buildReleaseComment({ tag, releaseUrl, isPrerelease, willClose }
   ].join("\n");
 }
 
-export function decideIssueAction({ issue, comments, tag, isPrerelease }) {
+function wasReopenedAfterComment(events, botComment) {
+  if (!Array.isArray(events)) {
+    return false;
+  }
+  const commentTs = Date.parse(botComment?.created_at ?? "");
+  for (const ev of events) {
+    if (ev?.event !== "reopened") {
+      continue;
+    }
+    const eventTs = Date.parse(ev?.created_at ?? "");
+    // Be conservative: if either timestamp is missing/invalid, assume user reopened so we never re-close.
+    if (Number.isNaN(commentTs) || Number.isNaN(eventTs) || eventTs >= commentTs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function decideIssueAction({
+  issue,
+  comments,
+  events = [],
+  tag,
+  isPrerelease,
+  allowedBotLogins = DEFAULT_BOT_LOGINS,
+}) {
   if (issue?.pull_request) {
     return { action: "skip", reason: "pull_request" };
-  }
-  if (hasReleaseNotifyMarker(comments, tag)) {
-    return { action: "skip", reason: "already_notified" };
   }
   if (issue?.state === "closed" && issue?.state_reason === "not_planned") {
     return { action: "skip", reason: "closed_not_planned" };
   }
+
+  const botComment = findReleaseNotifyComment(comments, tag, allowedBotLogins);
+  if (botComment) {
+    if (issue?.state === "open" && !isPrerelease) {
+      if (wasReopenedAfterComment(events, botComment)) {
+        return { action: "skip", reason: "reopened_after_notify" };
+      }
+      return { action: "close_only", willClose: true };
+    }
+    return { action: "skip", reason: "already_notified" };
+  }
+
   if (issue?.state === "open") {
     return isPrerelease
       ? { action: "comment_only", willClose: false }
@@ -172,54 +305,133 @@ function githubHeaders(token) {
   return headers;
 }
 
-async function fetchAllComments({ repo, issueNumber, token, fetchImpl }) {
-  const comments = [];
-  let url = `https://api.github.com/repos/${repo}/issues/${issueNumber}/comments?per_page=100`;
-  while (url) {
-    const res = await fetchImpl(url, {
+async function fetchPaginatedJson({ url, token, fetchImpl, label }) {
+  const items = [];
+  let nextUrl = url;
+  while (nextUrl) {
+    const res = await fetchImpl(nextUrl, {
       method: "GET",
       headers: githubHeaders(token),
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
-      throw new Error(`GET comments failed (${res.status}): ${detail}`);
+      throw new Error(`GET ${label} failed (${res.status}): ${detail}`);
     }
     const page = await res.json();
     if (Array.isArray(page)) {
-      comments.push(...page);
+      items.push(...page);
     }
-    url = parseNextLink(res.headers?.get?.("link"));
+    nextUrl = parseNextLink(res.headers?.get?.("link"));
   }
-  return comments;
+  return items;
 }
 
-export function readCommitMessagesSincePreviousTag({ tag, isPrerelease, cwd = process.cwd() }) {
-  const describeArgs = isPrerelease
-    ? ["describe", "--tags", "--abbrev=0", "--match", "v*", `${tag}^`]
-    : ["describe", "--tags", "--abbrev=0", "--match", "v*", "--exclude", "*-*", `${tag}^`];
+export async function fetchPublishedReleases({ repo, token, fetchImpl = globalThis.fetch }) {
+  const releases = await fetchPaginatedJson({
+    url: `https://api.github.com/repos/${repo}/releases?per_page=100`,
+    token,
+    fetchImpl,
+    label: "releases",
+  });
+  return releases.filter((r) => r && !r.draft && typeof r.tag_name === "string" && r.tag_name);
+}
 
-  let prevTag = "";
+function defaultIsAncestorTag(candidateTag, currentTag, cwd) {
   try {
-    prevTag = execFileSync("git", describeArgs, {
+    execFileSync("git", ["rev-parse", "--verify", "--quiet", `refs/tags/${candidateTag}^{commit}`], {
       cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+      stdio: ["ignore", "ignore", "ignore"],
+    });
   } catch {
-    prevTag = "";
+    return false;
   }
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", candidateTag, `${currentTag}^`], {
+      cwd,
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-  const range = prevTag ? `${prevTag}..${tag}` : tag;
-  const output = execFileSync("git", ["log", "--format=%B%x1e", range], {
+function defaultCommitDistance(candidateTag, currentTag, cwd) {
+  const raw = execFileSync("git", ["rev-list", "--count", `${candidateTag}..${currentTag}`], {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  const count = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new Error(`Invalid commit count '${raw}' for ${candidateTag}..${currentTag}`);
+  }
+  return count;
+}
+
+export function selectPreviousPublishedReleaseTag({
+  releases = [],
+  currentTag,
+  isPrerelease = false,
+  cwd = process.cwd(),
+  isAncestorTag = (candidate) => defaultIsAncestorTag(candidate, currentTag, cwd),
+  commitDistance = (candidate) => defaultCommitDistance(candidate, currentTag, cwd),
+}) {
+  const candidates = [];
+  for (const rel of releases) {
+    if (!rel || rel.draft || !rel.tag_name || rel.tag_name === currentTag) {
+      continue;
+    }
+    if (!isPrerelease && rel.prerelease) {
+      continue;
+    }
+    if (!isAncestorTag(rel.tag_name)) {
+      continue;
+    }
+    const distance = commitDistance(rel.tag_name);
+    const publishedTs = Date.parse(rel.published_at ?? rel.created_at ?? "") || 0;
+    candidates.push({ tag: rel.tag_name, distance, publishedTs });
+  }
+  if (candidates.length === 0) {
+    return null;
+  }
+  candidates.sort((a, b) => {
+    if (a.distance !== b.distance) {
+      return a.distance - b.distance;
+    }
+    return b.publishedTs - a.publishedTs;
   });
+  return candidates[0].tag;
+}
+
+export function readCommitsInRange({ prevTag, tag, cwd = process.cwd() }) {
+  if (!prevTag) {
+    throw new Error("readCommitsInRange requires a non-empty prevTag");
+  }
+  const output = execFileSync(
+    "git",
+    ["log", "--reverse", "--format=%H%x1f%B%x1e", `${prevTag}..${tag}`],
+    {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
 
   return output
     .split("\x1e")
     .map((entry) => entry.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((entry) => {
+      const sep = entry.indexOf("\x1f");
+      if (sep === -1) {
+        return { sha: "", message: entry.trim() };
+      }
+      return {
+        sha: entry.slice(0, sep).trim(),
+        message: entry.slice(sep + 1).trim(),
+      };
+    });
 }
 
 export async function processIssues({
@@ -230,6 +442,7 @@ export async function processIssues({
   isPrerelease,
   issueNumbers,
   dryRun = false,
+  allowedBotLogins = DEFAULT_BOT_LOGINS,
   fetchImpl = globalThis.fetch,
   logger = console,
 }) {
@@ -255,21 +468,40 @@ export async function processIssues({
       const issue = await issueRes.json();
       const comments = issue.pull_request
         ? []
-        : await fetchAllComments({ repo, issueNumber: num, token, fetchImpl });
+        : await fetchPaginatedJson({
+            url: `https://api.github.com/repos/${repo}/issues/${num}/comments?per_page=100`,
+            token,
+            fetchImpl,
+            label: `comments for #${num}`,
+          });
 
-      const decision = decideIssueAction({ issue, comments, tag, isPrerelease });
+      const needsEvents =
+        !issue.pull_request &&
+        issue.state === "open" &&
+        !isPrerelease &&
+        findReleaseNotifyComment(comments, tag, allowedBotLogins) !== null;
+      const events = needsEvents
+        ? await fetchPaginatedJson({
+            url: `https://api.github.com/repos/${repo}/issues/${num}/events?per_page=100`,
+            token,
+            fetchImpl,
+            label: `events for #${num}`,
+          })
+        : [];
+
+      const decision = decideIssueAction({
+        issue,
+        comments,
+        events,
+        tag,
+        isPrerelease,
+        allowedBotLogins,
+      });
       if (decision.action === "skip") {
         logger.log(`Issue #${num}: skipped (${decision.reason}).`);
         results.push({ issue: num, ...decision });
         continue;
       }
-
-      const body = buildReleaseComment({
-        tag,
-        releaseUrl,
-        isPrerelease,
-        willClose: decision.willClose,
-      });
 
       if (dryRun) {
         logger.log(`Issue #${num}: [dry-run] would ${decision.action}.`);
@@ -277,23 +509,10 @@ export async function processIssues({
         continue;
       }
 
-      const commentRes = await fetchImpl(
-        `https://api.github.com/repos/${repo}/issues/${num}/comments`,
-        {
-          method: "POST",
-          headers: {
-            ...githubHeaders(token),
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ body }),
-        },
-      );
-      if (!commentRes.ok) {
-        const detail = await commentRes.text().catch(() => "");
-        throw new Error(`POST comment failed (${commentRes.status}): ${detail}`);
-      }
-
-      if (decision.action === "comment_and_close") {
+      // Close BEFORE posting the comment so a transient close failure never leaves behind
+      // a "closed automatically" comment that blocks retry; if close succeeds and comment
+      // fails, the next run sees the issue closed without a marker and posts the comment.
+      if (decision.action === "comment_and_close" || decision.action === "close_only") {
         const closeRes = await fetchImpl(issueUrl, {
           method: "PATCH",
           headers: {
@@ -305,6 +524,30 @@ export async function processIssues({
         if (!closeRes.ok) {
           const detail = await closeRes.text().catch(() => "");
           throw new Error(`PATCH close failed (${closeRes.status}): ${detail}`);
+        }
+      }
+
+      if (decision.action === "comment_and_close" || decision.action === "comment_only") {
+        const body = buildReleaseComment({
+          tag,
+          releaseUrl,
+          isPrerelease,
+          willClose: decision.willClose,
+        });
+        const commentRes = await fetchImpl(
+          `https://api.github.com/repos/${repo}/issues/${num}/comments`,
+          {
+            method: "POST",
+            headers: {
+              ...githubHeaders(token),
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ body }),
+          },
+        );
+        if (!commentRes.ok) {
+          const detail = await commentRes.text().catch(() => "");
+          throw new Error(`POST comment failed (${commentRes.status}): ${detail}`);
         }
       }
 
@@ -350,15 +593,48 @@ async function main() {
     throw new Error("Missing GH_TOKEN");
   }
 
-  const commitMessages = readCommitMessagesSincePreviousTag({ tag, isPrerelease });
-  const issueNumbers = collectIssueNumbers({ commitMessages, releaseBody, repo });
-  if (issueNumbers.length === 0) {
-    console.log(`No referenced issues found for ${tag}.`);
+  // Published Release Notes are the authoritative source for notifying/closing issues so
+  // reverted commits or unfinished WIP Refs never trigger false closures.
+  const releaseIssueNumbers = extractIssuesFromReleaseBody(releaseBody, repo);
+
+  if (token) {
+    try {
+      const releases = await fetchPublishedReleases({ repo, token });
+      const prevTag = selectPreviousPublishedReleaseTag({
+        releases,
+        currentTag: tag,
+        isPrerelease,
+      });
+      if (!prevTag) {
+        console.log(
+          `No previous published reachable release found for ${tag}; skipping commit consistency check.`,
+        );
+      } else {
+        const commits = readCommitsInRange({ prevTag, tag });
+        const unlisted = findUnlistedCommitIssues({ commits, releaseIssueNumbers });
+        if (unlisted.length > 0) {
+          console.log(
+            `::warning::Active commits in ${prevTag}..${tag} reference issue(s) missing from ${tag} Release Notes: ${unlisted
+              .map((n) => `#${n}`)
+              .join(", ")}. They were NOT auto-closed.`,
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.log(`::warning::Skipped commit consistency check for ${tag}: ${msg}`);
+    }
+  } else if (dryRun) {
+    console.log("[dry-run] GH_TOKEN not set; skipping published-release consistency check.");
+  }
+
+  if (releaseIssueNumbers.length === 0) {
+    console.log(`No repository issue URLs found in ${tag} Release Notes.`);
     return;
   }
 
   console.log(
-    `Found ${issueNumbers.length} referenced issue(s) for ${tag}: ${issueNumbers
+    `Found ${releaseIssueNumbers.length} issue(s) in ${tag} Release Notes: ${releaseIssueNumbers
       .map((n) => `#${n}`)
       .join(", ")}`,
   );
@@ -374,7 +650,7 @@ async function main() {
     tag,
     releaseUrl,
     isPrerelease,
-    issueNumbers,
+    issueNumbers: releaseIssueNumbers,
     dryRun,
   });
 }

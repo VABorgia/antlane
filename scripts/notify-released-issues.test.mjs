@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildReleaseComment,
-  collectIssueNumbers,
   decideIssueAction,
+  extractActiveIssuesFromCommits,
   extractIssuesFromCommitMessage,
   extractIssuesFromReleaseBody,
+  findReleaseNotifyComment,
+  findUnlistedCommitIssues,
   processIssues,
   releaseNotifyMarker,
+  selectPreviousPublishedReleaseTag,
 } from "./notify-released-issues.mjs";
+
+const BOT_USER = { login: "github-actions[bot]" };
+const HUMAN_USER = { login: "some-user" };
 
 function jsonResponse(body, { status = 200, headers = {} } = {}) {
   return {
@@ -57,6 +63,65 @@ test("extractIssuesFromCommitMessage parses standard footer trailers and ignores
   assert.deepEqual(extractIssuesFromCommitMessage(msg), [4, 7, 9, 12, 18]);
 });
 
+test("extractActiveIssuesFromCommits cancels reverted commits and handles revert-of-revert", () => {
+  const shaA = "1111111111111111111111111111111111111111";
+  const shaB = "2222222222222222222222222222222222222222";
+  const shaC = "3333333333333333333333333333333333333333";
+  const shaD = "4444444444444444444444444444444444444444";
+
+  // Simple revert removes #12 completely
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      { sha: shaA, message: "fix(ui): correct icon (issue #12)\n\nRefs #12" },
+      {
+        sha: shaB,
+        message: `Revert "fix(ui): correct icon (issue #12)"\n\nThis reverts commit ${shaA}.`,
+      },
+    ]),
+    [],
+  );
+
+  // Revert-of-revert restores #12
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      { sha: shaA, message: "fix(ui): correct icon (issue #12)" },
+      {
+        sha: shaB,
+        message: `Revert "fix(ui): correct icon (issue #12)"\n\nThis reverts commit ${shaA}.`,
+      },
+      {
+        sha: shaC,
+        message: `Reapply "fix(ui): correct icon (issue #12)"\n\nThis reverts commit ${shaB}.`,
+      },
+    ]),
+    [12],
+  );
+
+  // Bare Revert subject without SHA never contributes an issue ref
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      { sha: shaD, message: 'Revert "fix(ui): unrelated (issue #33)"' },
+    ]),
+    [],
+  );
+
+  assert.deepEqual(
+    findUnlistedCommitIssues({
+      commits: [
+        { sha: shaA, message: "fix(ui): reverted (issue #12)" },
+        {
+          sha: shaB,
+          message: `Revert "fix(ui): reverted (issue #12)"\n\nThis reverts commit ${shaA}.`,
+        },
+        { sha: shaC, message: "fix(core): missing from notes (issue #18)\n\nRefs #18" },
+        { sha: shaD, message: "fix(core): listed in notes (issue #20)" },
+      ],
+      releaseIssueNumbers: [20],
+    }),
+    [18],
+  );
+});
+
 test("extractIssuesFromReleaseBody extracts only target repo issue URLs", () => {
   const body = [
     "- **DHCP fix** ([#12](https://github.com/lprensoft/antlane/issues/12))",
@@ -68,20 +133,68 @@ test("extractIssuesFromReleaseBody extracts only target repo issue URLs", () => 
   assert.deepEqual(extractIssuesFromReleaseBody(body, "lprensoft/antlane"), [12, 25]);
 });
 
-test("collectIssueNumbers deduplicates and sorts ascending", () => {
-  const nums = collectIssueNumbers({
-    commitMessages: [
-      "fix(a): one (issue #12)\n\nRefs #5",
-      "fix(b): two\n\nRefs #12, #2",
-    ],
-    releaseBody: "See https://github.com/lprensoft/antlane/issues/9 and https://github.com/lprensoft/antlane/issues/5",
-    repo: "lprensoft/antlane",
-  });
-  assert.deepEqual(nums, [2, 5, 9, 12]);
+test("findReleaseNotifyComment requires bot author and start-anchored marker", () => {
+  const marker = releaseNotifyMarker("v1.7.2");
+  const humanSpoof = { user: HUMAN_USER, body: `${marker}\nspoofed`, created_at: "2026-12-28T00:00:00Z" };
+  const quotedByBot = { user: BOT_USER, body: `> ${marker}\nquoted`, created_at: "2026-12-28T00:00:00Z" };
+  const midBodyByBot = { user: BOT_USER, body: `intro\n${marker}\nbody`, created_at: "2026-12-28T00:00:00Z" };
+  const validBot = { user: BOT_USER, body: `${marker}\nreal`, created_at: "2026-12-28T01:00:00Z" };
+
+  assert.equal(findReleaseNotifyComment([humanSpoof], "v1.7.2"), null);
+  assert.equal(findReleaseNotifyComment([quotedByBot], "v1.7.2"), null);
+  assert.equal(findReleaseNotifyComment([midBodyByBot], "v1.7.2"), null);
+  assert.equal(findReleaseNotifyComment([humanSpoof, quotedByBot, validBot], "v1.7.2"), validBot);
 });
 
-test("decideIssueAction handles all states and markers", () => {
-  const markerComment = [{ body: `${releaseNotifyMarker("v1.7.2")}\nhello` }];
+test("decideIssueAction handles reopen, incomplete close, bot author, prerelease, and states", () => {
+  const marker = releaseNotifyMarker("v1.7.2");
+  const botComment = {
+    user: BOT_USER,
+    body: `${marker}\nhello`,
+    created_at: "2026-12-28T10:00:00Z",
+  };
+  const humanSpoof = {
+    user: HUMAN_USER,
+    body: `${marker}\nspoof`,
+    created_at: "2026-12-28T10:00:00Z",
+  };
+
+  // Human spoof ignored -> still comment_and_close
+  assert.deepEqual(
+    decideIssueAction({
+      issue: { state: "open" },
+      comments: [humanSpoof],
+      tag: "v1.7.2",
+      isPrerelease: false,
+    }),
+    { action: "comment_and_close", willClose: true },
+  );
+
+  // Bot comment present, issue still open, NO reopen event -> close_only (retry close!)
+  assert.deepEqual(
+    decideIssueAction({
+      issue: { state: "open" },
+      comments: [botComment],
+      events: [{ event: "reopened", created_at: "2026-12-28T09:00:00Z" }],
+      tag: "v1.7.2",
+      isPrerelease: false,
+    }),
+    { action: "close_only", willClose: true },
+  );
+
+  // Bot comment present, issue reopened AFTER comment -> skip
+  assert.deepEqual(
+    decideIssueAction({
+      issue: { state: "open" },
+      comments: [botComment],
+      events: [{ event: "reopened", created_at: "2026-12-28T11:00:00Z" }],
+      tag: "v1.7.2",
+      isPrerelease: false,
+    }),
+    { action: "skip", reason: "reopened_after_notify" },
+  );
+
+  // PR and not_planned skipped
   assert.deepEqual(
     decideIssueAction({
       issue: { state: "open", pull_request: {} },
@@ -93,15 +206,6 @@ test("decideIssueAction handles all states and markers", () => {
   );
   assert.deepEqual(
     decideIssueAction({
-      issue: { state: "open" },
-      comments: markerComment,
-      tag: "v1.7.2",
-      isPrerelease: false,
-    }),
-    { action: "skip", reason: "already_notified" },
-  );
-  assert.deepEqual(
-    decideIssueAction({
       issue: { state: "closed", state_reason: "not_planned" },
       comments: [],
       tag: "v1.7.2",
@@ -109,15 +213,8 @@ test("decideIssueAction handles all states and markers", () => {
     }),
     { action: "skip", reason: "closed_not_planned" },
   );
-  assert.deepEqual(
-    decideIssueAction({
-      issue: { state: "open" },
-      comments: [],
-      tag: "v1.7.2",
-      isPrerelease: false,
-    }),
-    { action: "comment_and_close", willClose: true },
-  );
+
+  // Pre-release keeps open issue open
   assert.deepEqual(
     decideIssueAction({
       issue: { state: "open" },
@@ -127,133 +224,175 @@ test("decideIssueAction handles all states and markers", () => {
     }),
     { action: "comment_only", willClose: false },
   );
-  assert.deepEqual(
-    decideIssueAction({
-      issue: { state: "closed", state_reason: "completed" },
-      comments: [],
-      tag: "v1.7.2",
-      isPrerelease: false,
-    }),
-    { action: "comment_only", willClose: false },
-  );
 });
 
-test("processIssues comments and closes open issues on stable release, respects prerelease, markers, PRs, not_planned, closed, and 404", async () => {
-  const calls = [];
-  const fixtures = {
-    1: { issue: { state: "open" }, comments: [] },
-    2: { issue: { state: "open" }, comments: [{ body: `${releaseNotifyMarker("v1.7.2")}\nalready` }] },
-    3: { issue: { state: "open", pull_request: { url: "https://example.com" } }, comments: [] },
-    4: { issue: { state: "closed", state_reason: "not_planned" }, comments: [] },
-    5: { issue: { state: "closed", state_reason: "completed" }, comments: [] },
-    6: { status: 404 },
-  };
+test("processIssues closes before commenting and recovers cleanly from transient 503 on PATCH or POST", async () => {
+  const noopLogger = { log() {}, error() {} };
 
-  const fetchImpl = async (url, init = {}) => {
+  // Case A: PATCH returns 503 -> NO comment posted -> rerun succeeds (PATCH then POST).
+  let patchFails = true;
+  const callsA = [];
+  const fetchA = async (url, init = {}) => {
     const method = init.method ?? "GET";
-    const parsedBody = init.body ? JSON.parse(init.body) : undefined;
-    calls.push({ method, url, body: parsedBody });
-
-    const issueMatch = url.match(/\/issues\/(\d+)$/);
-    if (method === "GET" && issueMatch) {
-      const f = fixtures[issueMatch[1]];
-      if (f?.status === 404) return jsonResponse({ message: "Not Found" }, { status: 404 });
-      return jsonResponse(f.issue);
-    }
-    const commentsMatch = url.match(/\/issues\/(\d+)\/comments\?per_page=100$/);
-    if (method === "GET" && commentsMatch) {
-      return jsonResponse(fixtures[commentsMatch[1]].comments);
-    }
-    if (method === "POST" && url.endsWith("/comments")) {
-      return jsonResponse({ id: 1 }, { status: 201 });
-    }
-    if (method === "PATCH" && issueMatch) {
+    callsA.push(`${method} ${url}`);
+    if (method === "GET" && url.endsWith("/issues/1")) return jsonResponse({ state: "open" });
+    if (method === "GET" && url.includes("/issues/1/comments")) return jsonResponse([]);
+    if (method === "PATCH" && url.endsWith("/issues/1")) {
+      if (patchFails) return jsonResponse({ message: "Service Unavailable" }, { status: 503 });
       return jsonResponse({ state: "closed", state_reason: "completed" });
+    }
+    if (method === "POST" && url.endsWith("/issues/1/comments")) {
+      return jsonResponse({ id: 1 }, { status: 201 });
     }
     throw new Error(`Unexpected request: ${method} ${url}`);
   };
 
-  const noopLogger = { log() {}, error() {} };
+  await assert.rejects(() =>
+    processIssues({
+      repo: "lprensoft/antlane",
+      token: "test-token",
+      tag: "v1.7.2",
+      releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2",
+      isPrerelease: false,
+      issueNumbers: [1],
+      fetchImpl: fetchA,
+      logger: noopLogger,
+    }),
+  );
+  assert.equal(callsA.some((c) => c.startsWith("POST ")), false);
+
+  patchFails = false;
+  callsA.length = 0;
+  const rerunA = await processIssues({
+    repo: "lprensoft/antlane",
+    token: "test-token",
+    tag: "v1.7.2",
+    releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2",
+    isPrerelease: false,
+    issueNumbers: [1],
+    fetchImpl: fetchA,
+    logger: noopLogger,
+  });
+  assert.deepEqual(rerunA, [{ issue: 1, action: "comment_and_close", willClose: true }]);
+  const patchIdx = callsA.findIndex((c) => c.startsWith("PATCH "));
+  const postIdx = callsA.findIndex((c) => c.startsWith("POST "));
+  assert.ok(patchIdx !== -1 && postIdx !== -1 && patchIdx < postIdx);
+
+  // Case B: PATCH succeeds, POST returns 503 -> rerun sees closed without marker -> POST only.
+  let postFails = true;
+  let stateB = "open";
+  const callsB = [];
+  const fetchB = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    callsB.push(`${method} ${url}`);
+    if (method === "GET" && url.endsWith("/issues/2")) return jsonResponse({ state: stateB });
+    if (method === "GET" && url.includes("/issues/2/comments")) return jsonResponse([]);
+    if (method === "PATCH" && url.endsWith("/issues/2")) {
+      stateB = "closed";
+      return jsonResponse({ state: "closed", state_reason: "completed" });
+    }
+    if (method === "POST" && url.endsWith("/issues/2/comments")) {
+      if (postFails) return jsonResponse({ message: "Service Unavailable" }, { status: 503 });
+      return jsonResponse({ id: 2 }, { status: 201 });
+    }
+    throw new Error(`Unexpected request: ${method} ${url}`);
+  };
+
+  await assert.rejects(() =>
+    processIssues({
+      repo: "lprensoft/antlane",
+      token: "test-token",
+      tag: "v1.7.2",
+      releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2",
+      isPrerelease: false,
+      issueNumbers: [2],
+      fetchImpl: fetchB,
+      logger: noopLogger,
+    }),
+  );
+  assert.equal(stateB, "closed");
+
+  postFails = false;
+  callsB.length = 0;
+  const rerunB = await processIssues({
+    repo: "lprensoft/antlane",
+    token: "test-token",
+    tag: "v1.7.2",
+    releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2",
+    isPrerelease: false,
+    issueNumbers: [2],
+    fetchImpl: fetchB,
+    logger: noopLogger,
+  });
+  assert.deepEqual(rerunB, [{ issue: 2, action: "comment_only", willClose: false }]);
+  assert.equal(callsB.some((c) => c.startsWith("PATCH ")), false);
+  assert.equal(callsB.some((c) => c.startsWith("POST ")), true);
+});
+
+test("processIssues handles close_only retry and respects reopened_after_notify events", async () => {
+  const marker = releaseNotifyMarker("v1.7.2");
+  const botComment = {
+    user: BOT_USER,
+    body: `${marker}\npreviously posted`,
+    created_at: "2026-12-28T10:00:00Z",
+  };
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    calls.push(`${method} ${url}`);
+    if (url.endsWith("/issues/11") && method === "GET") return jsonResponse({ state: "open" });
+    if (url.includes("/issues/11/comments")) return jsonResponse([botComment]);
+    if (url.includes("/issues/11/events")) return jsonResponse([]);
+    if (url.endsWith("/issues/11") && method === "PATCH") {
+      return jsonResponse({ state: "closed", state_reason: "completed" });
+    }
+    if (url.endsWith("/issues/12") && method === "GET") return jsonResponse({ state: "open" });
+    if (url.includes("/issues/12/comments")) return jsonResponse([botComment]);
+    if (url.includes("/issues/12/events")) {
+      return jsonResponse([{ event: "reopened", created_at: "2026-12-28T12:00:00Z" }]);
+    }
+    throw new Error(`Unexpected request: ${method} ${url}`);
+  };
+
   const results = await processIssues({
     repo: "lprensoft/antlane",
     token: "test-token",
     tag: "v1.7.2",
     releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2",
     isPrerelease: false,
-    issueNumbers: [1, 2, 3, 4, 5, 6],
+    issueNumbers: [11, 12],
     fetchImpl,
-    logger: noopLogger,
+    logger: { log() {}, error() {} },
   });
 
-  assert.deepEqual(
-    results.map((r) => [r.issue, r.action]),
-    [
-      [1, "comment_and_close"],
-      [2, "skip"],
-      [3, "skip"],
-      [4, "skip"],
-      [5, "comment_only"],
-      [6, "skip"],
-    ],
-  );
-
-  const post1 = calls.find((c) => c.method === "POST" && c.url.endsWith("/issues/1/comments"));
-  assert.ok(post1);
-  assert.ok(post1.body.body.startsWith(releaseNotifyMarker("v1.7.2")));
-  assert.ok(post1.body.body.includes("现自动关闭"));
-
-  const patch1 = calls.find((c) => c.method === "PATCH" && c.url.endsWith("/issues/1"));
-  assert.deepEqual(patch1.body, { state: "closed", state_reason: "completed" });
-
-  const post5 = calls.find((c) => c.method === "POST" && c.url.endsWith("/issues/5/comments"));
-  assert.ok(post5);
-  assert.ok(post5.body.body.includes("已包含") === false);
-  assert.ok(post5.body.body.includes("已在 **[Antlane v1.7.2]"));
-  assert.equal(calls.find((c) => c.method === "PATCH" && c.url.endsWith("/issues/5")), undefined);
-
-  // Pre-release check: open issue gets comment_only with no PATCH close
-  const preCalls = [];
-  const preFetch = async (url, init = {}) => {
-    const method = init.method ?? "GET";
-    preCalls.push({ method, url, body: init.body ? JSON.parse(init.body) : undefined });
-    if (method === "GET" && url.endsWith("/issues/10")) return jsonResponse({ state: "open" });
-    if (method === "GET" && url.includes("/issues/10/comments")) return jsonResponse([]);
-    if (method === "POST" && url.endsWith("/issues/10/comments")) return jsonResponse({ id: 2 }, { status: 201 });
-    throw new Error(`Unexpected prerelease request: ${method} ${url}`);
-  };
-  const preRes = await processIssues({
-    repo: "lprensoft/antlane",
-    token: "test-token",
-    tag: "v1.7.2-beta.1",
-    releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2-beta.1",
-    isPrerelease: true,
-    issueNumbers: [10],
-    fetchImpl: preFetch,
-    logger: noopLogger,
-  });
-  assert.deepEqual(preRes, [{ issue: 10, action: "comment_only", willClose: false }]);
-  assert.equal(preCalls.some((c) => c.method === "PATCH"), false);
-  const prePost = preCalls.find((c) => c.method === "POST");
-  assert.ok(prePost.body.body.includes("预发布版本"));
-  assert.ok(prePost.body.body.includes("保持开启状态"));
+  assert.deepEqual(results, [
+    { issue: 11, action: "close_only", willClose: true },
+    { issue: 12, action: "skip", reason: "reopened_after_notify" },
+  ]);
+  assert.equal(calls.some((c) => c.startsWith("POST ")), false);
+  assert.equal(calls.some((c) => c === "PATCH https://api.github.com/repos/lprensoft/antlane/issues/11"), true);
+  assert.equal(calls.some((c) => c === "PATCH https://api.github.com/repos/lprensoft/antlane/issues/12"), false);
 });
 
-test("processIssues follows pagination Link header for idempotency marker", async () => {
+test("processIssues follows pagination Link header and skips 404 and closed bot-notified issues", async () => {
   const seenUrls = [];
   const fetchImpl = async (url, init = {}) => {
     seenUrls.push(`${init.method ?? "GET"} ${url}`);
     if (url.endsWith("/issues/7")) {
-      return jsonResponse({ state: "open" });
+      return jsonResponse({ state: "closed", state_reason: "completed" });
     }
     if (url.endsWith("/issues/7/comments?per_page=100")) {
-      return jsonResponse([{ body: "first page" }], {
+      return jsonResponse([{ user: HUMAN_USER, body: "first page" }], {
         headers: {
           Link: '<https://api.github.com/repos/lprensoft/antlane/issues/7/comments?per_page=100&page=2>; rel="next"',
         },
       });
     }
     if (url.endsWith("page=2")) {
-      return jsonResponse([{ body: `${releaseNotifyMarker("v1.7.2")}\nsecond page` }]);
+      return jsonResponse([{ user: BOT_USER, body: `${releaseNotifyMarker("v1.7.2")}\nsecond page` }]);
+    }
+    if (url.endsWith("/issues/404")) {
+      return jsonResponse({ message: "Not Found" }, { status: 404 });
     }
     throw new Error(`Unexpected URL: ${url}`);
   };
@@ -264,14 +403,66 @@ test("processIssues follows pagination Link header for idempotency marker", asyn
     tag: "v1.7.2",
     releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2",
     isPrerelease: false,
-    issueNumbers: [7],
+    issueNumbers: [7, 404],
     fetchImpl,
     logger: { log() {}, error() {} },
   });
 
-  assert.deepEqual(results, [{ issue: 7, action: "skip", reason: "already_notified" }]);
+  assert.deepEqual(results, [
+    { issue: 7, action: "skip", reason: "already_notified" },
+    { issue: 404, action: "skip", reason: "not_found" },
+  ]);
   assert.equal(seenUrls.some((u) => u.startsWith("POST ")), false);
   assert.equal(seenUrls.some((u) => u.startsWith("PATCH ")), false);
+});
+
+test("selectPreviousPublishedReleaseTag ignores drafts, prereleases (when stable), and unreachable tags", () => {
+  const releases = [
+    { tag_name: "v1.7.2", draft: false, prerelease: false, published_at: "2026-12-29T00:00:00Z" },
+    { tag_name: "v1.7.1-draft", draft: true, prerelease: false, published_at: "2026-12-28T12:00:00Z" },
+    { tag_name: "v1.7.2-beta.1", draft: false, prerelease: true, published_at: "2026-12-28T18:00:00Z" },
+    { tag_name: "v1.7.0", draft: false, prerelease: false, published_at: "2026-12-27T00:00:00Z" },
+    { tag_name: "v1.6.2", draft: false, prerelease: false, published_at: "2026-12-26T00:00:00Z" },
+    { tag_name: "v1.9.9-orphan", draft: false, prerelease: false, published_at: "2026-12-28T20:00:00Z" },
+  ];
+  const reachable = new Set(["v1.7.2-beta.1", "v1.7.0", "v1.6.2"]);
+  const distances = { "v1.7.2-beta.1": 2, "v1.7.0": 5, "v1.6.2": 15 };
+
+  // Stable release skips draft, prerelease, and unreachable tag -> picks closest stable v1.7.0
+  assert.equal(
+    selectPreviousPublishedReleaseTag({
+      releases,
+      currentTag: "v1.7.2",
+      isPrerelease: false,
+      isAncestorTag: (t) => reachable.has(t),
+      commitDistance: (t) => distances[t],
+    }),
+    "v1.7.0",
+  );
+
+  // Pre-release includes prerelease -> picks closest v1.7.2-beta.1
+  assert.equal(
+    selectPreviousPublishedReleaseTag({
+      releases,
+      currentTag: "v1.7.2-beta.2",
+      isPrerelease: true,
+      isAncestorTag: (t) => reachable.has(t),
+      commitDistance: (t) => distances[t],
+    }),
+    "v1.7.2-beta.1",
+  );
+
+  // No reachable previous published release -> returns null (never full-history fallback)
+  assert.equal(
+    selectPreviousPublishedReleaseTag({
+      releases: [{ tag_name: "v1.7.2", draft: false, prerelease: false }],
+      currentTag: "v1.7.2",
+      isPrerelease: false,
+      isAncestorTag: () => false,
+      commitDistance: () => 0,
+    }),
+    null,
+  );
 });
 
 test("buildReleaseComment matches bilingual layout", () => {
