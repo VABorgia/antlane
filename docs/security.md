@@ -29,15 +29,20 @@
 > [!WARNING]
 > **紧急解除网络锁**：当目标应用因开启了「内核网络锁」且服务处于离线 / 异常状态而无法联网时，可通过以下任一方式立即恢复联网：
 > 1. 在桌面端进入 **「设置」** → 点击 **「紧急解除网络锁」**；
-> 2. 在**管理员权限**的 PowerShell 中按您的安装方式执行：
+> 2. 在**管理员权限**的 PowerShell 中按您的安装方式选择**其中一条**执行：
+>
+>    标准安装版（默认安装目录）：
 >    ```powershell
->    # 标准安装版（默认安装目录）
 >    & "C:\Program Files\Antlane\antlane-service.exe" unlock-all
+>    ```
 >
->    # 绿色便携版（在解压目录下执行，如 D:\Tools\Antlane\）
+>    绿色便携版（在解压目录下执行，如 `D:\Tools\Antlane\`）：
+>    ```powershell
 >    .\antlane-service.exe unlock-all
+>    ```
 >
->    # 从源码构建（在仓库根目录执行）
+>    从源码构建（在仓库根目录执行）：
+>    ```powershell
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
 >

@@ -123,15 +123,20 @@ Using `antlane.com` (or `antlane.exe inbound`), you can inspect configured local
 > [!WARNING]
 > **Emergency Unlock**: If a target app has Kill Switch armed and cannot connect while the background service is offline or stopped, restore connectivity immediately using either method:
 > 1. Open **Settings** in the GUI and click **Emergency Unlock**;
-> 2. Run in an **elevated Administrator PowerShell** using the path for your installation type:
+> 2. Run **one** of the following in an **elevated Administrator PowerShell**, matching your installation type:
+>
+>    Windows Installer (default install path):
 >    ```powershell
->    # Windows Installer (default install path)
 >    & "C:\Program Files\Antlane\antlane-service.exe" unlock-all
+>    ```
 >
->    # Portable ZIP (run inside the extracted folder, e.g. D:\Tools\Antlane\)
+>    Portable ZIP (run inside the extracted folder, e.g. `D:\Tools\Antlane\`):
+>    ```powershell
 >    .\antlane-service.exe unlock-all
+>    ```
 >
->    # Build from source (run from the repository root)
+>    Build from source (run from the repository root):
+>    ```powershell
 >    .\target\release\antlane-service.exe unlock-all
 >    ```
 >
