@@ -72,7 +72,7 @@ pub const DEFAULT_POLICY_RULE_NAME: &str = "默认策略";
 pub const SOCKET_LAYER_FILTER: &str = "!loopback and (tcp or udp)";
 pub const FLOW_LAYER_FILTER: &str = "outbound and !loopback and udp";
 pub const NETWORK_LAYER_FILTER: &str =
-    "!loopback and ((ip and ((outbound and (tcp or (udp and udp.DstPort != 67 and udp.DstPort != 68 and ip.SrcAddr != 0.0.0.0 and ip.DstAddr != 0.0.0.0 and ip.DstAddr < 224.0.0.0))) or (!outbound and (tcp.DstPort == 19081 or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or (udp and udp.DstPort != 546 and udp.DstPort != 547 and ipv6.SrcAddr != :: and ipv6.DstAddr != :: and ipv6.DstAddr < ff00::))))";
+    "!loopback and ((ip and ((outbound and (tcp or (udp and udp.DstPort != 67 and udp.DstPort != 68 and ip.SrcAddr != 0.0.0.0 and ip.DstAddr != 0.0.0.0 and (ip.DstAddr < 224.0.0.0 or ip.DstAddr > 239.255.255.255) and ip.DstAddr != 255.255.255.255))) or (!outbound and (tcp.DstPort == 19081 or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or (udp and ipv6.SrcAddr != :: and ipv6.DstAddr != :: and ipv6.DstAddr < ff00:: and ((udp.DstPort != 546 and udp.DstPort != 547) or ipv6.DstAddr < fe80:: or ipv6.DstAddr >= fec0::)))))";
 pub const FORWARD_LAYER_FILTER: &str = "(ip and (tcp or udp)) or (ipv6 and (tcp or udp))";
 
 const NETWORK_RECV_BATCH_MAX: usize = 64;
@@ -88,7 +88,7 @@ const _: () = {
 
 pub fn build_network_layer_filter(relay_port: u16) -> String {
     format!(
-        "!loopback and ((ip and ((outbound and (tcp or (udp and udp.DstPort != 67 and udp.DstPort != 68 and ip.SrcAddr != 0.0.0.0 and ip.DstAddr != 0.0.0.0 and ip.DstAddr < 224.0.0.0))) or (!outbound and (tcp.DstPort == {relay_port} or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or (udp and udp.DstPort != 546 and udp.DstPort != 547 and ipv6.SrcAddr != :: and ipv6.DstAddr != :: and ipv6.DstAddr < ff00::))))"
+        "!loopback and ((ip and ((outbound and (tcp or (udp and udp.DstPort != 67 and udp.DstPort != 68 and ip.SrcAddr != 0.0.0.0 and ip.DstAddr != 0.0.0.0 and (ip.DstAddr < 224.0.0.0 or ip.DstAddr > 239.255.255.255) and ip.DstAddr != 255.255.255.255))) or (!outbound and (tcp.DstPort == {relay_port} or tcp.DstPort == 53 or udp.DstPort == 53)))) or (ipv6 and outbound and (tcp or (udp and ipv6.SrcAddr != :: and ipv6.DstAddr != :: and ipv6.DstAddr < ff00:: and ((udp.DstPort != 546 and udp.DstPort != 547) or ipv6.DstAddr < fe80:: or ipv6.DstAddr >= fec0::)))))"
     )
 }
 
@@ -8324,13 +8324,13 @@ fn handle_outbound_ipv6_packet(
 
     let src_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[8..24]).unwrap_or([0; 16]));
     let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt_slice[24..40]).unwrap_or([0; 16]));
+    let is_link_local_dst = (dst_ip.segments()[0] & 0xffc0) == 0xfe80;
     if dst_ip.is_loopback()
         || dst_ip.is_unspecified()
         || (next_hdr == 17
             && (src_ip.is_unspecified()
                 || dst_ip.is_multicast()
-                || dst_port == 546
-                || dst_port == 547))
+                || (is_link_local_dst && matches!(dst_port, 546 | 547))))
     {
         return PacketAction::ReinjectInPlace;
     }
@@ -13353,6 +13353,10 @@ mod tests {
             "IPv4 unspecified dst UDP must be excluded in kernel filter"
         );
         assert!(
+            !eval_v4(true, 17, "192.168.1.50", 5353, "224.0.0.0", 5353),
+            "IPv4 multicast lower boundary 224.0.0.0 must be excluded in kernel filter"
+        );
+        assert!(
             !eval_v4(true, 17, "192.168.1.50", 5353, "224.0.0.251", 5353),
             "IPv4 mDNS multicast UDP must be excluded in kernel filter"
         );
@@ -13361,16 +13365,39 @@ mod tests {
             "IPv4 SSDP multicast UDP must be excluded in kernel filter"
         );
         assert!(
+            !eval_v4(true, 17, "192.168.1.50", 50000, "239.255.255.255", 1900),
+            "IPv4 multicast upper boundary 239.255.255.255 must be excluded in kernel filter"
+        );
+        assert!(
             !eval_v6(true, 17, "fe80::1", 546, "ff02::1:2", 547),
             "DHCPv6 multicast must be excluded in kernel filter"
         );
         assert!(
+            !eval_v6(true, 17, "fe80::1", 49152, "ff02::1:2", 547),
+            "DHCPv6 multicast with non-standard source port (RFC 9915 s7.2) must be excluded"
+        );
+        assert!(
             !eval_v6(true, 17, "fe80::1", 546, "fe80::2", 547),
-            "DHCPv6 unicast dst 547 must be excluded in kernel filter"
+            "DHCPv6 link-local unicast dst 547 must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(true, 17, "fe80::1", 49152, "fe80::2", 547),
+            "DHCPv6 link-local unicast with non-standard source port (RFC 9915 s7.2) must be excluded"
         );
         assert!(
             !eval_v6(true, 17, "fe80::2", 547, "fe80::1", 546),
-            "DHCPv6 unicast dst 546 must be excluded in kernel filter"
+            "DHCPv6 link-local unicast dst 546 must be excluded in kernel filter"
+        );
+        assert!(
+            !eval_v6(
+                true,
+                17,
+                "fe80::1",
+                546,
+                "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                547
+            ),
+            "DHCPv6 link-local upper boundary febf:: must be excluded in kernel filter"
         );
         assert!(
             !eval_v6(true, 17, "fe80::1", 5353, "ff02::fb", 5353),
@@ -13390,6 +13417,14 @@ mod tests {
         assert!(eval_v4(true, 17, "192.168.1.50", 54321, "1.1.1.1", 443));
         assert!(eval_v4(true, 17, "192.168.1.50", 54321, "223.5.5.5", 853));
         assert!(eval_v4(true, 17, "192.168.1.50", 54321, "198.18.0.5", 443));
+        assert!(
+            eval_v4(true, 17, "192.168.1.50", 54321, "240.0.0.1", 53),
+            "IPv4 reserved 240.0.0.0/4 must remain captured"
+        );
+        assert!(
+            eval_v4(true, 17, "192.168.1.50", 54321, "255.255.255.254", 53),
+            "IPv4 255.255.255.254 (just below limited broadcast) must remain captured"
+        );
         assert!(eval_v4(true, 6, "192.168.1.50", 54321, "1.1.1.1", 443));
         assert!(eval_v4(
             false,
@@ -13410,6 +13445,26 @@ mod tests {
             53
         ));
         assert!(eval_v6(true, 17, "fe80::1", 54321, "fe80::2", 53));
+        assert!(
+            eval_v6(true, 17, "fe80::1", 54321, "fe80::2", 443),
+            "IPv6 link-local non-DHCPv6 UDP must remain captured"
+        );
+        assert!(
+            eval_v6(true, 17, "2001:db8::1", 54321, "2606:4700:4700::1111", 547),
+            "IPv6 global unicast UDP/547 must remain captured"
+        );
+        assert!(
+            eval_v6(true, 17, "2001:db8::1", 54321, "2606:4700:4700::1111", 546),
+            "IPv6 global unicast UDP/546 must remain captured"
+        );
+        assert!(
+            eval_v6(true, 17, "fd00::1", 546, "fd00::2", 547),
+            "IPv6 ULA UDP/547 must remain captured"
+        );
+        assert!(
+            eval_v6(true, 17, "fe80::1", 546, "fec0::1", 547),
+            "IPv6 above link-local boundary fec0:: UDP/547 must remain captured"
+        );
         assert!(eval_v6(
             true,
             17,
@@ -13457,7 +13512,8 @@ mod tests {
         addr.set_outbound(true);
         addr.set_ipv6(true);
 
-        // Negative control: normal unicast IPv6 UDP with unresolved PID must drop under strict block.
+        // Negative control: normal unicast IPv6 UDP (including ports 546/547 to global unicast)
+        // with unresolved PID must drop under strict block.
         let unicast_v6 = build_test_ipv6_packet(
             17,
             "2001:db8::1".parse().unwrap(),
@@ -13467,6 +13523,30 @@ mod tests {
         );
         assert!(matches!(
             handle_outbound_ipv6_packet(&unicast_v6, &addr, &state),
+            PacketAction::Drop
+        ));
+
+        let global_udp_547 = build_test_ipv6_packet(
+            17,
+            "2001:db8::1".parse().unwrap(),
+            546,
+            "2606:4700:4700::1111".parse().unwrap(),
+            547,
+        );
+        assert!(matches!(
+            handle_outbound_ipv6_packet(&global_udp_547, &addr, &state),
+            PacketAction::Drop
+        ));
+
+        let global_udp_546 = build_test_ipv6_packet(
+            17,
+            "2001:db8::1".parse().unwrap(),
+            547,
+            "2606:4700:4700::1111".parse().unwrap(),
+            546,
+        );
+        assert!(matches!(
+            handle_outbound_ipv6_packet(&global_udp_546, &addr, &state),
             PacketAction::Drop
         ));
 
