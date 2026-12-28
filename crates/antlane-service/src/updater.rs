@@ -574,15 +574,37 @@ fn stage_to_private_admin_dir_at(
             .with_context(|| format!("Failed hardening ACL on {}", private_dir.display()))?;
     }
 
+    for key in expected_hashes.keys() {
+        let is_allowed = ALLOWED_UPDATE_FILES
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(key));
+        if !is_allowed {
+            bail!("Disallowed filename in --verify-sha256: {key}");
+        }
+    }
+
     let copy_res: Result<()> = (|| {
         for &name in ALLOWED_UPDATE_FILES {
+            let expected_opt = expected_hashes.get(&name.to_lowercase());
             let src = canon_stage.join(name);
             if !src.exists() {
+                if let Some(expected) = expected_opt {
+                    let err = std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("manifest-listed staged file missing: {}", src.display()),
+                    );
+                    return Err(attach_av_hint_io(
+                        err,
+                        format!("Required staged file '{name}' is missing before private staging"),
+                        &src,
+                        Some(expected),
+                    ));
+                }
                 continue;
             }
             ensure_existing_regular_file(&src)?;
 
-            let Some(expected) = expected_hashes.get(&name.to_lowercase()) else {
+            let Some(expected) = expected_opt else {
                 bail!("Missing --verify-sha256 digest for staged file {name}");
             };
 
@@ -1598,6 +1620,17 @@ where
     };
 
     let result: Result<()> = (|| {
+        if let Some(map) = verified_staged_hashes {
+            for key in map.keys() {
+                let is_allowed = ALLOWED_UPDATE_FILES
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(key));
+                if !is_allowed {
+                    bail!("Disallowed filename in --verify-sha256: {key}");
+                }
+            }
+        }
+
         for &name in ALLOWED_UPDATE_FILES {
             let lower_name = name.to_ascii_lowercase();
             let expected_hex = match verified_staged_hashes {
@@ -1611,10 +1644,29 @@ where
             };
 
             let stage_path = private_stage_dir.join(name);
-            if !stage_path.exists() {
-                continue;
+            if let Some(expected) = expected_hex {
+                if let Err(err) = ensure_existing_regular_file(&stage_path) {
+                    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                        if let Some(hint) =
+                            format_antivirus_io_hint(io_err, &stage_path, Some(expected))
+                        {
+                            bail!(
+                                "Manifest-listed staged file '{name}' is missing or invalid before replacement: {err}. {hint}"
+                            );
+                        }
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Manifest-listed staged file '{name}' is missing or invalid before replacement"
+                        )
+                    });
+                }
+            } else {
+                if !stage_path.exists() {
+                    continue;
+                }
+                ensure_existing_regular_file(&stage_path)?;
             }
-            ensure_existing_regular_file(&stage_path)?;
 
             let dest_path = canon_target.join(name);
             ensure_not_reparse_point(&dest_path)?;
@@ -2571,6 +2623,99 @@ mod tests {
 
         let _ = fs::remove_dir_all(&target);
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn stage_to_private_admin_dir_fails_when_manifest_file_disappears_before_staging() {
+        let stage = make_temp_dir("missing_manifest_stage");
+        let priv_root = make_temp_dir("missing_manifest_priv");
+        let gui = b"gui-bin";
+        let svc = b"svc-bin";
+        let sys = b"windivert64-sys-bin";
+        fs::write(stage.join("antlane.exe"), gui).unwrap();
+        fs::write(stage.join("antlane-service.exe"), svc).unwrap();
+        // Simulate WinDivert64.sys quarantined/removed from stage before private staging.
+
+        let mut hashes = HashMap::new();
+        hashes.insert("antlane.exe".into(), bytes_to_hex(&Sha256::digest(gui)));
+        hashes.insert(
+            "antlane-service.exe".into(),
+            bytes_to_hex(&Sha256::digest(svc)),
+        );
+        hashes.insert("windivert64.sys".into(), bytes_to_hex(&Sha256::digest(sys)));
+
+        let err = stage_to_private_admin_dir_at(&stage, &priv_root, &hashes, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("WinDivert64.sys"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("missing") || msg.contains("antivirus"),
+            "unexpected error: {msg}"
+        );
+        assert!(!priv_root.join(PRIVATE_STAGE_CURRENT_DIR).exists());
+
+        // Unknown key in manifest must also be rejected.
+        let mut unknown = hashes;
+        unknown.insert("evil.exe".into(), "0".repeat(64));
+        assert!(stage_to_private_admin_dir_at(&stage, &priv_root, &unknown, false).is_err());
+
+        let _ = fs::remove_dir_all(&stage);
+        let _ = fs::remove_dir_all(&priv_root);
+    }
+
+    #[test]
+    fn apply_update_rolls_back_when_manifest_service_disappears_before_replace() {
+        let target = make_temp_dir("missing_svc_target");
+        let priv_stage = make_temp_dir("missing_svc_priv_stage");
+
+        let old_gui = b"old-gui";
+        let old_svc = b"old-svc";
+        let new_gui = b"new-gui";
+        let new_svc = b"new-svc";
+        fs::write(target.join("antlane.exe"), old_gui).unwrap();
+        fs::write(target.join("antlane-service.exe"), old_svc).unwrap();
+
+        // Simulate antlane-service.exe disappearing from private staging after READY.
+        fs::write(priv_stage.join("antlane.exe"), new_gui).unwrap();
+
+        let mut verified = HashMap::new();
+        verified.insert("antlane.exe".into(), bytes_to_hex(&Sha256::digest(new_gui)));
+        verified.insert(
+            "antlane-service.exe".into(),
+            bytes_to_hex(&Sha256::digest(new_svc)),
+        );
+
+        let mut restart_calls = 0usize;
+        let res = apply_update_with_restart(
+            || {
+                replace_staged_files_verified_with_hook(
+                    &target,
+                    &priv_stage,
+                    Some(&verified),
+                    |_| Ok(()),
+                )
+            },
+            || {
+                restart_calls += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_err(), "missing antlane-service.exe must fail update");
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("antlane-service.exe"),
+            "unexpected error: {msg}"
+        );
+        // Must roll back antlane.exe so GUI and service are never left in a mixed state.
+        assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), old_gui);
+        assert_eq!(
+            fs::read(target.join("antlane-service.exe")).unwrap(),
+            old_svc
+        );
+        assert_eq!(restart_calls, 1);
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&priv_stage);
     }
 
     #[test]
