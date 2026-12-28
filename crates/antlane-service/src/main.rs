@@ -111,16 +111,18 @@ fn main() -> Result<()> {
                 }
             };
             let clean_dir = updater::strip_verbatim_prefix(&target_dir);
-            let files_ok = are_windivert_files_current_in_dir(
+            let dll_ok = is_windivert_file_current(
                 &clean_dir,
+                "WinDivert.dll",
                 antlane_core::windivert_ffi::WINDIVERT_DLL_SHA256,
+            );
+            let sys_ok = is_windivert_file_current(
+                &clean_dir,
+                "WinDivert64.sys",
                 antlane_core::windivert_ffi::WINDIVERT64_SYS_SHA256,
             );
-            let scm_ok = files_ok && is_windivert_scm_current_for_dir(&clean_dir);
-            if files_ok && scm_ok {
-                std::process::exit(0);
-            }
-            std::process::exit(1);
+            let scm_ok = is_windivert_scm_current_for_dir(&clean_dir);
+            std::process::exit(windivert_current_status_exit_code(dll_ok, sys_ok, scm_ok));
         }
         "start-service" => {
             init_logging();
@@ -1583,29 +1585,37 @@ fn is_non_reparse_dir(path: &Path) -> bool {
     }
 }
 
-fn are_windivert_files_current_in_dir(
-    dir: &Path,
-    expected_dll_sha256: &str,
-    expected_sys_sha256: &str,
-) -> bool {
+const WINDIVERT_CHECK_EXIT_BASE: i32 = 100;
+const WINDIVERT_CHECK_BIT_DLL: i32 = 1;
+const WINDIVERT_CHECK_BIT_SYS: i32 = 2;
+const WINDIVERT_CHECK_BIT_SCM: i32 = 4;
+
+fn windivert_current_status_exit_code(dll_ok: bool, sys_ok: bool, scm_ok: bool) -> i32 {
+    let mut mask = 0;
+    if dll_ok {
+        mask |= WINDIVERT_CHECK_BIT_DLL;
+    }
+    if sys_ok {
+        mask |= WINDIVERT_CHECK_BIT_SYS;
+    }
+    if scm_ok {
+        mask |= WINDIVERT_CHECK_BIT_SCM;
+    }
+    WINDIVERT_CHECK_EXIT_BASE + mask
+}
+
+fn is_windivert_file_current(dir: &Path, filename: &str, expected_sha256: &str) -> bool {
     if !is_non_reparse_dir(dir) {
         return false;
     }
-    let dll_path = dir.join("WinDivert.dll");
-    let sys_path = dir.join("WinDivert64.sys");
-    if !is_regular_non_reparse_file(&dll_path) || !is_regular_non_reparse_file(&sys_path) {
+    let file_path = dir.join(filename);
+    if !is_regular_non_reparse_file(&file_path) {
         return false;
     }
-    let Ok(dll_hash) = updater::sha256_file_hex(&dll_path) else {
+    let Ok(actual_hash) = updater::sha256_file_hex(&file_path) else {
         return false;
     };
-    if !dll_hash.eq_ignore_ascii_case(expected_dll_sha256) {
-        return false;
-    }
-    let Ok(sys_hash) = updater::sha256_file_hex(&sys_path) else {
-        return false;
-    };
-    sys_hash.eq_ignore_ascii_case(expected_sys_sha256)
+    actual_hash.eq_ignore_ascii_case(expected_sha256)
 }
 
 fn is_windivert_scm_current_for_dir(target_dir: &Path) -> bool {
@@ -2760,7 +2770,7 @@ mod tests {
     }
 
     #[test]
-    fn are_windivert_files_current_in_dir_checks_presence_and_hashes() {
+    fn windivert_file_current_and_exit_code_are_independent() {
         use sha2::{Digest, Sha256};
 
         let nonce = std::time::SystemTime::now()
@@ -2772,7 +2782,8 @@ mod tests {
             std::process::id(),
             nonce
         ));
-        assert!(!are_windivert_files_current_in_dir(&dir, "aa", "bb"));
+        assert!(!is_windivert_file_current(&dir, "WinDivert.dll", "aa"));
+        assert!(!is_windivert_file_current(&dir, "WinDivert64.sys", "bb"));
 
         std::fs::create_dir_all(&dir).unwrap();
         let dll_bytes = b"mock-windivert-dll";
@@ -2780,17 +2791,31 @@ mod tests {
         let dll_hash = format!("{:x}", Sha256::digest(dll_bytes));
         let sys_hash = format!("{:x}", Sha256::digest(sys_bytes));
 
-        std::fs::write(dir.join("WinDivert.dll"), dll_bytes).unwrap();
-        assert!(!are_windivert_files_current_in_dir(&dir, &dll_hash, &sys_hash));
-
+        // Only SYS present -> SYS ok independently even when DLL is missing
         std::fs::write(dir.join("WinDivert64.sys"), sys_bytes).unwrap();
-        assert!(are_windivert_files_current_in_dir(&dir, &dll_hash, &sys_hash));
-        assert!(are_windivert_files_current_in_dir(
+        assert!(!is_windivert_file_current(&dir, "WinDivert.dll", &dll_hash));
+        assert!(is_windivert_file_current(
             &dir,
-            &dll_hash.to_ascii_uppercase(),
-            &sys_hash.to_ascii_uppercase(),
+            "WinDivert64.sys",
+            &sys_hash.to_ascii_uppercase()
         ));
-        assert!(!are_windivert_files_current_in_dir(&dir, &dll_hash, &"0".repeat(64)));
+        assert_eq!(windivert_current_status_exit_code(false, true, false), 102);
+
+        // Both present and matching
+        std::fs::write(dir.join("WinDivert.dll"), dll_bytes).unwrap();
+        assert!(is_windivert_file_current(
+            &dir,
+            "WinDivert.dll",
+            &dll_hash.to_ascii_uppercase()
+        ));
+        assert_eq!(windivert_current_status_exit_code(true, true, false), 103);
+        assert_eq!(windivert_current_status_exit_code(true, true, true), 107);
+        assert_eq!(windivert_current_status_exit_code(false, false, false), 100);
+        assert_eq!(windivert_current_status_exit_code(false, true, true), 106);
+
+        // Mismatched hash only invalidates that file
+        assert!(!is_windivert_file_current(&dir, "WinDivert64.sys", &"0".repeat(64)));
+        assert!(is_windivert_file_current(&dir, "WinDivert.dll", &dll_hash));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

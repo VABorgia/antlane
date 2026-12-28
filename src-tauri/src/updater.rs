@@ -1793,15 +1793,87 @@ fn read_and_clear_error_file(error_file: &Path) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+fn expected_ready_payload(token: &str) -> String {
+    format!("READY {token}")
+}
+
+fn is_valid_ready_file(ready_file: &Path, expected_token: &str) -> bool {
+    if is_reparse_point(ready_file).unwrap_or(true) {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(ready_file) else {
+        return false;
+    };
+    content.trim() == expected_ready_payload(expected_token)
+}
+
+fn prepare_clean_work_dir(base_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    if is_reparse_point(base_dir).unwrap_or(true) {
+        return Err(format!(
+            "Refusing symlink or reparse point update base directory: {}",
+            base_dir.display()
+        ));
+    }
+    fs::create_dir_all(base_dir)
+        .map_err(|e| format!("Failed creating updates directory: {e}"))?;
+
+    // Best-effort cleanup of legacy `update-*` directories.
+    if let Ok(entries) = fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().starts_with("update-")
+                || is_reparse_point(&path).unwrap_or(true)
+            {
+                continue;
+            }
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    let work_dir = base_dir.join(CURRENT_UPDATE_DIR_NAME);
+    if is_reparse_point(&work_dir).unwrap_or(true) {
+        return Err(format!(
+            "Refusing symlink or reparse point update directory: {}",
+            work_dir.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&work_dir) {
+        let remove_res = if meta.is_dir() {
+            fs::remove_dir_all(&work_dir)
+        } else {
+            fs::remove_file(&work_dir)
+        };
+        remove_res.map_err(|e| {
+            format!(
+                "Failed clearing previous update directory '{}': {e}",
+                work_dir.display()
+            )
+        })?;
+    }
+
+    fs::create_dir(&work_dir)
+        .map_err(|e| format!("Failed creating fresh update folder '{}': {e}", work_dir.display()))?;
+    let stage_dir = work_dir.join("stage");
+    fs::create_dir(&stage_dir)
+        .map_err(|e| format!("Failed creating fresh stage folder '{}': {e}", stage_dir.display()))?;
+    Ok((work_dir, stage_dir))
+}
+
 fn wait_for_updater_handshake_with_probe(
     ready_file: &Path,
+    expected_token: &str,
     error_file: &Path,
     timeout: Duration,
     mut has_exited: impl FnMut() -> bool,
 ) -> Result<(), HandshakeError> {
     let deadline = Instant::now() + timeout;
     loop {
-        if ready_file.is_file() {
+        if is_valid_ready_file(ready_file, expected_token) {
             return Ok(());
         }
         if has_exited() {
@@ -1816,7 +1888,7 @@ fn wait_for_updater_handshake_with_probe(
         std::thread::sleep(Duration::from_millis(50).min(deadline - now));
     }
 
-    if ready_file.is_file() {
+    if is_valid_ready_file(ready_file, expected_token) {
         return Ok(());
     }
     if let Some(msg) = read_and_clear_error_file(error_file) {
@@ -1835,10 +1907,18 @@ fn launch_elevated_updater(
     new_version: &str,
     error_file: &Path,
     ready_file: &Path,
+    ready_token: &str,
     verified_hashes: &HashMap<String, String>,
     unchanged_target_hashes: &HashMap<String, String>,
 ) -> Result<(), HandshakeError> {
-    let _ = fs::remove_file(ready_file);
+    if let Err(err) = fs::remove_file(ready_file) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(HandshakeError::UpdaterExited(format!(
+                "Failed removing stale updater ready marker '{}': {err}",
+                ready_file.display()
+            )));
+        }
+    }
 
     let mut args = vec![
         "apply-update".to_string(),
@@ -1855,6 +1935,8 @@ fn launch_elevated_updater(
         format_windows_arg(&error_file.to_string_lossy()),
         "--ready-file".to_string(),
         format_windows_arg(&ready_file.to_string_lossy()),
+        "--ready-token".to_string(),
+        format_windows_arg(ready_token),
     ];
 
     let mut sorted_keys: Vec<&String> = verified_hashes.keys().collect();
@@ -1915,9 +1997,15 @@ fn launch_elevated_updater(
 
     let proc_guard = ProcessHandleGuard(sei.hProcess);
     let handle_raw = proc_guard.0;
-    wait_for_updater_handshake_with_probe(ready_file, error_file, Duration::from_secs(30), || {
-        !handle_raw.is_null() && unsafe { WaitForSingleObject(handle_raw, 0) == WAIT_OBJECT_0 }
-    })
+    wait_for_updater_handshake_with_probe(
+        ready_file,
+        ready_token,
+        error_file,
+        Duration::from_secs(30),
+        || {
+            !handle_raw.is_null() && unsafe { WaitForSingleObject(handle_raw, 0) == WAIT_OBJECT_0 }
+        },
+    )
 }
 
 enum DownloadedZip {
@@ -2665,46 +2753,11 @@ async fn install_release_tag(
     }
 
     let base_dir = resolve_updates_base_dir(&target_dir)?;
-    if is_reparse_point(&base_dir).unwrap_or(true) {
-        return Err(format!(
-            "Refusing symlink or reparse point update base directory: {}",
-            base_dir.display()
-        ));
-    }
-    fs::create_dir_all(&base_dir)
-        .map_err(|e| format!("Failed creating updates directory: {e}"))?;
+    let (work_dir, stage_dir) = prepare_clean_work_dir(&base_dir)?;
     for candidate in candidate_updates_base_dirs() {
         let _ = fs::remove_file(candidate.join(LAST_ERROR_FILENAME));
     }
     let error_file = base_dir.join(LAST_ERROR_FILENAME);
-
-    let work_dir = base_dir.join(CURRENT_UPDATE_DIR_NAME);
-    if is_reparse_point(&work_dir).unwrap_or(true) {
-        return Err(format!(
-            "Refusing symlink or reparse point update directory: {}",
-            work_dir.display()
-        ));
-    }
-    // Clear previous `current` and any legacy `update-*` directories before staging.
-    if let Ok(entries) = fs::read_dir(&base_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let should_remove = name.eq_ignore_ascii_case(CURRENT_UPDATE_DIR_NAME)
-                || name.to_ascii_lowercase().starts_with("update-");
-            if !should_remove || is_reparse_point(&path).unwrap_or(true) {
-                continue;
-            }
-            if path.is_dir() {
-                let _ = fs::remove_dir_all(&path);
-            }
-        }
-    }
-    let stage_dir = work_dir.join("stage");
-    fs::create_dir_all(&stage_dir)
-        .map_err(|e| format!("Failed creating temporary update folder: {e}"))?;
     let mut work_guard = WorkDirGuard::new(work_dir.clone());
 
     emit_progress(&app, "downloading", 0, None);
@@ -2782,12 +2835,14 @@ async fn install_release_tag(
     emit_progress(&app, "launching_updater", downloaded, Some(downloaded));
     let gui_pid = std::process::id();
     let new_version = target.tag.trim_start_matches(['v', 'V']).to_string();
-    let ready_file = work_dir.join("updater.ready");
+    let ready_token = uuid::Uuid::new_v4().simple().to_string();
+    let ready_file = work_dir.join(format!("updater-{ready_token}.ready"));
     let trusted_svc_clone = trusted_service_exe.clone();
     let target_dir_clone = target_dir.clone();
     let stage_dir_clone = stage_dir.clone();
     let error_file_clone = error_file.clone();
     let ready_file_clone = ready_file.clone();
+    let ready_token_clone = ready_token.clone();
     let hashes_clone = extracted.staged_hashes.clone();
     let unchanged_hashes_clone = extracted.unchanged_target_hashes.clone();
     let launch_res = tokio::task::spawn_blocking(move || {
@@ -2799,6 +2854,7 @@ async fn install_release_tag(
             &new_version,
             &error_file_clone,
             &ready_file_clone,
+            &ready_token_clone,
             &hashes_clone,
             &unchanged_hashes_clone,
         )
@@ -3399,13 +3455,15 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Ready file present -> Ok
-        let ready = dir.join("updater.ready");
+        // 1. Ready file with matching token -> Ok
+        let ready = dir.join("updater-tok123.ready");
         let err_file = dir.join("last-update-error.txt");
-        fs::write(&ready, "READY\n").unwrap();
+        let token = "tok123";
+        fs::write(&ready, "READY tok123\n").unwrap();
         assert_eq!(
             wait_for_updater_handshake_with_probe(
                 &ready,
+                token,
                 &err_file,
                 Duration::from_millis(200),
                 || false,
@@ -3414,10 +3472,28 @@ mod tests {
         );
         fs::remove_file(&ready).unwrap();
 
+        // 1b. Stale bare READY or wrong token MUST NOT succeed when updater exited
+        for stale in ["READY\n", "READY other-token\n", ""] {
+            fs::write(&ready, stale).unwrap();
+            let stale_res = wait_for_updater_handshake_with_probe(
+                &ready,
+                token,
+                &err_file,
+                Duration::from_millis(200),
+                || true,
+            );
+            assert!(
+                matches!(stale_res, Err(HandshakeError::UpdaterExited(_))),
+                "stale ready content {stale:?} must not pass handshake"
+            );
+            fs::remove_file(&ready).unwrap();
+        }
+
         // 2. Updater exits early with lock error recorded in error_file -> UpdaterExited & cleans file
         fs::write(&err_file, "Another Antlane installation is in progress.\n").unwrap();
         let exited = wait_for_updater_handshake_with_probe(
             &ready,
+            token,
             &err_file,
             Duration::from_millis(200),
             || true,
@@ -3433,6 +3509,7 @@ mod tests {
         // 3. Timeout while still running -> TimedOutStillRunning
         let timed_out = wait_for_updater_handshake_with_probe(
             &ready,
+            token,
             &err_file,
             Duration::from_millis(60),
             || false,
@@ -3443,6 +3520,42 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_clean_work_dir_fails_when_stale_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "antlane_gui_clean_work_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let (work, stage) = prepare_clean_work_dir(&base).unwrap();
+        assert_eq!(work, base.join(CURRENT_UPDATE_DIR_NAME));
+        assert_eq!(stage, work.join("stage"));
+
+        // Lock a stale file inside current\stage -> prepare_clean_work_dir must fail instead of proceeding.
+        let locked_file = stage.join("README.md");
+        fs::write(&locked_file, b"stale").unwrap();
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap();
+        assert!(prepare_clean_work_dir(&base).is_err());
+
+        drop(lock_handle);
+        let (work2, stage2) = prepare_clean_work_dir(&base).unwrap();
+        assert_eq!(work2, work);
+        assert!(!stage2.join("README.md").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

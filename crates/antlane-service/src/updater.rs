@@ -76,7 +76,20 @@ struct ApplyUpdateArgs {
     verify_existing_sha256: HashMap<String, String>,
     error_file: Option<PathBuf>,
     ready_file: Option<PathBuf>,
+    ready_token: Option<String>,
     new_version: Option<String>,
+}
+
+fn parse_ready_token_arg(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!("Invalid --ready-token: {raw}");
+    }
+    Ok(raw.to_string())
 }
 
 fn parse_new_version_arg(raw: &str) -> Result<String> {
@@ -124,6 +137,7 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
     let mut verify_existing_sha256 = HashMap::new();
     let mut error_file: Option<PathBuf> = None;
     let mut ready_file: Option<PathBuf> = None;
+    let mut ready_token: Option<String> = None;
     let mut new_version: Option<String> = None;
 
     let mut i = 0;
@@ -186,6 +200,13 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
                     .ok_or_else(|| anyhow!("Missing value for --ready-file"))?;
                 ready_file = Some(PathBuf::from(val));
             }
+            "--ready-token" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("Missing value for --ready-token"))?;
+                ready_token = Some(parse_ready_token_arg(val)?);
+            }
             "--new-version" => {
                 i += 1;
                 let val = args
@@ -209,6 +230,7 @@ fn parse_args(args: &[String]) -> Result<ApplyUpdateArgs> {
         verify_existing_sha256,
         error_file,
         ready_file,
+        ready_token,
         new_version,
     })
 }
@@ -424,12 +446,32 @@ fn verify_unchanged_target_files(
         };
         let expected_hash = &expected_existing[lower_name];
         let target_path = canon_target.join(canonical_name);
-        ensure_existing_regular_file(&target_path).with_context(|| {
-            format!(
-                "Unchanged file '{canonical_name}' missing or invalid in target directory before update"
-            )
+        if let Err(err) = ensure_existing_regular_file(&target_path) {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if let Some(hint) =
+                    format_antivirus_io_hint(io_err, &target_path, Some(expected_hash))
+                {
+                    bail!(
+                        "Unchanged file '{canonical_name}' missing or invalid in target directory before update: {err}. {hint}"
+                    );
+                }
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Unchanged file '{canonical_name}' missing or invalid in target directory before update"
+                )
+            });
+        }
+        let actual_hash = sha256_file_hex(&target_path).map_err(|e| {
+            if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                if let Some(hint) =
+                    format_antivirus_io_hint(io_err, &target_path, Some(expected_hash))
+                {
+                    return anyhow!("{e}. {hint}");
+                }
+            }
+            e
         })?;
-        let actual_hash = sha256_file_hex(&target_path)?;
         if !actual_hash.eq_ignore_ascii_case(expected_hash) {
             bail!(
                 "SHA-256 mismatch for unchanged target file '{canonical_name}': expected {expected_hash}, got {actual_hash}"
@@ -483,23 +525,18 @@ fn stage_to_private_admin_dir_at(
             .with_context(|| format!("Failed hardening ACL on {}", private_root.display()))?;
     }
 
-    // Clear stale `current` and legacy `run-*` staging dirs while holding the exclusive mutation lock.
+    // Best-effort cleanup of legacy `run-*` staging dirs while holding the exclusive mutation lock.
     if let Ok(entries) = fs::read_dir(private_root) {
         for entry in entries.flatten() {
             let entry_path = entry.path();
             let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let should_remove = name.eq_ignore_ascii_case(PRIVATE_STAGE_CURRENT_DIR)
-                || name.to_ascii_lowercase().starts_with("run-");
-            if !should_remove {
+            if !name.to_ascii_lowercase().starts_with("run-") {
                 continue;
             }
             if is_reparse_point(&entry_path).unwrap_or(true) {
-                bail!(
-                    "Refusing to remove symlink or reparse point in private stage root: {}",
-                    entry_path.display()
-                );
+                continue;
             }
             if entry_path.is_dir() {
                 let _ = fs::remove_dir_all(&entry_path);
@@ -509,10 +546,28 @@ fn stage_to_private_admin_dir_at(
         }
     }
 
+    // Strictly remove any previous `current` staging dir so stale/locked files can never survive.
     let private_dir = private_root.join(PRIVATE_STAGE_CURRENT_DIR);
     ensure_not_reparse_point(&private_dir)?;
-    fs::create_dir_all(&private_dir)
-        .with_context(|| format!("Failed creating private stage dir {}", private_dir.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(&private_dir) {
+        if meta.is_dir() {
+            fs::remove_dir_all(&private_dir).with_context(|| {
+                format!(
+                    "Failed clearing previous private stage directory {}",
+                    private_dir.display()
+                )
+            })?;
+        } else {
+            fs::remove_file(&private_dir).with_context(|| {
+                format!(
+                    "Failed removing stale entry at private stage path {}",
+                    private_dir.display()
+                )
+            })?;
+        }
+    }
+    fs::create_dir(&private_dir)
+        .with_context(|| format!("Failed creating fresh private stage dir {}", private_dir.display()))?;
     ensure_not_reparse_point(&private_dir)?;
     if enforce_admin_acl {
         antlane_core::engine::harden_admin_only_dir(&private_dir)
@@ -1489,12 +1544,27 @@ struct ReplaceStageError {
     rollback: RollbackReport,
 }
 
-/// Replace allowlisted files from `private_stage_dir` into `canon_target` transactionally,
-/// skipping byte-identical files and returning the backup transaction handle so callers
-/// can commit backups only after the restarted backend is verified healthy.
+#[cfg(test)]
 fn replace_staged_files_with_hook<F>(
     canon_target: &Path,
     private_stage_dir: &Path,
+    before_copy: F,
+) -> std::result::Result<ReplacedFilesTxn, ReplaceStageError>
+where
+    F: FnMut(&str) -> Result<()>,
+{
+    replace_staged_files_verified_with_hook(canon_target, private_stage_dir, None, before_copy)
+}
+
+/// Replace allowlisted files from `private_stage_dir` into `canon_target` transactionally,
+/// skipping byte-identical files and returning the backup transaction handle so callers
+/// can commit backups only after the restarted backend is verified healthy.
+/// When `verified_staged_hashes` is `Some`, ONLY files present in that map are considered,
+/// and their SHA-256 digests are re-checked immediately before replacement.
+fn replace_staged_files_verified_with_hook<F>(
+    canon_target: &Path,
+    private_stage_dir: &Path,
+    verified_staged_hashes: Option<&HashMap<String, String>>,
     mut before_copy: F,
 ) -> std::result::Result<ReplacedFilesTxn, ReplaceStageError>
 where
@@ -1529,6 +1599,17 @@ where
 
     let result: Result<()> = (|| {
         for &name in ALLOWED_UPDATE_FILES {
+            let lower_name = name.to_ascii_lowercase();
+            let expected_hex = match verified_staged_hashes {
+                Some(map) => {
+                    let Some(hash) = map.get(&lower_name) else {
+                        continue;
+                    };
+                    Some(hash.as_str())
+                }
+                None => None,
+            };
+
             let stage_path = private_stage_dir.join(name);
             if !stage_path.exists() {
                 continue;
@@ -1539,6 +1620,14 @@ where
             ensure_not_reparse_point(&dest_path)?;
 
             let stage_hash = sha256_file(&stage_path)?;
+            if let Some(expected) = expected_hex {
+                let actual = bytes_to_hex(&stage_hash);
+                if !actual.eq_ignore_ascii_case(expected) {
+                    bail!(
+                        "SHA-256 verification failed for staged file {name} before replace: expected {expected}, got {actual}"
+                    );
+                }
+            }
 
             if dest_path.is_file() {
                 if let Ok(dest_hash) = sha256_file(&dest_path) {
@@ -2190,7 +2279,11 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
         let _stage_guard = PrivateStageGuard(private_stage_dir.clone());
         verify_unchanged_target_files(&canon_target, &parsed.verify_existing_sha256)?;
         // Signal the waiting GUI only after acquiring the shared mutation lock and securing staging.
-        write_status_file_best_effort(parsed.ready_file.as_deref(), "READY\n");
+        let ready_payload = match parsed.ready_token.as_deref() {
+            Some(token) => format!("READY {token}\n"),
+            None => "READY\n".to_string(),
+        };
+        write_status_file_best_effort(parsed.ready_file.as_deref(), &ready_payload);
 
         info!(
             "Applying Antlane update: stage={} -> private={} -> target={}",
@@ -2203,7 +2296,23 @@ pub fn run_apply_update(args: &[String]) -> Result<()> {
         let backend_snap = stop_backend_gracefully(&canon_target)?;
 
         let outcome = apply_update_with_restart(
-            || replace_staged_files_with_hook(&canon_target, &private_stage_dir, |_| Ok(())),
+            || {
+                // Re-verify skipped target files right before replacement to close the shutdown TOCTOU window.
+                if let Err(cause) =
+                    verify_unchanged_target_files(&canon_target, &parsed.verify_existing_sha256)
+                {
+                    return Err(ReplaceStageError {
+                        cause,
+                        rollback: RollbackReport::default(),
+                    });
+                }
+                replace_staged_files_verified_with_hook(
+                    &canon_target,
+                    &private_stage_dir,
+                    Some(&parsed.verify_sha256),
+                    |_| Ok(()),
+                )
+            },
             || restart_backend_after_update(&canon_target, backend_snap),
             || {
                 let _ = stop_backend_gracefully(&canon_target);
@@ -2364,8 +2473,104 @@ mod tests {
         let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
         assert!(format_antivirus_io_hint(&not_found, p, None).is_some());
 
-        let other = std::io::Error::from_raw_os_error(112); // ERROR_DISK_FULL
-        assert!(format_antivirus_io_hint(&other, p, Some(h)).is_none());
+        let disk_full = std::io::Error::from_raw_os_error(112); // ERROR_DISK_FULL
+        assert!(format_antivirus_io_hint(&disk_full, p, Some(h)).is_none());
+    }
+
+    #[test]
+    fn parse_args_validates_ready_token() {
+        let ok = parse_args(&[
+            "--target-dir".into(),
+            r"C:\Antlane".into(),
+            "--stage-dir".into(),
+            r"C:\Temp\stage".into(),
+            "--ready-token".into(),
+            "abc123_XYZ-456".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.ready_token.as_deref(), Some("abc123_XYZ-456"));
+
+        for bad_tok in ["", "has space", "bad/token", "bad\ntoken"] {
+            assert!(
+                parse_args(&[
+                    "--target-dir".into(),
+                    r"C:\Antlane".into(),
+                    "--stage-dir".into(),
+                    r"C:\Temp\stage".into(),
+                    "--ready-token".into(),
+                    bad_tok.into(),
+                ])
+                .is_err(),
+                "expected invalid ready token '{bad_tok}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn replace_staged_files_verified_ignores_unverified_residuals_and_rechecks_existing() {
+        let target = make_temp_dir("verified_replace_target");
+        let stage = make_temp_dir("verified_replace_stage");
+
+        let old_gui = b"old-gui";
+        let old_svc = b"old-svc";
+        let new_gui = b"new-gui";
+        let new_svc = b"new-svc";
+        fs::write(target.join("antlane.exe"), old_gui).unwrap();
+        fs::write(target.join("antlane-service.exe"), old_svc).unwrap();
+
+        fs::write(stage.join("antlane.exe"), new_gui).unwrap();
+        fs::write(stage.join("antlane-service.exe"), new_svc).unwrap();
+        // Unverified leftover file in stage dir must never be installed.
+        fs::write(stage.join("README.md"), b"stale-unverified-readme").unwrap();
+
+        let mut verified = HashMap::new();
+        verified.insert("antlane.exe".into(), bytes_to_hex(&Sha256::digest(new_gui)));
+        verified.insert(
+            "antlane-service.exe".into(),
+            bytes_to_hex(&Sha256::digest(new_svc)),
+        );
+
+        let txn = replace_staged_files_verified_with_hook(
+            &target,
+            &stage,
+            Some(&verified),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(target.join("antlane.exe")).unwrap(), new_gui);
+        assert!(!target.join("README.md").exists());
+        txn.commit();
+
+        // Simulate WinDivert64.sys disappearing before replace runs -> abort cleanly and restart old backend.
+        let mut restart_calls = 0usize;
+        let mut existing = HashMap::new();
+        existing.insert("windivert64.sys".into(), "a".repeat(64));
+        let res = apply_update_with_restart(
+            || {
+                if let Err(cause) = verify_unchanged_target_files(&target, &existing) {
+                    return Err(ReplaceStageError {
+                        cause,
+                        rollback: RollbackReport::default(),
+                    });
+                }
+                replace_staged_files_verified_with_hook(
+                    &target,
+                    &stage,
+                    Some(&verified),
+                    |_| Ok(()),
+                )
+            },
+            || {
+                restart_calls += 1;
+                Ok(())
+            },
+            || {},
+        );
+        assert!(res.is_err());
+        assert_eq!(restart_calls, 1);
+
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&stage);
     }
 
     #[test]
@@ -2656,6 +2861,23 @@ mod tests {
         assert!(!stale_legacy.exists());
         assert!(!priv_dir_clean.join("old.bin").exists());
         let _ = fs::remove_dir_all(&priv_dir_clean);
+
+        // Locked stale file inside `current` MUST fail staging instead of being silently left behind
+        fs::create_dir_all(&stale_current).unwrap();
+        let locked_path = stale_current.join("README.md");
+        fs::write(&locked_path, b"stale-locked").unwrap();
+        let lock_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        assert!(
+            stage_to_private_admin_dir_at(&stage, &priv_root, &hashes, false).is_err(),
+            "staging must fail when stale private stage dir cannot be cleared"
+        );
+        drop(lock_handle);
+        let _ = fs::remove_dir_all(&stale_current);
 
         // Missing hash on non-binary allowlisted file must reject
         let readme = b"readme content";

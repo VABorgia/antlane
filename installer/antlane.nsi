@@ -349,7 +349,9 @@ FunctionEnd
 !macroend
 
 Var MUTATION_MUTEX
-Var WINDIVERT_CURRENT
+Var WINDIVERT_DLL_CURRENT
+Var WINDIVERT_SYS_CURRENT
+Var WINDIVERT_SCM_CURRENT
 
 !macro AcquireMutationMutex
   StrCpy $MUTATION_MUTEX 0
@@ -726,19 +728,31 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   Pop $0
   !insertmacro RunProcHelper "stop-service" "" 15000
 
-  ; Skip stopping/deleting the WinDivert driver service and overwriting its files during in-place
-  ; upgrades when both files and SCM registration are already current (avoids unnecessary AV alerts).
-  StrCpy $WINDIVERT_CURRENT 0
+  ; Independently inspect WinDivert.dll, WinDivert64.sys, and SCM registration (exit code 100..=107
+  ; bitmask: 1=DLL ok, 2=SYS ok, 4=SCM ok). Any other exit code fails safe to full reinstall.
+  StrCpy $WINDIVERT_DLL_CURRENT 0
+  StrCpy $WINDIVERT_SYS_CURRENT 0
+  StrCpy $WINDIVERT_SCM_CURRENT 0
   nsExec::ExecToLog '"$PLUGINSDIR\antlane-service.exe" check-windivert-current --target-dir "$R8"'
   Pop $0
-  ${If} $0 == 0
-    StrCpy $WINDIVERT_CURRENT 1
-    DetailPrint "WinDivert driver files in $R8 are already up to date; preserving existing files."
+  ${If} $0 >= 100
+  ${AndIf} $0 <= 107
+    IntOp $1 $0 - 100
+    IntOp $WINDIVERT_DLL_CURRENT $1 & 1
+    IntOp $WINDIVERT_SYS_CURRENT $1 & 2
+    IntOp $WINDIVERT_SCM_CURRENT $1 & 4
+    ${If} $WINDIVERT_SYS_CURRENT != 0
+      DetailPrint "WinDivert64.sys in $R8 is already up to date; preserving existing driver file."
+    ${EndIf}
+    ${If} $WINDIVERT_DLL_CURRENT != 0
+      DetailPrint "WinDivert.dll in $R8 is already up to date; preserving existing DLL."
+    ${EndIf}
   ${EndIf}
 
-  ; Ensure WinDivert kernel driver service is stopped and cleared from SCM (avoids 1072 delete-pending
-  ; races on in-place upgrades and stale ImagePath when migrating from a portable directory).
-  ${If} $WINDIVERT_CURRENT == 0
+  ; Ensure WinDivert kernel driver service is stopped and cleared from SCM only when WinDivert64.sys
+  ; needs to be rewritten or the existing WinDivert SCM registration is stale/disabled.
+  ${If} $WINDIVERT_SYS_CURRENT == 0
+  ${OrIf} $WINDIVERT_SCM_CURRENT == 0
     !insertmacro WaitServiceStopped "WinDivert" StrContains
     nsExec::ExecToStack '"$SYSDIR\sc.exe" query WinDivert'
     Pop $0
@@ -770,8 +784,10 @@ Section "$(STR_SEC_CORE_NAME)" SecCore
   File "${STAGE_DIR}\antlane.exe"
   File "${STAGE_DIR}\antlane.com"
   File "${STAGE_DIR}\antlane-service.exe"
-  ${If} $WINDIVERT_CURRENT == 0
+  ${If} $WINDIVERT_DLL_CURRENT == 0
     File "${STAGE_DIR}\WinDivert.dll"
+  ${EndIf}
+  ${If} $WINDIVERT_SYS_CURRENT == 0
     File "${STAGE_DIR}\WinDivert64.sys"
   ${EndIf}
   File "${STAGE_DIR}\mihomo.exe"
