@@ -171,6 +171,61 @@ test("extractActiveIssuesFromCommits cancels reverted commits and handles revert
     [],
   );
 
+  // Merge commit carrying its own issue ref: reverting the merge must cancel BOTH side and merge self-ref
+  const mergeWithRefHistory = [
+    { sha: baseSha, parents: [], message: "chore: base" },
+    { sha: shaA, parents: [baseSha], message: "fix(ui): side branch (issue #12)" },
+    { sha: mergeSha, parents: [baseSha, shaA], message: "Merge branch 'fix/ui' (issue #23)" },
+  ];
+  assert.deepEqual(extractActiveIssuesFromCommits(mergeWithRefHistory), [12, 23]);
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      ...mergeWithRefHistory,
+      {
+        sha: revertMergeSha,
+        parents: [mergeSha],
+        message: `Revert merge\n\nThis reverts commit ${mergeSha}.`,
+      },
+    ]),
+    [],
+  );
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      ...mergeWithRefHistory,
+      {
+        sha: revertMergeSha,
+        parents: [mergeSha],
+        message: `Revert merge\n\nThis reverts commit ${mergeSha}.`,
+      },
+      {
+        sha: reapplyMergeSha,
+        parents: [revertMergeSha],
+        message: `Reapply merge\n\nThis reverts commit ${revertMergeSha}.`,
+      },
+    ]),
+    [12, 23],
+  );
+
+  // Reverting a merge of a revert-only branch restores the originally reverted commit
+  const revertOnlyBranchHistory = [
+    { sha: baseSha, parents: [], message: "chore: base" },
+    { sha: shaA, parents: [baseSha], message: "fix(ui): correct icon (issue #12)" },
+    { sha: shaB, parents: [shaA], message: `Revert A\n\nThis reverts commit ${shaA}.` },
+    { sha: mergeSha, parents: [shaA, shaB], message: "Merge branch 'revert-a'" },
+  ];
+  assert.deepEqual(extractActiveIssuesFromCommits(revertOnlyBranchHistory), []);
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      ...revertOnlyBranchHistory,
+      {
+        sha: revertMergeSha,
+        parents: [mergeSha],
+        message: `Revert merge of revert-only branch\n\nThis reverts commit ${mergeSha}.`,
+      },
+    ]),
+    [12],
+  );
+
   assert.deepEqual(
     findUnlistedCommitIssues({
       commits: [

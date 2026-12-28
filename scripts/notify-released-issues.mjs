@@ -108,36 +108,31 @@ function collectMergedSideCommits(mergeCommit, commitMap) {
   return [mergeCommit.sha.toLowerCase(), ...sideCommits];
 }
 
-function resolveLeafTargets(targetSha, effectiveTargets, seen = new Set()) {
-  const sha = targetSha.toLowerCase();
-  if (seen.has(sha)) {
-    return [];
+function addDelta(targetMap, deltaMap, sign = 1) {
+  if (!deltaMap) {
+    return;
   }
-  seen.add(sha);
-  const mapped = effectiveTargets.get(sha);
-  if (!mapped) {
-    return [sha];
-  }
-  const leaves = [];
-  for (const child of mapped) {
-    for (const leaf of resolveLeafTargets(child, effectiveTargets, seen)) {
-      if (!leaves.includes(leaf)) {
-        leaves.push(leaf);
-      }
+  for (const [sha, count] of deltaMap.entries()) {
+    const next = (targetMap.get(sha) ?? 0) + sign * count;
+    if (next === 0) {
+      targetMap.delete(sha);
+    } else {
+      targetMap.set(sha, next);
     }
   }
-  return leaves;
 }
 
 /**
  * Computes active (non-reverted) issue numbers from commits ordered oldest-to-newest.
- * Each commit is `{ sha, parents?, message }`. Handles merge-commit reverts and arbitrary
- * N-level chained reverts (revert-of-revert, triple revert, etc.).
+ * Each commit is `{ sha, parents?, message }`. Models each commit's effect as a signed
+ * delta map so merge self-refs, reverts of revert-only branches, and arbitrary N-level
+ * chained reverts cancel and restore cleanly.
  */
 export function extractActiveIssuesFromCommits(commits = []) {
   const commitMap = new Map();
-  const effectiveTargets = new Map();
-  const activeState = new Map();
+  const ownDelta = new Map();
+  const revertUnitDelta = new Map();
+  const total = new Map();
 
   for (const commit of commits) {
     if (!commit || typeof commit.sha !== "string" || !commit.sha) {
@@ -147,38 +142,42 @@ export function extractActiveIssuesFromCommits(commits = []) {
     commitMap.set(sha, commit);
     const revertedShas = extractRevertedShas(commit.message);
     if (revertedShas.length > 0) {
-      activeState.set(sha, false);
-      const leafTargets = [];
+      const delta = new Map();
       for (const ref of revertedShas) {
         const target = findCommitBySha([...commitMap.values()], ref);
         if (!target) {
           continue;
         }
-        const leaves = resolveLeafTargets(target.sha, effectiveTargets);
-        for (const leaf of leaves) {
-          if (!leafTargets.includes(leaf)) {
-            leafTargets.push(leaf);
-          }
-        }
+        addDelta(delta, revertUnitDelta.get(target.sha.toLowerCase()), -1);
       }
-      effectiveTargets.set(sha, leafTargets);
-      for (const leaf of leafTargets) {
-        activeState.set(leaf, !activeState.get(leaf));
-      }
+      ownDelta.set(sha, delta);
+      revertUnitDelta.set(sha, delta);
+      addDelta(total, delta, 1);
     } else {
-      activeState.set(sha, true);
+      const delta = new Map([[sha, 1]]);
+      ownDelta.set(sha, delta);
+      addDelta(total, delta, 1);
+
       const parents = normalizeParents(commit.parents);
       if (parents.length >= 2) {
+        const unit = new Map([[sha, 1]]);
         const mergedShas = collectMergedSideCommits(commit, commitMap);
-        const activeMergedShas = mergedShas.filter((s) => activeState.get(s) === true);
-        effectiveTargets.set(sha, activeMergedShas);
+        for (const sideSha of mergedShas) {
+          if (sideSha === sha) {
+            continue;
+          }
+          addDelta(unit, ownDelta.get(sideSha), 1);
+        }
+        revertUnitDelta.set(sha, unit);
+      } else {
+        revertUnitDelta.set(sha, delta);
       }
     }
   }
 
   const found = new Set();
-  for (const [sha, isActive] of activeState.entries()) {
-    if (!isActive) {
+  for (const [sha, count] of total.entries()) {
+    if (count <= 0) {
       continue;
     }
     const commit = commitMap.get(sha);
