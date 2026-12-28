@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -11,12 +13,12 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
-
 jobs:
   release-windows-x64:
     name: Build & Package Windows x64 Release
+    if: github.event_name != 'release'
+    permissions:
+      contents: write
     # Temporarily pin Windows Server 2022 while investigating
     # intermittent CI filesystem errors (Win32 483) and stack overflows.
     runs-on: windows-2022
@@ -372,3 +374,34 @@ jobs:
           } catch {
             Write-Host "Unable to query Defender status: $($_.Exception.Message)"
           }
+
+  notify-released-issues:
+    name: Notify & Close Released Issues
+    if: github.event_name == 'release' && !github.event.release.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Comment on and close released issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: node scripts/notify-released-issues.mjs
