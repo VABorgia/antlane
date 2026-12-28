@@ -402,5 +402,6 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_URL: ${{ github.event.release.html_url }}
           RELEASE_BODY: ${{ github.event.release.body }}
+          RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at }}
           IS_PRERELEASE: ${{ github.event.release.prerelease }}
         run: node scripts/notify-released-issues.mjs

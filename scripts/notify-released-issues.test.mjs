@@ -105,6 +105,72 @@ test("extractActiveIssuesFromCommits cancels reverted commits and handles revert
     [],
   );
 
+  // Merge commit revert cancels merged side commits
+  const baseSha = "0000000000000000000000000000000000000000";
+  const mergeSha = "5555555555555555555555555555555555555555";
+  const revertMergeSha = "6666666666666666666666666666666666666666";
+  const reapplyMergeSha = "7777777777777777777777777777777777777777";
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      { sha: baseSha, parents: [], message: "chore: base" },
+      { sha: shaA, parents: [baseSha], message: "fix(ui): correct icon (issue #12)" },
+      { sha: mergeSha, parents: [baseSha, shaA], message: "Merge branch 'fix/ui'" },
+      {
+        sha: revertMergeSha,
+        parents: [mergeSha],
+        message: `Revert "Merge branch 'fix/ui'"\n\nThis reverts commit ${mergeSha}.`,
+      },
+    ]),
+    [],
+  );
+
+  // Reverting a merge-commit revert restores merged side commits
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      { sha: baseSha, parents: [], message: "chore: base" },
+      { sha: shaA, parents: [baseSha], message: "fix(ui): correct icon (issue #12)" },
+      { sha: mergeSha, parents: [baseSha, shaA], message: "Merge branch 'fix/ui'" },
+      {
+        sha: revertMergeSha,
+        parents: [mergeSha],
+        message: `Revert "Merge branch 'fix/ui'"\n\nThis reverts commit ${mergeSha}.`,
+      },
+      {
+        sha: reapplyMergeSha,
+        parents: [revertMergeSha],
+        message: `Reapply "Merge branch 'fix/ui'"\n\nThis reverts commit ${revertMergeSha}.`,
+      },
+    ]),
+    [12],
+  );
+
+  // Triple revert (A -> B reverts A -> C reverts B -> D reverts C) ends inactive
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      { sha: shaA, message: "fix(ui): correct icon (issue #12)" },
+      { sha: shaB, message: `Revert A\n\nThis reverts commit ${shaA}.` },
+      { sha: shaC, message: `Revert B\n\nThis reverts commit ${shaB}.` },
+      { sha: shaD, message: `Revert C\n\nThis reverts commit ${shaC}.` },
+    ]),
+    [],
+  );
+
+  // Merge containing an already-reverted commit: reverting the merge must not resurrect the reverted commit
+  assert.deepEqual(
+    extractActiveIssuesFromCommits([
+      { sha: baseSha, parents: [], message: "chore: base" },
+      { sha: shaA, parents: [baseSha], message: "fix(ui): correct icon (issue #12)" },
+      { sha: shaB, parents: [shaA], message: `Revert A\n\nThis reverts commit ${shaA}.` },
+      { sha: mergeSha, parents: [baseSha, shaB], message: "Merge branch 'fix/ui'" },
+      {
+        sha: revertMergeSha,
+        parents: [mergeSha],
+        message: `Revert merge\n\nThis reverts commit ${mergeSha}.`,
+      },
+    ]),
+    [],
+  );
+
   assert.deepEqual(
     findUnlistedCommitIssues({
       commits: [
@@ -237,6 +303,7 @@ test("processIssues closes before commenting and recovers cleanly from transient
     callsA.push(`${method} ${url}`);
     if (method === "GET" && url.endsWith("/issues/1")) return jsonResponse({ state: "open" });
     if (method === "GET" && url.includes("/issues/1/comments")) return jsonResponse([]);
+    if (method === "GET" && url.includes("/issues/1/events")) return jsonResponse([]);
     if (method === "PATCH" && url.endsWith("/issues/1")) {
       if (patchFails) return jsonResponse({ message: "Service Unavailable" }, { status: 503 });
       return jsonResponse({ state: "closed", state_reason: "completed" });
@@ -287,6 +354,7 @@ test("processIssues closes before commenting and recovers cleanly from transient
     callsB.push(`${method} ${url}`);
     if (method === "GET" && url.endsWith("/issues/2")) return jsonResponse({ state: stateB });
     if (method === "GET" && url.includes("/issues/2/comments")) return jsonResponse([]);
+    if (method === "GET" && url.includes("/issues/2/events")) return jsonResponse([]);
     if (method === "PATCH" && url.endsWith("/issues/2")) {
       stateB = "closed";
       return jsonResponse({ state: "closed", state_reason: "completed" });
@@ -372,6 +440,59 @@ test("processIssues handles close_only retry and respects reopened_after_notify 
   assert.equal(calls.some((c) => c.startsWith("POST ")), false);
   assert.equal(calls.some((c) => c === "PATCH https://api.github.com/repos/lprensoft/antlane/issues/11"), true);
   assert.equal(calls.some((c) => c === "PATCH https://api.github.com/repos/lprensoft/antlane/issues/12"), false);
+});
+
+test("processIssues does not re-close issue reopened after bot close when comment POST failed", async () => {
+  const releasePublishedAt = "2026-12-29T00:00:00Z";
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    calls.push(`${method} ${url}`);
+    // Issue #21: bot closed after publish, comment failed (no bot comment), user reopened -> MUST skip.
+    if (url.endsWith("/issues/21") && method === "GET") return jsonResponse({ state: "open" });
+    if (url.includes("/issues/21/comments")) return jsonResponse([]);
+    if (url.includes("/issues/21/events")) {
+      return jsonResponse([
+        { event: "closed", actor: BOT_USER, created_at: "2026-12-29T00:01:00Z" },
+        { event: "reopened", actor: HUMAN_USER, created_at: "2026-12-29T00:05:00Z" },
+      ]);
+    }
+    // Issue #22: bot closed & user reopened in an EARLIER release (< releasePublishedAt) -> MUST close & comment.
+    if (url.endsWith("/issues/22") && method === "GET") return jsonResponse({ state: "open" });
+    if (url.includes("/issues/22/comments")) return jsonResponse([]);
+    if (url.includes("/issues/22/events")) {
+      return jsonResponse([
+        { event: "closed", actor: BOT_USER, created_at: "2026-12-27T00:01:00Z" },
+        { event: "reopened", actor: HUMAN_USER, created_at: "2026-12-27T00:05:00Z" },
+      ]);
+    }
+    if (url.endsWith("/issues/22") && method === "PATCH") {
+      return jsonResponse({ state: "closed", state_reason: "completed" });
+    }
+    if (url.endsWith("/issues/22/comments") && method === "POST") {
+      return jsonResponse({ id: 22 }, { status: 201 });
+    }
+    throw new Error(`Unexpected request: ${method} ${url}`);
+  };
+
+  const results = await processIssues({
+    repo: "lprensoft/antlane",
+    token: "test-token",
+    tag: "v1.7.2",
+    releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.7.2",
+    isPrerelease: false,
+    releasePublishedAt,
+    issueNumbers: [21, 22],
+    fetchImpl,
+    logger: { log() {}, error() {} },
+  });
+
+  assert.deepEqual(results, [
+    { issue: 21, action: "skip", reason: "reopened_after_bot_close" },
+    { issue: 22, action: "comment_and_close", willClose: true },
+  ]);
+  assert.equal(calls.some((c) => c === "PATCH https://api.github.com/repos/lprensoft/antlane/issues/21"), false);
+  assert.equal(calls.some((c) => c === "POST https://api.github.com/repos/lprensoft/antlane/issues/21/comments"), false);
 });
 
 test("processIssues follows pagination Link header and skips 404 and closed bot-notified issues", async () => {

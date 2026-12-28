@@ -65,14 +65,78 @@ function findCommitBySha(commits, targetSha) {
   return commits.find((c) => c.sha.toLowerCase() === needle || c.sha.toLowerCase().startsWith(needle));
 }
 
+function normalizeParents(parents) {
+  if (!Array.isArray(parents)) {
+    return [];
+  }
+  return parents
+    .filter((p) => typeof p === "string" && p.trim().length > 0)
+    .map((p) => p.trim().toLowerCase());
+}
+
+function collectReachableInMap(startShas, commitMap, stopSet = new Set()) {
+  const visited = new Set();
+  const queue = [];
+  for (const raw of startShas) {
+    const start = raw.toLowerCase();
+    if (!stopSet.has(start) && commitMap.has(start) && !visited.has(start)) {
+      visited.add(start);
+      queue.push(start);
+    }
+  }
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const commit = commitMap.get(current);
+    const parents = normalizeParents(commit?.parents);
+    for (const parent of parents) {
+      if (!stopSet.has(parent) && commitMap.has(parent) && !visited.has(parent)) {
+        visited.add(parent);
+        queue.push(parent);
+      }
+    }
+  }
+  return visited;
+}
+
+function collectMergedSideCommits(mergeCommit, commitMap) {
+  const parents = normalizeParents(mergeCommit?.parents);
+  if (parents.length < 2) {
+    return [mergeCommit.sha.toLowerCase()];
+  }
+  const firstParentReachable = collectReachableInMap([parents[0]], commitMap);
+  const sideCommits = collectReachableInMap(parents.slice(1), commitMap, firstParentReachable);
+  return [mergeCommit.sha.toLowerCase(), ...sideCommits];
+}
+
+function resolveLeafTargets(targetSha, effectiveTargets, seen = new Set()) {
+  const sha = targetSha.toLowerCase();
+  if (seen.has(sha)) {
+    return [];
+  }
+  seen.add(sha);
+  const mapped = effectiveTargets.get(sha);
+  if (!mapped) {
+    return [sha];
+  }
+  const leaves = [];
+  for (const child of mapped) {
+    for (const leaf of resolveLeafTargets(child, effectiveTargets, seen)) {
+      if (!leaves.includes(leaf)) {
+        leaves.push(leaf);
+      }
+    }
+  }
+  return leaves;
+}
+
 /**
  * Computes active (non-reverted) issue numbers from commits ordered oldest-to-newest.
- * Each commit is `{ sha, message }`. Handles revert-of-revert cleanly: reverting a
- * revert restores the original commit's active status.
+ * Each commit is `{ sha, parents?, message }`. Handles merge-commit reverts and arbitrary
+ * N-level chained reverts (revert-of-revert, triple revert, etc.).
  */
 export function extractActiveIssuesFromCommits(commits = []) {
   const commitMap = new Map();
-  const revertsBySha = new Map();
+  const effectiveTargets = new Map();
   const activeState = new Map();
 
   for (const commit of commits) {
@@ -83,28 +147,32 @@ export function extractActiveIssuesFromCommits(commits = []) {
     commitMap.set(sha, commit);
     const revertedShas = extractRevertedShas(commit.message);
     if (revertedShas.length > 0) {
-      revertsBySha.set(sha, revertedShas);
       activeState.set(sha, false);
+      const leafTargets = [];
       for (const ref of revertedShas) {
         const target = findCommitBySha([...commitMap.values()], ref);
         if (!target) {
           continue;
         }
-        const targetSha = target.sha.toLowerCase();
-        if (revertsBySha.has(targetSha)) {
-          // Reverting a revert re-applies the commit(s) that the target revert had undone.
-          for (const restoredRef of revertsBySha.get(targetSha)) {
-            const restored = findCommitBySha([...commitMap.values()], restoredRef);
-            if (restored) {
-              activeState.set(restored.sha.toLowerCase(), true);
-            }
+        const leaves = resolveLeafTargets(target.sha, effectiveTargets);
+        for (const leaf of leaves) {
+          if (!leafTargets.includes(leaf)) {
+            leafTargets.push(leaf);
           }
-        } else {
-          activeState.set(targetSha, false);
         }
+      }
+      effectiveTargets.set(sha, leafTargets);
+      for (const leaf of leafTargets) {
+        activeState.set(leaf, !activeState.get(leaf));
       }
     } else {
       activeState.set(sha, true);
+      const parents = normalizeParents(commit.parents);
+      if (parents.length >= 2) {
+        const mergedShas = collectMergedSideCommits(commit, commitMap);
+        const activeMergedShas = mergedShas.filter((s) => activeState.get(s) === true);
+        effectiveTargets.set(sha, activeMergedShas);
+      }
     }
   }
 
@@ -242,12 +310,59 @@ function wasReopenedAfterComment(events, botComment) {
   return false;
 }
 
+function wasClosedByBotAndReopenedSince(
+  events,
+  sinceIso,
+  allowedBotLogins = DEFAULT_BOT_LOGINS,
+) {
+  if (!Array.isArray(events) || !sinceIso) {
+    return false;
+  }
+  const sinceTs = Date.parse(sinceIso);
+  if (Number.isNaN(sinceTs)) {
+    return false;
+  }
+  const allowed = new Set(allowedBotLogins.map((login) => login.toLowerCase()));
+  let earliestBotCloseTs = null;
+  let sawBotCloseWithInvalidTs = false;
+  for (const ev of events) {
+    if (ev?.event !== "closed") {
+      continue;
+    }
+    const actorLogin = (ev?.actor?.login ?? "").toLowerCase();
+    if (!allowed.has(actorLogin)) {
+      continue;
+    }
+    const ts = Date.parse(ev?.created_at ?? "");
+    if (Number.isNaN(ts)) {
+      sawBotCloseWithInvalidTs = true;
+    } else if (ts >= sinceTs) {
+      earliestBotCloseTs =
+        earliestBotCloseTs === null ? ts : Math.min(earliestBotCloseTs, ts);
+    }
+  }
+  if (earliestBotCloseTs === null && !sawBotCloseWithInvalidTs) {
+    return false;
+  }
+  for (const ev of events) {
+    if (ev?.event !== "reopened") {
+      continue;
+    }
+    const reopenTs = Date.parse(ev?.created_at ?? "");
+    if (sawBotCloseWithInvalidTs || Number.isNaN(reopenTs) || reopenTs >= earliestBotCloseTs) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function decideIssueAction({
   issue,
   comments,
   events = [],
   tag,
   isPrerelease,
+  releasePublishedAt = "",
   allowedBotLogins = DEFAULT_BOT_LOGINS,
 }) {
   if (issue?.pull_request) {
@@ -260,7 +375,10 @@ export function decideIssueAction({
   const botComment = findReleaseNotifyComment(comments, tag, allowedBotLogins);
   if (botComment) {
     if (issue?.state === "open" && !isPrerelease) {
-      if (wasReopenedAfterComment(events, botComment)) {
+      if (
+        wasReopenedAfterComment(events, botComment) ||
+        wasClosedByBotAndReopenedSince(events, releasePublishedAt, allowedBotLogins)
+      ) {
         return { action: "skip", reason: "reopened_after_notify" };
       }
       return { action: "close_only", willClose: true };
@@ -269,9 +387,13 @@ export function decideIssueAction({
   }
 
   if (issue?.state === "open") {
-    return isPrerelease
-      ? { action: "comment_only", willClose: false }
-      : { action: "comment_and_close", willClose: true };
+    if (isPrerelease) {
+      return { action: "comment_only", willClose: false };
+    }
+    if (wasClosedByBotAndReopenedSince(events, releasePublishedAt, allowedBotLogins)) {
+      return { action: "skip", reason: "reopened_after_bot_close" };
+    }
+    return { action: "comment_and_close", willClose: true };
   }
   if (issue?.state === "closed") {
     return { action: "comment_only", willClose: false };
@@ -410,7 +532,7 @@ export function readCommitsInRange({ prevTag, tag, cwd = process.cwd() }) {
   }
   const output = execFileSync(
     "git",
-    ["log", "--reverse", "--format=%H%x1f%B%x1e", `${prevTag}..${tag}`],
+    ["log", "--reverse", "--format=%H%x1f%P%x1f%B%x1e", `${prevTag}..${tag}`],
     {
       cwd,
       encoding: "utf8",
@@ -423,13 +545,23 @@ export function readCommitsInRange({ prevTag, tag, cwd = process.cwd() }) {
     .map((entry) => entry.trim())
     .filter(Boolean)
     .map((entry) => {
-      const sep = entry.indexOf("\x1f");
-      if (sep === -1) {
-        return { sha: "", message: entry.trim() };
+      const firstSep = entry.indexOf("\x1f");
+      if (firstSep === -1) {
+        return { sha: "", parents: [], message: entry.trim() };
       }
+      const secondSep = entry.indexOf("\x1f", firstSep + 1);
+      if (secondSep === -1) {
+        return {
+          sha: entry.slice(0, firstSep).trim(),
+          parents: [],
+          message: entry.slice(firstSep + 1).trim(),
+        };
+      }
+      const rawParents = entry.slice(firstSep + 1, secondSep).trim();
       return {
-        sha: entry.slice(0, sep).trim(),
-        message: entry.slice(sep + 1).trim(),
+        sha: entry.slice(0, firstSep).trim(),
+        parents: rawParents ? rawParents.split(/\s+/).filter(Boolean) : [],
+        message: entry.slice(secondSep + 1).trim(),
       };
     });
 }
@@ -440,6 +572,7 @@ export async function processIssues({
   tag,
   releaseUrl,
   isPrerelease,
+  releasePublishedAt = "",
   issueNumbers,
   dryRun = false,
   allowedBotLogins = DEFAULT_BOT_LOGINS,
@@ -475,11 +608,7 @@ export async function processIssues({
             label: `comments for #${num}`,
           });
 
-      const needsEvents =
-        !issue.pull_request &&
-        issue.state === "open" &&
-        !isPrerelease &&
-        findReleaseNotifyComment(comments, tag, allowedBotLogins) !== null;
+      const needsEvents = !issue.pull_request && issue.state === "open" && !isPrerelease;
       const events = needsEvents
         ? await fetchPaginatedJson({
             url: `https://api.github.com/repos/${repo}/issues/${num}/events?per_page=100`,
@@ -495,6 +624,7 @@ export async function processIssues({
         events,
         tag,
         isPrerelease,
+        releasePublishedAt,
         allowedBotLogins,
       });
       if (decision.action === "skip") {
@@ -578,6 +708,7 @@ async function main() {
   const tag = (process.env.RELEASE_TAG ?? "").trim();
   const releaseUrl = (process.env.RELEASE_URL ?? "").trim();
   const releaseBody = process.env.RELEASE_BODY ?? "";
+  const releasePublishedAt = (process.env.RELEASE_PUBLISHED_AT ?? "").trim();
   const isPrerelease = (process.env.IS_PRERELEASE ?? "").trim().toLowerCase() === "true";
 
   if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
@@ -650,6 +781,7 @@ async function main() {
     tag,
     releaseUrl,
     isPrerelease,
+    releasePublishedAt,
     issueNumbers: releaseIssueNumbers,
     dryRun,
   });
