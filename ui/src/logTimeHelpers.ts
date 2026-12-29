@@ -12,11 +12,21 @@ export interface LogCalendarSnapshot {
   month: number;
   day: number;
   tzOffsetMin: number;
+  timeZone: string;
+}
+
+function readCurrentTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone ?? "";
+  } catch {
+    return "";
+  }
 }
 
 /**
- * Captures both the calendar day and timezone offset as immutable primitive values
- * so later system timezone changes do not mutate the stored comparison baseline.
+ * Captures the calendar day, timezone offset, and IANA timezone identifier as
+ * immutable primitive values so later system timezone changes (including zones
+ * sharing the same current offset but different DST rules) trigger refresh.
  */
 export function createLogCalendarSnapshot(now: Date = new Date()): LogCalendarSnapshot {
   return {
@@ -25,6 +35,7 @@ export function createLogCalendarSnapshot(now: Date = new Date()): LogCalendarSn
     month: now.getMonth(),
     day: now.getDate(),
     tzOffsetMin: now.getTimezoneOffset(),
+    timeZone: readCurrentTimeZone(),
   };
 }
 
@@ -36,7 +47,8 @@ export function isSameLogCalendarSnapshot(
     prev.year === next.year &&
     prev.month === next.month &&
     prev.day === next.day &&
-    prev.tzOffsetMin === next.tzOffsetMin
+    prev.tzOffsetMin === next.tzOffsetMin &&
+    prev.timeZone === next.timeZone
   );
 }
 

@@ -152,6 +152,16 @@ describe("logTimeHelpers", () => {
       process.env.TZ = "Asia/Shanghai";
       const snapShanghai = mod.createLogCalendarSnapshot(new Date(ts));
       assert.equal(mod.isSameLogCalendarSnapshot(snapUtc, snapShanghai), false);
+
+      // Winter timestamp where America/Denver and America/Phoenix share UTC-7 offset
+      const winterTs = Date.UTC(2026, 0, 15, 18, 0, 0);
+      process.env.TZ = "America/Denver";
+      const snapDenver = mod.createLogCalendarSnapshot(new Date(winterTs));
+      process.env.TZ = "America/Phoenix";
+      const snapPhoenix = mod.createLogCalendarSnapshot(new Date(winterTs));
+      assert.equal(snapDenver.tzOffsetMin, snapPhoenix.tzOffsetMin);
+      assert.notEqual(snapDenver.timeZone, snapPhoenix.timeZone);
+      assert.equal(mod.isSameLogCalendarSnapshot(snapDenver, snapPhoenix), false);
     } finally {
       if (originalTz === undefined) {
         delete process.env.TZ;
