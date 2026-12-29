@@ -151,7 +151,11 @@ export function MihomoProxiesPanel({
 
   useEffect(() => {
     clearCachedDelays();
-  }, [mihomoStatus?.active_profile_id, mihomoStatus?.config.unified_delay]);
+  }, [
+    mihomoStatus?.active_profile_id,
+    mihomoStatus?.config.unified_delay,
+    mihomoStatus?.config.delay_test_url,
+  ]);
 
   const visibleGroups = useMemo(() => {
     if (!snapshot) return [];

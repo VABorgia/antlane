@@ -815,10 +815,13 @@ const MAX_GEMINI_HEADER_BYTES: usize = 128 * 1024;
 const MAX_EXIT_IP_RESP_BYTES: usize = 64 * 1024;
 const MAX_GEMINI_RAW_RESP_BYTES: usize = 1024 * 1024;
 const MAX_GEMINI_DECOMPRESSED_BYTES: usize = 3 * 1024 * 1024;
-const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_millis(3500);
-const EXIT_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(16);
-const AI_TRACE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const EXIT_IP_PROVIDER_TIMEOUT: Duration = Duration::from_millis(7000);
+const EXIT_IP_HEDGE_STAGGER: Duration = Duration::from_millis(2500);
+const EXIT_IP_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
+const EXIT_IP_INFLIGHT_IPQUERY_GRACE: Duration = Duration::from_millis(1500);
+const MAX_CONCURRENT_EXIT_IP_PROBES: usize = 3;
+const AI_TRACE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const AI_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const AI_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2545,6 +2548,7 @@ fn needs_purity_enrichment(parsed: &ParsedExitIp) -> bool {
         || matches!(parsed.network_type, None | Some(ExitIpNetworkType::Unknown))
 }
 
+#[cfg(test)]
 fn compute_exit_ip_hop_deadline(
     now: TokioInstant,
     total_deadline: TokioInstant,
@@ -2601,9 +2605,197 @@ fn resolve_ipquery_secondary(
     (primary, primary_provider, primary_latency_ms)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HedgedExitIpConfig {
+    provider_timeout: Duration,
+    hedge_stagger: Duration,
+    total_timeout: Duration,
+    ipquery_grace: Duration,
+    max_concurrent: usize,
+}
+
+async fn lookup_primary_exit_ip_hedged<F, Fut>(
+    provider_names: &[&str],
+    ipquery_idx: usize,
+    cfg: HedgedExitIpConfig,
+    probe_fn: F,
+) -> Result<(ParsedExitIp, String, u64)>
+where
+    F: Fn(usize, TokioInstant) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<(ParsedExitIp, u64)>> + Send + 'static,
+{
+    let total_deadline = TokioInstant::now() + cfg.total_timeout;
+    let max_concurrent = cfg.max_concurrent.max(1);
+    let mut in_flight: tokio::task::JoinSet<(usize, Result<(ParsedExitIp, u64)>)> =
+        tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut ipquery_launched = false;
+    let mut ipquery_finished_err = false;
+    let mut errors: Vec<String> = Vec::new();
+    let mut next_stagger_at = TokioInstant::now();
+
+    let spawn_provider =
+        |idx: usize,
+         in_flight: &mut tokio::task::JoinSet<(usize, Result<(ParsedExitIp, u64)>)>,
+         ipquery_launched: &mut bool,
+         now: TokioInstant|
+         -> bool {
+            if now >= total_deadline {
+                return false;
+            }
+            let hop_deadline = (now + cfg.provider_timeout).min(total_deadline);
+            if idx == ipquery_idx {
+                *ipquery_launched = true;
+            }
+            let f = probe_fn.clone();
+            in_flight.spawn(async move { (idx, f(idx, hop_deadline).await) });
+            true
+        };
+
+    // Launch primary provider immediately at t = 0
+    if !provider_names.is_empty() {
+        let now = TokioInstant::now();
+        if spawn_provider(next_idx, &mut in_flight, &mut ipquery_launched, now) {
+            next_idx += 1;
+            next_stagger_at = now + cfg.hedge_stagger;
+        } else {
+            errors.push("total exit IP timeout exceeded".to_string());
+        }
+    }
+
+    while !in_flight.is_empty() || next_idx < provider_names.len() {
+        let now = TokioInstant::now();
+        if now >= total_deadline {
+            errors.push("total exit IP timeout exceeded".to_string());
+            break;
+        }
+
+        if in_flight.is_empty() && next_idx < provider_names.len() {
+            if spawn_provider(next_idx, &mut in_flight, &mut ipquery_launched, now) {
+                next_idx += 1;
+                next_stagger_at = now + cfg.hedge_stagger;
+            } else {
+                errors.push("total exit IP timeout exceeded".to_string());
+                break;
+            }
+        }
+
+        let can_launch_more = next_idx < provider_names.len() && in_flight.len() < max_concurrent;
+        let sleep_deadline = if can_launch_more {
+            next_stagger_at.min(total_deadline)
+        } else {
+            total_deadline
+        };
+
+        tokio::select! {
+            joined = in_flight.join_next(), if !in_flight.is_empty() => {
+                let Some(join_res) = joined else {
+                    continue;
+                };
+                match join_res {
+                    Ok((idx, Ok((parsed, latency_ms)))) => {
+                        let name = provider_names.get(idx).copied().unwrap_or("unknown");
+                        let needs_enrich = idx != ipquery_idx
+                            && ipquery_idx < provider_names.len()
+                            && (is_ipv6_addr(&parsed.ip) || needs_purity_enrichment(&parsed));
+
+                        if needs_enrich {
+                            if ipquery_launched && !ipquery_finished_err {
+                                let grace_deadline =
+                                    (TokioInstant::now() + cfg.ipquery_grace).min(total_deadline);
+                                while !in_flight.is_empty() && TokioInstant::now() < grace_deadline {
+                                    match tokio::time::timeout_at(grace_deadline, in_flight.join_next()).await {
+                                        Ok(Some(Ok((other_idx, Ok((secondary, sec_ms))))))
+                                            if other_idx == ipquery_idx =>
+                                        {
+                                            in_flight.abort_all();
+                                            return Ok(resolve_ipquery_secondary(
+                                                parsed,
+                                                name.to_string(),
+                                                latency_ms,
+                                                secondary,
+                                                sec_ms,
+                                            ));
+                                        }
+                                        Ok(Some(Ok((other_idx, Err(_)))))
+                                            if other_idx == ipquery_idx =>
+                                        {
+                                            break;
+                                        }
+                                        Ok(Some(Err(_))) | Ok(Some(Ok(_))) => {
+                                            continue;
+                                        }
+                                        Ok(None) | Err(_) => {
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if !ipquery_launched {
+                                let now_sec = TokioInstant::now();
+                                if now_sec < total_deadline {
+                                    let sec_deadline =
+                                        (now_sec + cfg.provider_timeout).min(total_deadline);
+                                    if let Ok((secondary, sec_ms)) =
+                                        probe_fn(ipquery_idx, sec_deadline).await
+                                    {
+                                        in_flight.abort_all();
+                                        return Ok(resolve_ipquery_secondary(
+                                            parsed,
+                                            name.to_string(),
+                                            latency_ms,
+                                            secondary,
+                                            sec_ms,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        in_flight.abort_all();
+                        return Ok((parsed, name.to_string(), latency_ms));
+                    }
+                    Ok((idx, Err(e))) => {
+                        let name = provider_names.get(idx).copied().unwrap_or("unknown");
+                        errors.push(format!("{name}: {e}"));
+                        if idx == ipquery_idx {
+                            ipquery_finished_err = true;
+                        }
+                        let now_err = TokioInstant::now();
+                        if next_idx < provider_names.len() && in_flight.len() < max_concurrent {
+                            if spawn_provider(next_idx, &mut in_flight, &mut ipquery_launched, now_err) {
+                                next_idx += 1;
+                                next_stagger_at = now_err + cfg.hedge_stagger;
+                            }
+                        }
+                    }
+                    Err(join_err) => {
+                        errors.push(format!("probe task failed: {join_err}"));
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(sleep_deadline) => {
+                let now_wake = TokioInstant::now();
+                if now_wake >= total_deadline {
+                    errors.push("total exit IP timeout exceeded".to_string());
+                    break;
+                }
+                if can_launch_more {
+                    if spawn_provider(next_idx, &mut in_flight, &mut ipquery_launched, now_wake) {
+                        next_idx += 1;
+                        next_stagger_at = now_wake + cfg.hedge_stagger;
+                    }
+                }
+            }
+        }
+    }
+
+    in_flight.abort_all();
+    Err(anyhow!("出口 IP 查询失败（{}）", errors.join("；")))
+}
+
 async fn lookup_primary_exit_ip(proxy: &ProxyServerConfig) -> Result<(ParsedExitIp, String, u64)> {
     type ParserFn = fn(&str) -> Result<ParsedExitIp>;
-    let providers: &[(&str, &str, &str, ParserFn)] = &[
+    const PROVIDERS: &[(&str, &str, &str, ParserFn)] = &[
         ("IPPure", "my.ippure.com", "/v1/info", parse_ippure_info),
         (
             "ipquery.io",
@@ -2620,63 +2812,34 @@ async fn lookup_primary_exit_ip(proxy: &ProxyServerConfig) -> Result<(ParsedExit
             parse_cloudflare_trace,
         ),
     ];
+    const PROVIDER_NAMES: &[&str] = &[
+        "IPPure",
+        "ipquery.io",
+        "api.ip.sb",
+        "ipwho.is",
+        "cloudflare",
+    ];
+    let shared_proxy = Arc::new(proxy.clone());
+    let cfg = HedgedExitIpConfig {
+        provider_timeout: EXIT_IP_PROVIDER_TIMEOUT,
+        hedge_stagger: EXIT_IP_HEDGE_STAGGER,
+        total_timeout: EXIT_IP_TOTAL_TIMEOUT,
+        ipquery_grace: EXIT_IP_INFLIGHT_IPQUERY_GRACE,
+        max_concurrent: MAX_CONCURRENT_EXIT_IP_PROBES,
+    };
 
-    let total_deadline = TokioInstant::now() + EXIT_IP_TOTAL_TIMEOUT;
-    let mut ipquery_attempted = false;
-    let mut errors = Vec::new();
-    for (name, host, path, parser) in providers {
-        let Some(hop_deadline) =
-            compute_exit_ip_hop_deadline(TokioInstant::now(), total_deadline)
-        else {
-            errors.push("total exit IP timeout exceeded".to_string());
-            break;
-        };
-        if *name == "ipquery.io" {
-            ipquery_attempted = true;
+    lookup_primary_exit_ip_hedged(PROVIDER_NAMES, 1, cfg, move |idx, hop_deadline| {
+        let p = Arc::clone(&shared_proxy);
+        let (_, host, path, parser) = PROVIDERS[idx];
+        async move {
+            let started = Instant::now();
+            let body = https_get_over_proxy_until(&p, host, path, hop_deadline).await?;
+            let parsed = parser(&body)?;
+            let latency_ms = started.elapsed().as_millis() as u64;
+            Ok((parsed, latency_ms))
         }
-        let started = Instant::now();
-        match https_get_over_proxy_until(proxy, host, path, hop_deadline).await {
-            Ok(body) => match parser(&body) {
-                Ok(parsed) => {
-                    let latency_ms = started.elapsed().as_millis() as u64;
-                    if !ipquery_attempted
-                        && (is_ipv6_addr(&parsed.ip) || needs_purity_enrichment(&parsed))
-                    {
-                        if let Some(secondary_deadline) =
-                            compute_exit_ip_hop_deadline(TokioInstant::now(), total_deadline)
-                        {
-                            let secondary_started = Instant::now();
-                            if let Ok(secondary_body) = https_get_over_proxy_until(
-                                proxy,
-                                "api.ipquery.io",
-                                "/?format=json",
-                                secondary_deadline,
-                            )
-                            .await
-                            {
-                                if let Ok(secondary) = parse_ipquery_info(&secondary_body) {
-                                    let secondary_latency_ms =
-                                        secondary_started.elapsed().as_millis() as u64;
-                                    return Ok(resolve_ipquery_secondary(
-                                        parsed,
-                                        (*name).to_string(),
-                                        latency_ms,
-                                        secondary,
-                                        secondary_latency_ms,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    return Ok((parsed, (*name).to_string(), latency_ms));
-                }
-                Err(e) => errors.push(format!("{name}: {e}")),
-            },
-            Err(e) => errors.push(format!("{name}: {e}")),
-        }
-    }
-
-    Err(anyhow!("出口 IP 查询失败（{}）", errors.join("；")))
+    })
+    .await
 }
 
 pub async fn lookup_exit_ip_via_proxy(
@@ -4760,5 +4923,283 @@ mod tests {
         assert!(err.to_string().contains("exceeds output buffer"));
 
         drop(control_tx);
+    }
+
+    fn make_mock_exit_ip(
+        ip: &str,
+        country_code: Option<&str>,
+        risk_score: Option<u8>,
+        network_type: Option<ExitIpNetworkType>,
+    ) -> ParsedExitIp {
+        ParsedExitIp {
+            ip: ip.to_string(),
+            country: country_code.map(|c| c.to_string()),
+            country_code: country_code.map(|c| c.to_string()),
+            region: None,
+            city: None,
+            isp: None,
+            asn: None,
+            organization: None,
+            risk_score,
+            risk_provider: risk_score.map(|_| "mock".to_string()),
+            network_type,
+            is_native: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn hedged_exit_ip_fast_primary_avoids_extra_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let names = ["IPPure", "ipquery.io", "api.ip.sb"];
+        let calls = Arc::new([
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ]);
+        let cfg = HedgedExitIpConfig {
+            provider_timeout: Duration::from_millis(500),
+            hedge_stagger: Duration::from_millis(120),
+            total_timeout: Duration::from_millis(1500),
+            ipquery_grace: Duration::from_millis(100),
+            max_concurrent: 3,
+        };
+        let calls_ref = Arc::clone(&calls);
+        let (parsed, provider, _) =
+            lookup_primary_exit_ip_hedged(&names, 1, cfg, move |idx, _| {
+                let c = Arc::clone(&calls_ref);
+                async move {
+                    c[idx].fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Ok((
+                        make_mock_exit_ip(
+                            "198.51.100.1",
+                            Some("US"),
+                            Some(10),
+                            Some(ExitIpNetworkType::Residential),
+                        ),
+                        15,
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(provider, "IPPure");
+        assert_eq!(parsed.ip, "198.51.100.1");
+        assert_eq!(calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(calls[1].load(Ordering::SeqCst), 0);
+        assert_eq!(calls[2].load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn hedged_exit_ip_slow_primary_still_wins_within_provider_timeout() {
+        let names = ["IPPure", "ipquery.io", "api.ip.sb"];
+        let cfg = HedgedExitIpConfig {
+            provider_timeout: Duration::from_millis(600),
+            hedge_stagger: Duration::from_millis(60),
+            total_timeout: Duration::from_millis(1500),
+            ipquery_grace: Duration::from_millis(80),
+            max_concurrent: 3,
+        };
+        let (_parsed, provider, _) =
+            lookup_primary_exit_ip_hedged(&names, 1, cfg, move |idx, _| async move {
+                if idx == 0 {
+                    // Exceeds stagger (60ms) but finishes before backup (400ms) and provider_timeout (600ms)
+                    tokio::time::sleep(Duration::from_millis(110)).await;
+                    return Ok((
+                        make_mock_exit_ip(
+                            "198.51.100.2",
+                            Some("US"),
+                            Some(12),
+                            Some(ExitIpNetworkType::Residential),
+                        ),
+                        110,
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Ok((
+                    make_mock_exit_ip(
+                        "198.51.100.9",
+                        Some("US"),
+                        Some(20),
+                        Some(ExitIpNetworkType::Residential),
+                    ),
+                    400,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(provider, "IPPure");
+    }
+
+    #[tokio::test]
+    async fn hedged_exit_ip_hung_primary_falls_back_after_stagger() {
+        let names = ["IPPure", "ipquery.io", "api.ip.sb"];
+        let cfg = HedgedExitIpConfig {
+            provider_timeout: Duration::from_millis(1000),
+            hedge_stagger: Duration::from_millis(60),
+            total_timeout: Duration::from_millis(1500),
+            ipquery_grace: Duration::from_millis(80),
+            max_concurrent: 3,
+        };
+        let started = Instant::now();
+        let (parsed, provider, _) =
+            lookup_primary_exit_ip_hedged(&names, 1, cfg, move |idx, _| async move {
+                if idx == 0 {
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    return Err(anyhow!("timed out"));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok((
+                    make_mock_exit_ip(
+                        "198.51.100.3",
+                        Some("US"),
+                        Some(5),
+                        Some(ExitIpNetworkType::Residential),
+                    ),
+                    20,
+                ))
+            })
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(provider, "ipquery.io");
+        assert_eq!(parsed.ip, "198.51.100.3");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected hedge fallback well before provider_timeout, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hedged_exit_ip_fast_error_launches_backup_immediately() {
+        let names = ["IPPure", "ipquery.io", "api.ip.sb"];
+        let cfg = HedgedExitIpConfig {
+            provider_timeout: Duration::from_millis(1000),
+            hedge_stagger: Duration::from_millis(800),
+            total_timeout: Duration::from_millis(1500),
+            ipquery_grace: Duration::from_millis(80),
+            max_concurrent: 3,
+        };
+        let started = Instant::now();
+        let (_parsed, provider, _) =
+            lookup_primary_exit_ip_hedged(&names, 1, cfg, move |idx, _| async move {
+                if idx == 0 {
+                    return Err(anyhow!("HTTP 429"));
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok((
+                    make_mock_exit_ip(
+                        "198.51.100.4",
+                        Some("US"),
+                        Some(8),
+                        Some(ExitIpNetworkType::Residential),
+                    ),
+                    15,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(provider, "ipquery.io");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "fast failure must trigger backup without waiting full stagger"
+        );
+    }
+
+    #[tokio::test]
+    async fn hedged_exit_ip_reuses_inflight_ipquery_for_enrichment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let names = ["IPPure", "ipquery.io", "api.ip.sb"];
+        let ipquery_calls = Arc::new(AtomicUsize::new(0));
+        let ipq_ref = Arc::clone(&ipquery_calls);
+        let cfg = HedgedExitIpConfig {
+            provider_timeout: Duration::from_millis(1000),
+            hedge_stagger: Duration::from_millis(40),
+            total_timeout: Duration::from_millis(1500),
+            ipquery_grace: Duration::from_millis(300),
+            max_concurrent: 3,
+        };
+        let (parsed, provider, _) =
+            lookup_primary_exit_ip_hedged(&names, 1, cfg, move |idx, _| {
+                let ipq = Arc::clone(&ipq_ref);
+                async move {
+                    match idx {
+                        0 => {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            Err(anyhow!("primary slow"))
+                        }
+                        1 => {
+                            ipq.fetch_add(1, Ordering::SeqCst);
+                            // Finishes shortly after api.ip.sb returns, inside grace window
+                            tokio::time::sleep(Duration::from_millis(110)).await;
+                            Ok((
+                                make_mock_exit_ip(
+                                    "198.51.100.5",
+                                    Some("US"),
+                                    Some(18),
+                                    Some(ExitIpNetworkType::Residential),
+                                ),
+                                110,
+                            ))
+                        }
+                        _ => {
+                            // Low-detail source wins first
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            Ok((make_mock_exit_ip("198.51.100.5", Some("US"), None, None), 15))
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(provider, "api.ip.sb");
+        assert_eq!(parsed.risk_score, Some(18));
+        assert_eq!(parsed.network_type, Some(ExitIpNetworkType::Residential));
+        assert_eq!(
+            ipquery_calls.load(Ordering::SeqCst),
+            1,
+            "in-flight ipquery.io must be reused instead of issuing a second request"
+        );
+    }
+
+    #[tokio::test]
+    async fn hedged_exit_ip_all_fail_or_timeout_returns_error() {
+        let names = ["IPPure", "ipquery.io"];
+        let cfg = HedgedExitIpConfig {
+            provider_timeout: Duration::from_millis(200),
+            hedge_stagger: Duration::from_millis(40),
+            total_timeout: Duration::from_millis(300),
+            ipquery_grace: Duration::from_millis(50),
+            max_concurrent: 2,
+        };
+        let err = lookup_primary_exit_ip_hedged(&names, 1, cfg, move |idx, _| async move {
+            if idx == 0 {
+                Err(anyhow!("conn reset"))
+            } else {
+                Err(anyhow!("tls timeout"))
+            }
+        })
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("出口 IP 查询失败"));
+        assert!(msg.contains("IPPure: conn reset"));
+        assert!(msg.contains("ipquery.io: tls timeout"));
+
+        let timeout_cfg = HedgedExitIpConfig {
+            provider_timeout: Duration::from_millis(500),
+            hedge_stagger: Duration::from_millis(40),
+            total_timeout: Duration::from_millis(120),
+            ipquery_grace: Duration::from_millis(50),
+            max_concurrent: 2,
+        };
+        let timeout_err =
+            lookup_primary_exit_ip_hedged(&names, 1, timeout_cfg, move |_, _| async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok((make_mock_exit_ip("198.51.100.6", None, None, None), 600))
+            })
+            .await
+            .unwrap_err();
+        assert!(timeout_err.to_string().contains("total exit IP timeout exceeded"));
     }
 }

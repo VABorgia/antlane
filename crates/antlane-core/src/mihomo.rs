@@ -2805,14 +2805,14 @@ fn inject_cross_profile_proxies(root: &mut Mapping, cross_profile_proxies: &[Map
     }
 }
 
-fn exclude_cross_profile_from_include_all_groups(root: &mut Mapping) {
+fn exclude_internal_proxies_from_include_all_groups(root: &mut Mapping) {
     let Some(groups_key) = mapping_find_key_ci(root, "proxy-groups") else {
         return;
     };
     let Some(Value::Sequence(groups)) = root.get_mut(&groups_key) else {
         return;
     };
-    const XP_EXCLUDE_PATTERN: &str = "(?:(?i)^antlane-xp-)";
+    const INTERNAL_EXCLUDE_PATTERN: &str = "(?:(?i)^antlane-(?:xp|custom)-)";
     for item in groups {
         let Some(gmap) = item.as_mapping_mut() else {
             continue;
@@ -2834,9 +2834,9 @@ fn exclude_cross_profile_from_include_all_groups(root: &mut Mapping) {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let next_filter = match existing_val {
-            Some(existing) if existing.contains("^antlane-xp-") => continue,
-            Some(existing) => format!("{XP_EXCLUDE_PATTERN}|(?:{existing})"),
-            None => XP_EXCLUDE_PATTERN.to_string(),
+            Some(existing) if existing.contains("^antlane-(?:xp|custom)-") => continue,
+            Some(existing) => format!("{INTERNAL_EXCLUDE_PATTERN}|(?:{existing})"),
+            None => INTERNAL_EXCLUDE_PATTERN.to_string(),
         };
         if let Some(k) = existing_key {
             gmap.remove(&k);
@@ -3686,6 +3686,7 @@ pub(crate) fn dns_affects_runtime_yaml(a: &MihomoDnsConfig, b: &MihomoDnsConfig)
         || a.sync_windows_nrpt != b.sync_windows_nrpt
 }
 
+#[cfg(test)]
 fn config_changes_only_interceptor_dns_flags(
     existing: &MihomoConfig,
     next: &MihomoConfig,
@@ -3693,6 +3694,18 @@ fn config_changes_only_interceptor_dns_flags(
     let mut normalized_next = next.clone();
     normalized_next.dns.block_dot_853 = existing.dns.block_dot_853;
     normalized_next.dns.fail_closed = existing.dns.fail_closed;
+    &normalized_next == existing
+}
+
+fn config_changes_only_non_runtime_yaml_fields(
+    existing: &MihomoConfig,
+    next: &MihomoConfig,
+) -> bool {
+    let mut normalized_next = next.clone();
+    normalized_next.dns.block_dot_853 = existing.dns.block_dot_853;
+    normalized_next.dns.fail_closed = existing.dns.fail_closed;
+    normalized_next.delay_test_url = existing.delay_test_url.clone();
+    normalized_next.delay_test_timeout_ms = existing.delay_test_timeout_ms;
     &normalized_next == existing
 }
 
@@ -6608,7 +6621,6 @@ fn collect_reachable_proxy_groups_ci(
             }
             let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
             if include_all_proxies {
-                all_custom_proxies_protected = true;
                 if let Some(proxies) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence) {
                     for item in proxies {
                         if let Some(m) = item.as_mapping() {
@@ -9015,8 +9027,8 @@ fn build_runtime_yaml_inner_with_nrpt(
     }
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
-    if !cross_profile_proxies.is_empty() {
-        exclude_cross_profile_from_include_all_groups(root);
+    if !cross_profile_proxies.is_empty() || !custom_proxies.is_empty() {
+        exclude_internal_proxies_from_include_all_groups(root);
     }
 
     let has_auto_selector_groups = root_has_auto_selector_groups(root);
@@ -12484,7 +12496,27 @@ fn collect_reachable_custom_proxy_ids(
                     .and_then(yaml_mihomo_bool)
                     == Some(true);
             if includes_all_proxies {
-                reachable.extend(custom_ids.iter().copied());
+                for proxy in &proxies {
+                    let is_custom = mapping_get_ci(proxy, "name")
+                        .and_then(yaml_mihomo_string)
+                        .is_some_and(|n| {
+                            n.trim()
+                                .to_ascii_lowercase()
+                                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                        });
+                    if is_custom {
+                        continue;
+                    }
+                    if let Some(dialer) = mapping_get_ci(proxy, "dialer-proxy")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if visited_targets.insert(dialer.to_string()) {
+                            queue.push_back(dialer.to_string());
+                        }
+                    }
+                }
             }
             if let Some(members) = mapping_get_ci(group, "proxies").and_then(Value::as_sequence) {
                 for member in members {
@@ -19092,7 +19124,7 @@ impl MihomoManager {
 
         let commit_res: Result<()> = async {
             let requires_live_reload = new_cfg.enabled
-                && !config_changes_only_interceptor_dns_flags(&existing_cfg, &new_cfg);
+                && !config_changes_only_non_runtime_yaml_fields(&existing_cfg, &new_cfg);
             if !new_has_custom
                 && self.is_core_recovery_pending()
                 && requires_live_reload
@@ -19195,8 +19227,8 @@ impl MihomoManager {
 
         let only_unified_delay_changed = config_changes_only_unified_delay(&existing_cfg, &new_cfg);
         if !(remove_staged_after_stop || cleanup_bundled_alias_after_stop) {
-            if config_changes_only_interceptor_dns_flags(&existing_cfg, &new_cfg) {
-                let interceptor_flags_changed = new_cfg != existing_cfg;
+            if config_changes_only_non_runtime_yaml_fields(&existing_cfg, &new_cfg) {
+                let non_runtime_fields_changed = new_cfg != existing_cfg;
                 let dns_port_mismatch = new_cfg.enabled
                     && ((new_cfg.dns.scope != DnsProxyScope::Off)
                         != self.published_dns_port.read().unwrap().is_some());
@@ -19204,7 +19236,7 @@ impl MihomoManager {
                     && self.dns_config_drifted_from_applied(&new_cfg.dns, block_ipv6_on_proxy);
                 let unified_delay_drifted = new_cfg.enabled
                     && self.unified_delay_drifted_from_applied(new_cfg.unified_delay);
-                if interceptor_flags_changed
+                if non_runtime_fields_changed
                     || (!self.dns_alignment_pending.load(Ordering::Acquire)
                         && !self.full_reload_pending.load(Ordering::Acquire)
                         && !dns_port_mismatch
@@ -35951,6 +35983,38 @@ rules:
     }
 
     #[tokio::test]
+    async fn updating_delay_test_settings_bypasses_mihomo_validation_and_reload() {
+        let dir = std::env::temp_dir().join(format!("antlane-delay-test-skip-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let mgr = MihomoManager::new(&cfg_path, Arc::new(AtomicU32::new(0)));
+        let mut initial_cfg = MihomoConfig::default();
+        initial_cfg.enabled = true;
+        initial_cfg.dns.scope = DnsProxyScope::SystemTransparent;
+        initial_cfg.dns.default_nameservers = vec!["not-a-valid-ip-dns".into()];
+        save_mihomo_config_file(&mgr.config_file_path, &initial_cfg).unwrap();
+        *mgr.config.write().unwrap() = initial_cfg.clone();
+
+        let mut next_cfg = initial_cfg.clone();
+        next_cfg.delay_test_url = "https://cp.cloudflare.com/generate_204".to_string();
+        next_cfg.delay_test_timeout_ms = 8000;
+        assert!(!config_changes_only_interceptor_dns_flags(&initial_cfg, &next_cfg));
+        assert!(config_changes_only_non_runtime_yaml_fields(&initial_cfg, &next_cfg));
+
+        mgr.save_config(next_cfg, true, false)
+            .await
+            .expect("changing only delay_test_url / timeout must skip mihomo -t and reload");
+        assert_eq!(
+            mgr.config().delay_test_url,
+            "https://cp.cloudflare.com/generate_204"
+        );
+        assert_eq!(mgr.config().delay_test_timeout_ms, 8000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn validate_anti_leak_dns_yaml_with_real_mihomo_binary() {
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -41991,8 +42055,9 @@ proxies:
             "changing port of custom proxy referenced by profile group must update ProfileRules fingerprint"
         );
 
-        // Dynamic `include-all-proxies: true` on a reachable group (`Updates`) must track custom
-        // proxy edits even when the raw YAML never names `antlane-custom-*`.
+        // Bare `include-all-proxies: true` excludes `antlane-custom-*`, so unrelated custom proxy
+        // edits must NOT alter the fingerprint unless a subscription proxy chains via `dialer-proxy`
+        // or GLOBAL mode is active.
         let yaml_include_all = "proxy-groups:\n  - name: \"Updates\"\n    type: select\n    include-all-proxies: true\nrules:\n  - MATCH,Updates\n";
         let fp_dyn_pinned_v1 = compute_system_updater_runtime_route(
             MihomoMode::Rule,
@@ -42010,9 +42075,9 @@ proxies:
             &no_custom_rules,
             &proxies_port_changed,
         );
-        assert_ne!(
+        assert_eq!(
             fp_dyn_pinned_v1, fp_dyn_pinned_port_changed,
-            "include-all-proxies: true on Updates must track custom proxy port changes"
+            "bare include-all-proxies: true excludes antlane-custom-* and must not track unrelated custom proxy port changes"
         );
         let fp_dyn_auto_v1 = compute_system_updater_runtime_route(
             MihomoMode::Rule,
@@ -42030,9 +42095,54 @@ proxies:
             &no_custom_rules,
             &proxies_port_changed,
         );
-        assert_ne!(
+        assert_eq!(
             fp_dyn_auto_v1, fp_dyn_auto_port_changed,
-            "ProfileRules reaching include-all-proxies group must track custom proxy port changes"
+            "ProfileRules reaching bare include-all-proxies group must not track unrelated custom proxy port changes"
+        );
+
+        let yaml_include_all_with_dialer = format!(
+            "proxies:\n  - name: \"ExitViaCustom\"\n    type: ss\n    server: 198.51.100.31\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\n    dialer-proxy: \"{ref_name}\"\nproxy-groups:\n  - name: \"Updates\"\n    type: select\n    include-all-proxies: true\nrules:\n  - MATCH,Updates\n"
+        );
+        let fp_dyn_dialer_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(&yaml_include_all_with_dialer),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_dyn_dialer_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned_updates,
+            Some(sub_a_id),
+            Some(&yaml_include_all_with_dialer),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_ne!(
+            fp_dyn_dialer_v1, fp_dyn_dialer_port_changed,
+            "include-all-proxies: true with a subscription proxy chaining through dialer-proxy must track that custom proxy"
+        );
+
+        let fp_global_v1 = compute_system_updater_runtime_route(
+            MihomoMode::Global,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_include_all),
+            &no_custom_rules,
+            &proxies_v1,
+        );
+        let fp_global_port_changed = compute_system_updater_runtime_route(
+            MihomoMode::Global,
+            &SystemUpdaterRoutingMode::ProfileRules,
+            Some(sub_a_id),
+            Some(yaml_include_all),
+            &no_custom_rules,
+            &proxies_port_changed,
+        );
+        assert_ne!(
+            fp_global_v1, fp_global_port_changed,
+            "GLOBAL mode includes all custom proxies and must track custom proxy port changes"
         );
 
         // Custom proxies only used by an unrelated group (`Other`) must not alter the fingerprint
@@ -77424,7 +77534,7 @@ rules:
             .unwrap();
         assert_eq!(
             mapping_get_ci(select_grp, "exclude-filter").and_then(Value::as_str),
-            Some("(?:(?i)^antlane-xp-)")
+            Some("(?:(?i)^antlane-(?:xp|custom)-)")
         );
         let auto_grp = groups
             .iter()
@@ -77435,7 +77545,65 @@ rules:
             .unwrap();
         assert_eq!(
             mapping_get_ci(auto_grp, "exclude-filter").and_then(Value::as_str),
-            Some("(?:(?i)^antlane-xp-)|(?:官网|流量)")
+            Some("(?:(?i)^antlane-(?:xp|custom)-)|(?:官网|流量)")
+        );
+
+        // When only custom_proxies is non-empty (no cross-profile nodes), include-all groups
+        // must still receive the internal exclusion filter.
+        let custom_only_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "MyRes".to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "203.0.113.10".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let built_custom_only = build_runtime_yaml_with_custom_proxies(
+            Some(
+                "proxies:\n  - name: A-HK\n    type: ss\n    server: 192.0.2.1\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: SELECT\n    type: select\n    include-all: true\n  - name: AUTO\n    type: url-test\n    include-all-proxies: true\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    exclude-filter: \"官网|流量\"\nrules:\n  - MATCH,SELECT\n",
+            ),
+            &MihomoConfig::default(),
+            false,
+            19081,
+            "s",
+            19082,
+            "c",
+            None,
+            &[],
+            &[custom_only_proxy],
+        )
+        .unwrap();
+        let co_rendered: Value = serde_yaml::from_str(&built_custom_only.yaml).unwrap();
+        let co_groups = mapping_get_ci(co_rendered.as_mapping().unwrap(), "proxy-groups")
+            .unwrap()
+            .as_sequence()
+            .unwrap();
+        let co_select = co_groups
+            .iter()
+            .find_map(|g| {
+                let m = g.as_mapping()?;
+                (mapping_get_ci(m, "name").and_then(Value::as_str) == Some("SELECT")).then_some(m)
+            })
+            .unwrap();
+        assert_eq!(
+            mapping_get_ci(co_select, "exclude-filter").and_then(Value::as_str),
+            Some("(?:(?i)^antlane-(?:xp|custom)-)")
+        );
+        let co_auto = co_groups
+            .iter()
+            .find_map(|g| {
+                let m = g.as_mapping()?;
+                (mapping_get_ci(m, "name").and_then(Value::as_str) == Some("AUTO")).then_some(m)
+            })
+            .unwrap();
+        assert_eq!(
+            mapping_get_ci(co_auto, "exclude-filter").and_then(Value::as_str),
+            Some("(?:(?i)^antlane-(?:xp|custom)-)|(?:官网|流量)")
         );
 
         // parse_proxies_response_with_options hides antlane-xp-* from group member lists
@@ -78987,8 +79155,8 @@ rules:
             .and_then(Value::as_str)
             .unwrap_or("");
         assert!(
-            exclude_filter.contains("antlane-xp-"),
-            "include-all group inherited via YAML merge key must exclude cross-profile proxies, got exclude-filter={exclude_filter:?}"
+            exclude_filter.contains("^antlane-(?:xp|custom)-"),
+            "include-all group inherited via YAML merge key must exclude internal xp/custom proxies, got exclude-filter={exclude_filter:?}"
         );
     }
 
