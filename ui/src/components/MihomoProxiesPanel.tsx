@@ -58,6 +58,8 @@ interface MihomoProxiesPanelProps {
   serviceOffline: boolean;
   adminUnavailable: boolean;
   isElevated?: boolean | null;
+  relaunchingAdmin?: boolean;
+  onRelaunchAsAdmin?: () => void;
   defaultCollapsed: boolean;
   collapseOverrides: Record<string, boolean>;
   onChangeCollapseOverrides: Dispatch<SetStateAction<Record<string, boolean>>>;
@@ -114,6 +116,8 @@ export function MihomoProxiesPanel({
   serviceOffline,
   adminUnavailable,
   isElevated,
+  relaunchingAdmin = false,
+  onRelaunchAsAdmin,
   defaultCollapsed,
   collapseOverrides,
   onChangeCollapseOverrides,
@@ -280,6 +284,7 @@ export function MihomoProxiesPanel({
   };
 
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
+  const enableCoreUac = adminLocked && !serviceOffline && Boolean(onRelaunchAsAdmin);
 
   if (serviceOffline || !mihomoStatus?.running) {
     return (
@@ -292,7 +297,11 @@ export function MihomoProxiesPanel({
             {!serviceOffline && !mihomoStatus?.enabled && (
               <Button
                 variant="primary"
-                disabled={adminUnavailable}
+                disabled={
+                  enableCoreUac ? relaunchingAdmin : adminUnavailable
+                }
+                uacLocked={enableCoreUac}
+                onUacElevate={onRelaunchAsAdmin}
                 title={getAdminRequiredTooltip(t, adminLocked)}
                 onClick={() => void onEnableMihomo({ enabled: true })}
               >

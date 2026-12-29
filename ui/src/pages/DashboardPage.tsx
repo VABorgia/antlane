@@ -1367,7 +1367,18 @@ export function DashboardPage({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={recheckingGuard || adminUnavailable}
+                    disabled={
+                      recheckingGuard ||
+                      (adminLocked && onRelaunchAsAdmin
+                        ? relaunchingAdmin
+                        : adminUnavailable)
+                    }
+                    uacLocked={
+                      adminLocked &&
+                      !recheckingGuard &&
+                      Boolean(onRelaunchAsAdmin)
+                    }
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onClick={async () => {
                       setRecheckingGuard(true);
@@ -1426,7 +1437,13 @@ export function DashboardPage({
             <Button
               size="sm"
               variant={engineEnabled ? "warn" : "primary"}
-              disabled={adminUnavailable}
+              disabled={
+                adminLocked && onRelaunchAsAdmin
+                  ? relaunchingAdmin
+                  : adminUnavailable
+              }
+              uacLocked={adminLocked && Boolean(onRelaunchAsAdmin)}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={onToggleEngine}
             >
@@ -1492,6 +1509,7 @@ export function DashboardPage({
                 {onRelaunchAsAdmin && (
                   <Button
                     size="sm"
+                    showUacShield
                     disabled={relaunchingAdmin}
                     onClick={onRelaunchAsAdmin}
                     className="lane-empty-card-action"
@@ -1733,8 +1751,13 @@ export function DashboardPage({
                   size="sm"
                   checked={mixedEnabled}
                   disabled={
-                    serviceOffline || !mihomoCfg || mihomoPending || mixedToggleLocked
+                    serviceOffline ||
+                    !mihomoCfg ||
+                    mihomoPending ||
+                    (mixedToggleLocked && !(adminLocked && !relaunchingAdmin && Boolean(onRelaunchAsAdmin)))
                   }
+                  uacLocked={adminLocked && mixedToggleLocked && !serviceOffline && Boolean(mihomoCfg) && !mihomoPending && Boolean(onRelaunchAsAdmin)}
+                  onUacElevate={onRelaunchAsAdmin}
                   onChange={(next) => onSaveMihomoPatch({ mixed_port_enabled: next })}
                   ariaLabel={t("settings.mihomoMixedAria")}
                   title={

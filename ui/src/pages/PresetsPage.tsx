@@ -501,7 +501,9 @@ export function PresetsPage({
         actions={
           <Button
             variant="primary"
-            disabled={serviceOffline || adminUnavailable || busyId !== null}
+            disabled={serviceOffline || busyId !== null || (adminLocked ? relaunchingAdmin : adminUnavailable)}
+            uacLocked={adminLocked && !serviceOffline && busyId === null}
+            onUacElevate={onRelaunchAsAdmin}
             title={adminTip}
             onClick={openCreateModal}
           >
@@ -510,27 +512,6 @@ export function PresetsPage({
           </Button>
         }
       />
-
-      {isElevated === false && !serviceOffline && (
-        <Banner
-          tone="info"
-          icon={<ShieldIcon />}
-          title={t("presets.standardUserReadOnlyBannerTitle")}
-          description={t("presets.standardUserReadOnlyBannerDesc")}
-          actions={
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={relaunchingAdmin}
-              onClick={onRelaunchAsAdmin}
-            >
-              {relaunchingAdmin
-                ? t("banner.relaunchingAdminBtn")
-                : t("banner.relaunchAdminBtn")}
-            </Button>
-          }
-        />
-      )}
 
       {notice && (
         <Banner
@@ -573,8 +554,9 @@ export function PresetsPage({
                 !preset.proxies_valid;
               const standardBlocked =
                 isElevated === false && !preset.allow_standard_user_switch;
+              const activateUac = adminLocked && !serviceOffline && !anyBusy && !hasMissingRefs && standardBlocked;
               const activateDisabled =
-                serviceOffline || anyBusy || hasMissingRefs || standardBlocked;
+                serviceOffline || anyBusy || hasMissingRefs || (standardBlocked && (activateUac ? relaunchingAdmin : true));
               const activateTitle = hasMissingRefs
                 ? t("presets.cannotActivateMissing")
                 : !serviceOffline && standardBlocked
@@ -603,12 +585,14 @@ export function PresetsPage({
                     t("presets.proxyTargetAuto")
                   : null;
 
+              const deleteUac =
+                adminLocked && !serviceOffline && !anyBusy && !preset.is_builtin && !isActive;
               const deleteDisabled =
                 serviceOffline ||
-                adminUnavailable ||
                 anyBusy ||
                 preset.is_builtin ||
-                isActive;
+                isActive ||
+                (adminLocked ? relaunchingAdmin : adminUnavailable);
               const deleteTitle = preset.is_builtin
                 ? t("presets.deleteBuiltinTip")
                 : isActive
@@ -618,8 +602,11 @@ export function PresetsPage({
                       fallbackTitle: t("presets.deleteBtn"),
                     });
 
+              const editDuplicateUac = adminLocked && !serviceOffline && !anyBusy;
               const editDuplicateDisabled =
-                serviceOffline || adminUnavailable || anyBusy;
+                serviceOffline ||
+                anyBusy ||
+                (adminLocked ? relaunchingAdmin : adminUnavailable);
               const editDuplicateTitle = (labelKey: TranslationKey) =>
                 getAdminRequiredTooltip(t, adminLocked, {
                   actionLabel: t(labelKey),
@@ -761,6 +748,8 @@ export function PresetsPage({
                         variant="primary"
                         size="sm"
                         disabled={activateDisabled}
+                        uacLocked={activateUac}
+                        onUacElevate={onRelaunchAsAdmin}
                         title={activateTitle}
                         onClick={() => void handleActivate(preset)}
                       >
@@ -773,36 +762,48 @@ export function PresetsPage({
 
                   <div className="preset-col-actions">
                     <div className="rule-actions-cell">
-                      <button
-                        type="button"
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
                         className="rule-icon-btn"
                         disabled={editDuplicateDisabled}
+                        uacLocked={editDuplicateUac}
+                        onUacElevate={onRelaunchAsAdmin}
                         title={editDuplicateTitle("presets.editBtn")}
                         aria-label={t("presets.editBtn")}
                         onClick={() => openEditModal(preset)}
                       >
                         <EditIcon width={15} height={15} />
-                      </button>
-                      <button
-                        type="button"
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
                         className="rule-icon-btn"
                         disabled={editDuplicateDisabled}
+                        uacLocked={editDuplicateUac}
+                        onUacElevate={onRelaunchAsAdmin}
                         title={editDuplicateTitle("presets.duplicateBtn")}
                         aria-label={t("presets.duplicateBtn")}
                         onClick={() => openDuplicateModal(preset)}
                       >
                         <CopyIcon width={15} height={15} />
-                      </button>
-                      <button
-                        type="button"
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        iconOnly
                         className="rule-icon-btn is-danger"
                         disabled={deleteDisabled}
+                        uacLocked={deleteUac}
+                        onUacElevate={onRelaunchAsAdmin}
                         title={deleteTitle}
                         aria-label={t("presets.deleteBtn")}
                         onClick={() => setPendingDelete(preset)}
                       >
                         <TrashIcon width={15} height={15} />
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 </div>

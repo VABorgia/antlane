@@ -74,6 +74,8 @@ interface RoutingRulesPageProps {
   serviceOffline: boolean;
   adminUnavailable: boolean;
   isElevated?: boolean | null;
+  relaunchingAdmin?: boolean;
+  onRelaunchAsAdmin?: () => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
   mihomoPending: boolean;
   activeRules: MihomoRuleItem[];
@@ -275,6 +277,8 @@ export function RoutingRulesPage({
   serviceOffline,
   adminUnavailable,
   isElevated,
+  relaunchingAdmin = false,
+  onRelaunchAsAdmin,
   mihomoProxiesSnap,
   mihomoPending,
   activeRules,
@@ -300,6 +304,9 @@ export function RoutingRulesPage({
 }: RoutingRulesPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
+  const adminUac = adminLocked && !serviceOffline && Boolean(onRelaunchAsAdmin);
+  const adminBtnDisabled = (extra = false) =>
+    extra || (adminUac ? relaunchingAdmin : adminUnavailable);
   const copiedTimerRef = useRef<number | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const setViewportEl = useCallback(
@@ -1154,7 +1161,9 @@ export function RoutingRulesPage({
                   <>
                     <Button
                       variant="primary"
-                      disabled={adminUnavailable || mihomoPending}
+                      disabled={adminBtnDisabled(mihomoPending)}
+                      uacLocked={adminUac && !mihomoPending}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={adminTip}
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >
@@ -1376,7 +1385,9 @@ export function RoutingRulesPage({
                   {!serviceOffline && !status?.mihomo?.enabled && (
                     <Button
                       variant="primary"
-                      disabled={adminUnavailable || mihomoPending}
+                      disabled={adminBtnDisabled(mihomoPending)}
+                      uacLocked={adminUac && !mihomoPending}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={adminTip}
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >

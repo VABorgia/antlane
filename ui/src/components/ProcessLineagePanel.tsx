@@ -307,6 +307,7 @@ export function ProcessLineagePanel({
             <Button
               variant="primary"
               size="sm"
+              showUacShield
               disabled={relaunchingAdmin}
               onClick={onRelaunchAsAdmin}
             >

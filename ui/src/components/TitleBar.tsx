@@ -1,9 +1,12 @@
 import type { MouseEvent } from "react";
 import type { TranslationKey } from "../i18n";
+import { PanelLeftIcon } from "./Icons";
 
 export interface TitleBarProps {
   appVersion: string;
   isMaximized: boolean;
+  sidebarCollapsed?: boolean;
+  onToggleSidebar?: () => void;
   onStartDragging: () => void;
   onMinimize: () => void;
   onToggleMaximize: () => void;
@@ -15,6 +18,8 @@ export interface TitleBarProps {
 export function TitleBar({
   appVersion,
   isMaximized,
+  sidebarCollapsed = false,
+  onToggleSidebar,
   onStartDragging,
   onMinimize,
   onToggleMaximize,
@@ -22,6 +27,9 @@ export function TitleBar({
   t,
 }: TitleBarProps) {
   const maxLabel = isMaximized ? t("titlebar.restore") : t("titlebar.maximize");
+  const sidebarToggleLabel = sidebarCollapsed
+    ? t("titlebar.expandSidebar")
+    : t("titlebar.collapseSidebar");
 
   const handleDragMouseDown = (e: MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -37,6 +45,18 @@ export function TitleBar({
   return (
     <header className="titlebar">
       <div className="titlebar-drag" onMouseDown={handleDragMouseDown}>
+        {onToggleSidebar && (
+          <button
+            type="button"
+            className="titlebar-sidebar-toggle"
+            aria-expanded={!sidebarCollapsed}
+            aria-label={sidebarToggleLabel}
+            title={sidebarToggleLabel}
+            onClick={onToggleSidebar}
+          >
+            <PanelLeftIcon width={15} height={15} />
+          </button>
+        )}
         <img
           src="/app-icon-small.svg"
           alt="Antlane"

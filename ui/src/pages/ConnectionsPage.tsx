@@ -20,6 +20,11 @@ import {
   type CompactConnectionRow,
 } from "../connectionLogHelpers";
 import {
+  createLogCalendarSnapshot,
+  formatLogRowTimestamp,
+  isSameLogCalendarSnapshot,
+} from "../logTimeHelpers";
+import {
   diagnoseConnectionEvent,
   resolveVerifiedEventRule,
   type ConnectionQuickAction,
@@ -198,15 +203,6 @@ const DECISION_ACRONYMS = new Set([
   "HTTPS",
   "SOCKS5",
 ]);
-
-function formatLogTime(timestampMs: number, locale: Locale): string {
-  return new Date(timestampMs).toLocaleTimeString(locale, {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
-}
 
 function formatFallbackDecision(raw: string): string {
   const words = raw
@@ -692,6 +688,36 @@ export function ConnectionsPage({
         })
       : undefined;
 
+  const [calendarSnap, setCalendarSnap] = useState(createLogCalendarSnapshot);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const next = createLogCalendarSnapshot();
+      setCalendarSnap((prev) =>
+        isSameLogCalendarSnapshot(prev, next) ? prev : next,
+      );
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const formattedRows = useMemo(
+    () =>
+      compactEvents.map((row) => ({
+        row,
+        timeInfo: formatLogRowTimestamp(
+          row.event.timestamp_ms,
+          locale,
+          calendarSnap.date,
+        ),
+      })),
+    [compactEvents, locale, calendarSnap],
+  );
+
+  const hasDatedRows = useMemo(
+    () => formattedRows.some((item) => item.timeInfo.isNonToday),
+    [formattedRows],
+  );
+
   return (
     <>
       <PageHeader
@@ -706,7 +732,12 @@ export function ConnectionsPage({
             <Button
               size="sm"
               variant="warn"
-              disabled={serviceOffline || isElevated !== true}
+              disabled={
+                serviceOffline ||
+                (adminLocked ? relaunchingAdmin : isElevated !== true)
+              }
+              uacLocked={adminLocked && !serviceOffline}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={async () => {
                 onError(null);
@@ -775,6 +806,7 @@ export function ConnectionsPage({
             <Button
               variant="primary"
               size="sm"
+              showUacShield
               disabled={relaunchingAdmin}
               onClick={onRelaunchAsAdmin}
             >
@@ -848,8 +880,12 @@ export function ConnectionsPage({
             }
           />
         ) : (
-          <div className="conn-log-list" role="list" ref={setListEl}>
-            {compactEvents.map((row) => {
+          <div
+            className={`conn-log-list${hasDatedRows ? " has-dated-rows" : ""}`}
+            role="list"
+            ref={setListEl}
+          >
+            {formattedRows.map(({ row, timeInfo }) => {
               const ev = row.event;
               const isMixedEvent = ev.process_name === TRAFFIC_MIXED_PORT_KEY;
               const isWslEvent = ev.process_name === "WSL 2";
@@ -933,8 +969,8 @@ export function ConnectionsPage({
                     setSelectedLogRow(row);
                   }}
                 >
-                  <span className="conn-log-time mono">
-                    {formatLogTime(ev.timestamp_ms, locale)}
+                  <span className="conn-log-time mono" title={timeInfo.fullTitle || undefined}>
+                    {timeInfo.text}
                   </span>
                   <span
                     className={`conn-proto mono${protoDisplay.toneClass ? ` ${protoDisplay.toneClass}` : ""}`}
@@ -1157,15 +1193,24 @@ export function ConnectionsPage({
                           action.kind === "start_mihomo" ||
                           action.kind === "accept_exit_baseline" ||
                           action.kind === "pause_exit_guard";
+                        const actionUac =
+                          needsAdmin &&
+                          adminLocked &&
+                          !serviceOffline &&
+                          !quickActionBusy;
                         const disabled =
                           quickActionBusy ||
-                          (needsAdmin && (adminLocked || serviceOffline));
+                          (needsAdmin &&
+                            (serviceOffline ||
+                              (adminLocked ? relaunchingAdmin : false)));
                         return (
                           <Button
                             key={`${action.kind}-${idx}`}
                             size="sm"
                             variant={idx === 0 ? "primary" : "default"}
                             disabled={disabled}
+                            uacLocked={actionUac}
+                            onUacElevate={onRelaunchAsAdmin}
                             title={needsAdmin ? adminTip : undefined}
                             onClick={() => void runQuickAction(action)}
                           >
@@ -1368,7 +1413,9 @@ export function ConnectionsPage({
                 {detail.ev.process_path && onCreateRuleFromJump && (
                   <Button
                     size="sm"
-                    disabled={adminLocked}
+                    disabled={adminLocked ? relaunchingAdmin : false}
+                    uacLocked={adminLocked}
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onClick={() => {
                       const prefill = buildRuleCreatePrefillFromNode({
@@ -1387,7 +1434,9 @@ export function ConnectionsPage({
                   onCreateRuleFromJump && (
                     <Button
                       size="sm"
-                      disabled={adminLocked}
+                      disabled={adminLocked ? relaunchingAdmin : false}
+                      uacLocked={adminLocked}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={adminTip}
                       onClick={() => {
                         const prefill = buildRuleCreatePrefillFromNode({
@@ -1404,7 +1453,9 @@ export function ConnectionsPage({
                 {detail.matchedRule && onEditRuleFromJump && detail.ev.preset_id && (
                   <Button
                     size="sm"
-                    disabled={adminLocked}
+                    disabled={adminLocked ? relaunchingAdmin : false}
+                    uacLocked={adminLocked}
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onClick={() => {
                       const rid = detail.matchedRule!.id;
@@ -1425,7 +1476,9 @@ export function ConnectionsPage({
                   onAddChildToSplitLane && (
                     <Button
                       size="sm"
-                      disabled={adminLocked}
+                      disabled={adminLocked ? relaunchingAdmin : false}
+                      uacLocked={adminLocked}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={adminTip}
                       onClick={() => {
                         const rid = detail.matchedRule!.id;

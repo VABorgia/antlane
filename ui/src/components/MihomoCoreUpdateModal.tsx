@@ -361,6 +361,17 @@ export function MihomoCoreUpdateModal({
     controlUnavailable,
     checking,
   });
+  const canSubmitUac =
+    adminLocked &&
+    canSubmitCoreUpdate({
+      activeResult: activeCheckResult,
+      busy,
+      controlUnavailable: false,
+      checking,
+    });
+  const primaryDisabled = adminLocked
+    ? busy || checking || relaunchingAdmin || !canSubmitUac
+    : !canSubmit;
   const missingDigest = Boolean(
     activeCheckResult && !buildCoreUpdateTarget(activeCheckResult),
   );
@@ -406,22 +417,7 @@ export function MihomoCoreUpdateModal({
       footer={
         <div className="mihomo-core-modal-footer">
           <div className="update-footer-hint">
-            {adminLocked ? (
-              <div className="mihomo-core-admin-hint">
-                <span>{t("mihomoCore.adminRequiredHint")}</span>
-                <Button
-                  size="sm"
-                  disabled={relaunchingAdmin}
-                  onClick={onRelaunchAsAdmin}
-                >
-                  {relaunchingAdmin
-                    ? t("sidebar.elevatingShortBtn")
-                    : t("banner.relaunchAdminBtn")}
-                </Button>
-              </div>
-            ) : (
-              t("mihomoCore.restartHint")
-            )}
+            {t("mihomoCore.restartHint")}
           </div>
           <div className="modal-footer-actions">
             {pollDisconnected && (
@@ -435,7 +431,9 @@ export function MihomoCoreUpdateModal({
             </Button>
             <Button
               variant="primary"
-              disabled={!canSubmit}
+              disabled={primaryDisabled}
+              uacLocked={canSubmitUac}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={() => void handleStartUpdate()}
             >
@@ -511,8 +509,13 @@ export function MihomoCoreUpdateModal({
                 <Button
                   size="sm"
                   disabled={
-                    busy || controlUnavailable || mihomoPending || updateRunning
+                    busy ||
+                    mihomoPending ||
+                    updateRunning ||
+                    (adminLocked ? relaunchingAdmin : controlUnavailable)
                   }
+                  uacLocked={adminLocked && !busy && !mihomoPending && !updateRunning}
+                  onUacElevate={onRelaunchAsAdmin}
                   title={adminTip}
                   onClick={() => void onRepairBundledMihomo()}
                 >
@@ -523,7 +526,13 @@ export function MihomoCoreUpdateModal({
               <Button
                 variant={coreRecoveryPending ? "primary" : "default"}
                 size="sm"
-                disabled={busy || controlUnavailable || bundledBinaryMissing}
+                disabled={
+                  busy ||
+                  bundledBinaryMissing ||
+                  (adminLocked ? relaunchingAdmin : controlUnavailable)
+                }
+                uacLocked={adminLocked && !busy && !bundledBinaryMissing}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onClick={() => void handleResetToBundled()}
               >

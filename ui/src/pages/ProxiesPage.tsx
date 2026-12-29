@@ -74,6 +74,8 @@ interface ProxiesPageProps {
   serviceOffline: boolean;
   adminUnavailable: boolean;
   isElevated?: boolean | null;
+  relaunchingAdmin?: boolean;
+  onRelaunchAsAdmin?: () => void;
   proxySubTab: ProxySubTab;
   onSubTabChange: (tab: ProxySubTab) => void;
   mihomoProxiesSnap: MihomoProxiesSnapshot | null;
@@ -106,6 +108,8 @@ export function ProxiesPage({
   serviceOffline,
   adminUnavailable,
   isElevated,
+  relaunchingAdmin = false,
+  onRelaunchAsAdmin,
   proxySubTab,
   onSubTabChange,
   mihomoProxiesSnap,
@@ -132,6 +136,8 @@ export function ProxiesPage({
 }: ProxiesPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
+  const adminUac = adminLocked && !serviceOffline && Boolean(onRelaunchAsAdmin);
+  const adminBtnDisabled = adminUac ? relaunchingAdmin : adminUnavailable;
   const [showProxyForm, setShowProxyForm] = useState(false);
   const [proxyId, setProxyId] = useState<string>(() => crypto.randomUUID());
   const [editingProxy, setEditingProxy] = useState(false);
@@ -465,6 +471,8 @@ export function ProxiesPage({
           serviceOffline={serviceOffline}
           adminUnavailable={adminUnavailable}
           isElevated={isElevated}
+          relaunchingAdmin={relaunchingAdmin}
+          onRelaunchAsAdmin={onRelaunchAsAdmin}
           defaultCollapsed={proxyGroupsDefaultCollapsed}
           collapseOverrides={proxyGroupCollapseOverrides}
           onChangeCollapseOverrides={onChangeProxyGroupCollapseOverrides}
@@ -492,7 +500,9 @@ export function ProxiesPage({
                   {!serviceOffline && !status?.mihomo?.enabled && (
                     <Button
                       variant="primary"
-                      disabled={adminUnavailable}
+                      disabled={adminBtnDisabled}
+                      uacLocked={adminUac}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={adminTip}
                       onClick={() => void onSaveMihomoPatch({ enabled: true })}
                     >
@@ -670,7 +680,9 @@ export function ProxiesPage({
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={adminUnavailable}
+                    disabled={adminBtnDisabled}
+                    uacLocked={adminUac}
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onClick={() => void onSaveMihomoPatch({ enabled: true })}
                   >
@@ -925,7 +937,14 @@ export function ProxiesPage({
                 const hasTestError = Boolean(rowTest?.error);
                 const isTestingRow = Boolean(testingRowIds[p.id]);
                 const isRuleBound = privilegedBoundProxyIds.has(p.id.toLowerCase());
-                const mutateLocked = serviceOffline || (adminUnavailable && isRuleBound);
+                const mutateUac = adminUac && isRuleBound;
+                const mutateLocked =
+                  serviceOffline ||
+                  (isRuleBound
+                    ? mutateUac
+                      ? relaunchingAdmin
+                      : adminUnavailable
+                    : false);
                 const mutateLockTip =
                   adminLocked && isRuleBound
                     ? t("proxies.boundToRuleAdminTip")
@@ -995,20 +1014,28 @@ export function ProxiesPage({
                         >
                           <ZapIcon width={15} height={15} />
                         </button>
-                        <button
-                          type="button"
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          iconOnly
                           className="rule-icon-btn"
                           disabled={mutateLocked}
+                          uacLocked={mutateUac}
+                          onUacElevate={onRelaunchAsAdmin}
                           title={mutateLockTip ?? t("proxies.editTitle")}
                           aria-label={t("proxies.editTitle")}
                           onClick={() => handleEditProxy(p)}
                         >
                           <EditIcon width={15} height={15} />
-                        </button>
-                        <button
-                          type="button"
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          iconOnly
                           className="rule-icon-btn is-danger"
                           disabled={mutateLocked}
+                          uacLocked={mutateUac}
+                          onUacElevate={onRelaunchAsAdmin}
                           title={mutateLockTip ?? t("proxies.deleteTitle")}
                           aria-label={t("proxies.deleteTitle")}
                           onClick={async () => {
@@ -1035,7 +1062,7 @@ export function ProxiesPage({
                           }}
                         >
                           <TrashIcon width={15} height={15} />
-                        </button>
+                        </Button>
                       </>
                     }
                   />

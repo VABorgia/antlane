@@ -419,6 +419,12 @@ export function AutomationPage({
   const configLoaded = snapshot !== null;
   const writeDisabled =
     serviceOffline || adminUnavailable || saving || !configLoaded;
+  const uacLock = adminLocked && !serviceOffline && !saving && configLoaded;
+  const adminActionDisabled =
+    serviceOffline ||
+    saving ||
+    !configLoaded ||
+    (adminLocked ? relaunchingAdmin : adminUnavailable);
   const config = snapshot?.config ?? DEFAULT_AUTOMATION_CONFIG;
   const lanGuard: LanGuardConfig = config.lan_guard ?? DEFAULT_LAN_GUARD_CONFIG;
   const effectiveRules = useMemo(
@@ -793,7 +799,9 @@ export function AutomationPage({
         actions={
           <Button
             variant="primary"
-            disabled={writeDisabled}
+            disabled={adminActionDisabled}
+            uacLocked={uacLock}
+            onUacElevate={onRelaunchAsAdmin}
             title={adminTip}
             onClick={openAddModal}
           >
@@ -802,27 +810,6 @@ export function AutomationPage({
           </Button>
         }
       />
-
-      {isElevated === false && !serviceOffline && (
-        <Banner
-          tone="info"
-          icon={<ShieldIcon />}
-          title={t("automation.adminOnlyBannerTitle")}
-          description={t("automation.adminOnlyBannerDesc")}
-          actions={
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={relaunchingAdmin}
-              onClick={onRelaunchAsAdmin}
-            >
-              {relaunchingAdmin
-                ? t("banner.relaunchingAdminBtn")
-                : t("banner.relaunchAdminBtn")}
-            </Button>
-          }
-        />
-      )}
 
       {/* Current Network Context */}
       <SettingGroup title={t("automation.currentNetworkTitle")}>
@@ -987,7 +974,9 @@ export function AutomationPage({
           control={
             <ToggleSwitch
               checked={lanGuard.enabled}
-              disabled={writeDisabled}
+              disabled={adminActionDisabled}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onChange={(next) => {
                 if (snapshot) {
@@ -1012,7 +1001,9 @@ export function AutomationPage({
             <SegmentedControl<LanGuardMode>
               size="sm"
               value={lanGuard.mode}
-              disabled={writeDisabled}
+              disabled={adminActionDisabled}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               ariaLabel={t("automation.lanGuardModeTitle")}
               onChange={(next) => {
@@ -1049,7 +1040,9 @@ export function AutomationPage({
           control={
             <ToggleSwitch
               checked={config.enabled}
-              disabled={writeDisabled}
+              disabled={adminActionDisabled}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onChange={(next) => {
                 if (snapshot) {
@@ -1087,7 +1080,9 @@ export function AutomationPage({
             <SegmentedControl<AutomationFallback>
               size="sm"
               value={config.fallback}
-              disabled={writeDisabled}
+              disabled={adminActionDisabled}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               ariaLabel={t("automation.fallbackTitle")}
               onChange={(next) => {
@@ -1201,7 +1196,9 @@ export function AutomationPage({
             actions={
               <Button
                 variant="primary"
-                disabled={writeDisabled}
+                disabled={adminActionDisabled}
+                uacLocked={uacLock}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onClick={openAddModal}
               >
@@ -1303,7 +1300,9 @@ export function AutomationPage({
                             <ToggleSwitch
                               size="sm"
                               checked={rule.enabled}
-                              disabled={writeDisabled}
+                              disabled={adminActionDisabled}
+                              uacLocked={uacLock}
+                              onUacElevate={onRelaunchAsAdmin}
                               title={adminTip}
                               onChange={(next) => handleToggleRule(rule, next)}
                               ariaLabel={
@@ -1336,10 +1335,14 @@ export function AutomationPage({
                               >
                                 <ArrowDownIcon width={14} height={14} />
                               </button>
-                              <button
-                                type="button"
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                iconOnly
                                 className="rule-icon-btn"
-                                disabled={writeDisabled}
+                                disabled={adminActionDisabled}
+                                uacLocked={uacLock}
+                                onUacElevate={onRelaunchAsAdmin}
                                 title={getAdminRequiredTooltip(t, adminLocked, {
                                   actionLabel: t("presets.editBtn"),
                                   fallbackTitle: t("presets.editBtn"),
@@ -1348,11 +1351,15 @@ export function AutomationPage({
                                 onClick={() => openEditModal(rule)}
                               >
                                 <EditIcon width={15} height={15} />
-                              </button>
-                              <button
-                                type="button"
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                iconOnly
                                 className="rule-icon-btn is-danger"
-                                disabled={writeDisabled}
+                                disabled={adminActionDisabled}
+                                uacLocked={uacLock}
+                                onUacElevate={onRelaunchAsAdmin}
                                 title={getAdminRequiredTooltip(t, adminLocked, {
                                   actionLabel: t("presets.deleteBtn"),
                                   fallbackTitle: t("presets.deleteBtn"),
@@ -1361,7 +1368,7 @@ export function AutomationPage({
                                 onClick={() => setPendingDelete(rule)}
                               >
                                 <TrashIcon width={15} height={15} />
-                              </button>
+                              </Button>
                             </div>
                           </td>
                         </tr>
