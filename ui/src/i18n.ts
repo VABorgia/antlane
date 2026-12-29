@@ -7511,7 +7511,7 @@ const ru: Record<TranslationKey, string> = {
   "dash.laneDirectSub": "Локальная сеть · белый список",
   "dash.laneDirectSubDefault": "Прочие · белый список",
   "dash.laneDirectSubDefaultLocalDns": "Прочие · системный DNS",
-  "dash.laneDirectSubAllowLocalDns": "LAN · системный DNS",
+  "dash.laneDirectSubAllowLocalDns": "Белый список · системный DNS",
   "dash.laneBlockSub": "Блокировок WFP: {count}",
   "dash.laneEmpty": "Нет включённых правил приложений",
   "dash.laneMore": "Ещё приложений: {count}",

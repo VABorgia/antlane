@@ -2070,9 +2070,131 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         engineEnabled: true,
         windivertLoaded: true,
+        mihomoEnabled: true,
         defaultPolicyType: "direct",
         dnsScope: "off",
         dnsFailClosed: false,
+        dnsIntercepting: false,
+      }),
+      "dash.laneDirectSubDefaultLocalDns",
+    );
+    // controlled_apps still passes unmatched apps and system DNS through directly
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "direct",
+        dnsScope: "controlled_apps",
+        dnsFailClosed: false,
+        dnsIntercepting: true,
+      }),
+      "dash.laneDirectSubDefaultLocalDns",
+    );
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "direct",
+        dnsScope: "system_transparent",
+        dnsFailClosed: false,
+        dnsIntercepting: true,
+      }),
+      "dash.laneDirectSubDefault",
+    );
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "proxy",
+        dnsScope: "off",
+        dnsFailClosed: false,
+        dnsIntercepting: false,
+      }),
+      "dash.laneDirectSubAllowLocalDns",
+    );
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "block",
+        dnsScope: "off",
+        dnsFailClosed: false,
+        dnsIntercepting: false,
+      }),
+      "dash.laneDirectSubAllowLocalDns",
+    );
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "proxy",
+        dnsScope: "system_transparent",
+        dnsFailClosed: false,
+        dnsIntercepting: true,
+      }),
+      "dash.laneDirectSub",
+    );
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "block",
+        dnsScope: "controlled_apps",
+        dnsFailClosed: false,
+        dnsIntercepting: true,
+      }),
+      "dash.laneDirectSubAllowLocalDns",
+    );
+
+    // Strict DNS fail_closed active with WinDivert loaded does not fall back to local DNS
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "direct",
+        dnsScope: "system_transparent",
+        dnsFailClosed: true,
+        dnsIntercepting: false,
+      }),
+      "dash.laneDirectSubDefault",
+    );
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: true,
+        defaultPolicyType: "proxy",
+        dnsScope: "system_transparent",
+        dnsFailClosed: true,
+        dnsIntercepting: false,
+      }),
+      "dash.laneDirectSub",
+    );
+    // Built-in core disabled forces effective DNS scope to Off even if fail_closed is saved
+    assert.equal(
+      mod.resolveDirectLaneSubKey({
+        serviceOffline: false,
+        engineEnabled: true,
+        windivertLoaded: true,
+        mihomoEnabled: false,
+        defaultPolicyType: "direct",
+        dnsScope: "system_transparent",
+        dnsFailClosed: true,
         dnsIntercepting: false,
       }),
       "dash.laneDirectSubDefaultLocalDns",
@@ -2082,98 +2204,13 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         engineEnabled: true,
         windivertLoaded: true,
-        defaultPolicyType: "direct",
-        dnsScope: "controlled_apps",
-        dnsFailClosed: false,
-        dnsIntercepting: true,
-      }),
-      "dash.laneDirectSubDefault",
-    );
-    assert.equal(
-      mod.resolveDirectLaneSubKey({
-        serviceOffline: false,
-        engineEnabled: true,
-        windivertLoaded: true,
-        defaultPolicyType: "direct",
-        dnsScope: "system_transparent",
-        dnsFailClosed: false,
-        dnsIntercepting: true,
-      }),
-      "dash.laneDirectSubDefault",
-    );
-    assert.equal(
-      mod.resolveDirectLaneSubKey({
-        serviceOffline: false,
-        engineEnabled: true,
-        windivertLoaded: true,
-        defaultPolicyType: "proxy",
-        dnsScope: "off",
-        dnsFailClosed: false,
-        dnsIntercepting: false,
-      }),
-      "dash.laneDirectSubAllowLocalDns",
-    );
-    assert.equal(
-      mod.resolveDirectLaneSubKey({
-        serviceOffline: false,
-        engineEnabled: true,
-        windivertLoaded: true,
-        defaultPolicyType: "block",
-        dnsScope: "off",
-        dnsFailClosed: false,
-        dnsIntercepting: false,
-      }),
-      "dash.laneDirectSubAllowLocalDns",
-    );
-    assert.equal(
-      mod.resolveDirectLaneSubKey({
-        serviceOffline: false,
-        engineEnabled: true,
-        windivertLoaded: true,
-        defaultPolicyType: "proxy",
-        dnsScope: "system_transparent",
-        dnsFailClosed: false,
-        dnsIntercepting: true,
-      }),
-      "dash.laneDirectSub",
-    );
-    assert.equal(
-      mod.resolveDirectLaneSubKey({
-        serviceOffline: false,
-        engineEnabled: true,
-        windivertLoaded: true,
-        defaultPolicyType: "block",
-        dnsScope: "controlled_apps",
-        dnsFailClosed: false,
-        dnsIntercepting: true,
-      }),
-      "dash.laneDirectSub",
-    );
-
-    // Strict DNS fail_closed active with WinDivert loaded does not fall back to local DNS
-    assert.equal(
-      mod.resolveDirectLaneSubKey({
-        serviceOffline: false,
-        engineEnabled: true,
-        windivertLoaded: true,
-        defaultPolicyType: "direct",
-        dnsScope: "system_transparent",
-        dnsFailClosed: true,
-        dnsIntercepting: false,
-      }),
-      "dash.laneDirectSubDefault",
-    );
-    assert.equal(
-      mod.resolveDirectLaneSubKey({
-        serviceOffline: false,
-        engineEnabled: true,
-        windivertLoaded: true,
+        mihomoEnabled: false,
         defaultPolicyType: "proxy",
         dnsScope: "system_transparent",
         dnsFailClosed: true,
         dnsIntercepting: false,
       }),
-      "dash.laneDirectSub",
+      "dash.laneDirectSubAllowLocalDns",
     );
     // Without WinDivert loaded, fail_closed cannot block, so DNS falls back to local DNS
     assert.equal(
@@ -2181,6 +2218,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         engineEnabled: true,
         windivertLoaded: false,
+        mihomoEnabled: true,
         defaultPolicyType: "direct",
         dnsScope: "system_transparent",
         dnsFailClosed: true,
@@ -2195,6 +2233,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: true,
         engineEnabled: true,
         windivertLoaded: true,
+        mihomoEnabled: true,
         defaultPolicyType: "direct",
         dnsScope: "off",
         dnsFailClosed: false,
@@ -2207,6 +2246,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         serviceOffline: false,
         engineEnabled: false,
         windivertLoaded: true,
+        mihomoEnabled: true,
         defaultPolicyType: "direct",
         dnsScope: "off",
         dnsFailClosed: false,
@@ -2271,10 +2311,18 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       );
     };
 
-    const mihomoWithDns = (scope, failClosed = false, portReady = true) => ({
+    const mihomoWithDns = (
+      scope,
+      failClosed = false,
+      portReady = true,
+      enabled = true,
+    ) => ({
+      enabled,
+      running: enabled,
       internal_dns_ready: portReady,
       internal_dns_port: portReady ? 1053 : null,
       config: {
+        enabled,
         dns: {
           scope,
           enhanced_mode: "fake_ip",
@@ -2291,19 +2339,19 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(
       renderDirect({
         active_default_policy: { type: "direct" },
-        mihomo: mihomoWithDns("off", false, true),
+        mihomo: mihomoWithDns("controlled_apps", false, true),
       }).includes("其他应用 · 本地 DNS"),
     );
     assert.ok(
       renderDirect({
         active_default_policy: { type: "direct" },
-        mihomo: mihomoWithDns("controlled_apps", false, true),
+        mihomo: mihomoWithDns("system_transparent", false, true),
       }).includes("其他应用 · 白名单"),
     );
     assert.ok(
       renderDirect({
         active_default_policy: { type: "proxy" },
-        mihomo: mihomoWithDns("off", false, true),
+        mihomo: mihomoWithDns("controlled_apps", false, true),
       }).includes("白名单 · 本地 DNS"),
     );
     assert.ok(
@@ -2311,6 +2359,19 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         active_default_policy: { type: "proxy" },
         mihomo: mihomoWithDns("system_transparent", false, true),
       }).includes("局域网 · 白名单"),
+    );
+    // Regression: built-in core disabled with saved system_transparent + fail_closed still uses local DNS
+    assert.ok(
+      renderDirect({
+        active_default_policy: { type: "direct" },
+        mihomo: mihomoWithDns("system_transparent", true, false, false),
+      }).includes("其他应用 · 本地 DNS"),
+    );
+    assert.ok(
+      renderDirect({
+        active_default_policy: { type: "proxy" },
+        mihomo: mihomoWithDns("system_transparent", true, false, false),
+      }).includes("白名单 · 本地 DNS"),
     );
 
     // Check all 4 locales define all 4 keys and zh-CN / zh-TW drop legacy phrasing
@@ -2328,6 +2389,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     }
     assert.ok(!mod.translate("zh-CN", "dash.laneDirectSub").includes("本机网络"));
     assert.ok(!mod.translate("zh-TW", "dash.laneDirectSub").includes("本機網路"));
+    assert.equal(
+      mod.translate("ru", "dash.laneDirectSubAllowLocalDns"),
+      "Белый список · системный DNS",
+    );
   });
 });
 
