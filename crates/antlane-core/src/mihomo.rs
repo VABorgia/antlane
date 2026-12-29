@@ -6554,9 +6554,8 @@ fn checked_yaml_dialer_proxy(map: &Mapping) -> Result<Option<String>> {
         let Some(s) = yaml_mihomo_string(v) else {
             bail!("dialer-proxy 字段类型异常");
         };
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            found = Some(trimmed.to_string());
+        if !s.trim().is_empty() {
+            found = Some(s);
         }
     }
     Ok(found)
@@ -6593,8 +6592,7 @@ fn inspect_provider_dialer_dependencies(
     if ptype == "http" {
         if let Some(fetch_proxy) = mapping_get_ci(pmap, "proxy")
             .and_then(yaml_mihomo_string)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
         {
             targets.push(fetch_proxy);
         }
@@ -11292,9 +11290,8 @@ fn parse_controller_providers_dialer_proxies(
                     "mihomo 运行时 provider「{prov_name}」节点的 dialer-proxy 字段不是字符串，无法校验拨号链依赖"
                 );
             };
-            let trimmed = dp_str.trim();
-            if !trimmed.is_empty() {
-                dialers.push(trimmed.to_string());
+            if !dp_str.trim().is_empty() {
+                dialers.push(dp_str.to_string());
             }
         }
         out.entry(prov_name.clone()).or_default().extend(dialers);
@@ -82058,5 +82055,127 @@ rules:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dialer_proxy_preserves_surrounding_spaces_across_yaml_live_providers_and_fingerprint() {
+        let sub_id = Uuid::new_v4();
+        let target_id = Uuid::new_v4();
+        let target_name = custom_proxy_mihomo_name(target_id);
+        let make_custom = |id: Uuid, port: u16| ProxyServerConfig {
+            id,
+            name: format!("Custom-{port}"),
+            protocol: ProxyProtocol::Socks5,
+            host: "203.0.113.10".to_string(),
+            port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let proxies_base = vec![make_custom(target_id, 1080)];
+        let proxies_changed = vec![make_custom(target_id, 1099)];
+
+        // 1. YAML `dialer-proxy: " Relay "` must NOT be trimmed to "Relay".
+        let yaml = format!(
+            r#"
+proxies:
+  - name: "Exit"
+    type: ss
+    server: 198.51.100.20
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    dialer-proxy: " Relay "
+  - name: "ExitPlain"
+    type: ss
+    server: 198.51.100.21
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    dialer-proxy: "Relay"
+proxy-groups:
+  - name: "Relay"
+    type: select
+    proxies: ["DIRECT"]
+  - name: " Relay "
+    type: select
+    proxies: ["{target_name}"]
+  - name: "ViaLive"
+    type: select
+    use: ["P"]
+proxy-providers:
+  P:
+    type: inline
+    payload: []
+rules:
+  - MATCH,Exit
+"#
+        );
+        let root: Mapping = serde_yaml::from_str(&yaml).unwrap();
+        let rep_padded =
+            collect_reachable_proxy_groups_ci(&root, &["Exit".into()], false, None);
+        assert!(
+            rep_padded.protected_custom_proxy_ids.contains(&target_id),
+            "dialer-proxy ` Relay ` must resolve exact group ` Relay `, not trimmed `Relay`"
+        );
+        let rep_plain =
+            collect_reachable_proxy_groups_ci(&root, &["ExitPlain".into()], false, None);
+        assert!(
+            !rep_plain.protected_custom_proxy_ids.contains(&target_id),
+            "dialer-proxy `Relay` must stay scoped to `Relay`"
+        );
+        let pinned_exit = SystemUpdaterRoutingMode::PinnedTarget("Exit".into());
+        assert_ne!(
+            compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &pinned_exit,
+                Some(sub_id),
+                Some(&yaml),
+                &[],
+                &proxies_base,
+            ),
+            compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &pinned_exit,
+                Some(sub_id),
+                Some(&yaml),
+                &[],
+                &proxies_changed,
+            ),
+            "route fingerprint for Exit must track custom proxy behind ` Relay `"
+        );
+
+        // 2. Live provider `/providers/proxies` parser must preserve `" Relay "` verbatim.
+        let live_body = serde_json::to_vec(&serde_json::json!({
+            "providers": {
+                "P": { "proxies": [{ "dialer-proxy": " Relay " }] }
+            }
+        }))
+        .unwrap();
+        let live_map = parse_controller_providers_dialer_proxies(200, &live_body).unwrap();
+        assert_eq!(
+            live_map.get("P").map(Vec::as_slice),
+            Some(&[" Relay ".to_string()][..])
+        );
+        let p_map = mapping_get_ci(&root, "proxy-providers")
+            .and_then(Value::as_mapping)
+            .and_then(|m| m.get(Value::String("P".into())))
+            .and_then(Value::as_mapping)
+            .unwrap();
+        let inspected = inspect_provider_dialer_dependencies("P", p_map, false, Some(&live_map));
+        assert!(inspected.targets.contains(&" Relay ".to_string()));
+        let rep_live = collect_reachable_proxy_groups_ci(
+            &root,
+            &["ViaLive".into()],
+            false,
+            Some(&live_map),
+        );
+        assert!(
+            rep_live.protected_custom_proxy_ids.contains(&target_id),
+            "live provider dialer-proxy ` Relay ` must protect custom proxy inside group ` Relay `"
+        );
     }
 }
