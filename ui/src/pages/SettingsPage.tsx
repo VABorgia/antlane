@@ -78,7 +78,6 @@ import {
 
 const DELAY_TEST_PRESET_GSTATIC = "https://www.gstatic.com/generate_204";
 const DELAY_TEST_PRESET_CLOUDFLARE = "https://cp.cloudflare.com/generate_204";
-const DELAY_TEST_TIMEOUT_PRESETS = [5000, 8000, 10000] as const;
 
 type DelayTestUrlMode = "gstatic" | "cloudflare" | "custom";
 
@@ -780,9 +779,9 @@ export function SettingsPage({
     }
   };
 
-  const handleApplyDelayTestTimeout = async (rawValue?: number) => {
+  const handleApplyDelayTestTimeout = async () => {
     onError(null);
-    const parsed = rawValue ?? Number(delayTestTimeoutInput.trim());
+    const parsed = Number(delayTestTimeoutInput.trim());
     if (!Number.isInteger(parsed) || parsed < 500 || parsed > 15000) {
       onError(t("settings.mihomoErrInvalidDelayTestTimeout"));
       return;
@@ -790,11 +789,6 @@ export function SettingsPage({
     setDelayTestTimeoutInput(String(parsed));
     const ok = await onSaveMihomoPatch({ delay_test_timeout_ms: parsed });
     if (ok) {
-      delayTestTimeoutDirtyRef.current = false;
-    } else if (rawValue !== undefined) {
-      setDelayTestTimeoutInput(
-        String(status?.mihomo?.config.delay_test_timeout_ms ?? 5000),
-      );
       delayTestTimeoutDirtyRef.current = false;
     }
   };
@@ -2255,54 +2249,34 @@ export function SettingsPage({
           title={t("settings.mihomoDelayTestTimeoutTitle")}
           description={t("settings.mihomoDelayTestTimeoutDesc")}
           control={
-            <div className="mihomo-delay-timeout-controls">
-              <div className="mihomo-delay-timeout-presets">
-                {DELAY_TEST_TIMEOUT_PRESETS.map((presetMs) => {
-                  const active =
-                    (status?.mihomo?.config.delay_test_timeout_ms ?? 5000) ===
-                    presetMs;
-                  return (
-                    <button
-                      key={presetMs}
-                      type="button"
-                      className={`mihomo-delay-preset-chip mono${active ? " is-active" : ""}`}
-                      disabled={userUnavailable || !status || mihomoPending}
-                      onClick={() => void handleApplyDelayTestTimeout(presetMs)}
-                    >
-                      {presetMs}ms
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="mihomo-delay-timeout-input-row">
-                <input
-                  type="number"
-                  min={500}
-                  max={15000}
-                  step={500}
-                  className="input is-sm mono mihomo-delay-timeout-input"
-                  disabled={userUnavailable || !status || mihomoPending}
-                  value={delayTestTimeoutInput}
-                  onChange={(e) => {
-                    delayTestTimeoutDirtyRef.current = true;
-                    setDelayTestTimeoutInput(e.target.value);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handleApplyDelayTestTimeout();
-                    }
-                  }}
-                />
-                <span className="mihomo-delay-unit mono">ms</span>
-                <Button
-                  size="sm"
-                  disabled={userUnavailable || !status || mihomoPending}
-                  onClick={() => void handleApplyDelayTestTimeout()}
-                >
-                  <span>{t("settings.mihomoDelayTestSaveBtn")}</span>
-                </Button>
-              </div>
+            <div className="mihomo-delay-timeout-input-row">
+              <input
+                type="number"
+                min={500}
+                max={15000}
+                step={500}
+                className="input is-sm mono mihomo-delay-timeout-input"
+                disabled={userUnavailable || !status || mihomoPending}
+                value={delayTestTimeoutInput}
+                onChange={(e) => {
+                  delayTestTimeoutDirtyRef.current = true;
+                  setDelayTestTimeoutInput(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleApplyDelayTestTimeout();
+                  }
+                }}
+              />
+              <span className="mihomo-delay-unit mono">ms</span>
+              <Button
+                size="sm"
+                disabled={userUnavailable || !status || mihomoPending}
+                onClick={() => void handleApplyDelayTestTimeout()}
+              >
+                <span>{t("settings.mihomoDelayTestSaveBtn")}</span>
+              </Button>
             </div>
           }
         />
