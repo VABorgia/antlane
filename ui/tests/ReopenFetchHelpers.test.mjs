@@ -1266,4 +1266,109 @@ describe("proxiesSnapshotLifecycle", () => {
     );
     lifecycle.dispose();
   });
+
+  it("invalidates proxies snapshot token and clears stale delays on failed refresh after delayTestUrl change", async () => {
+    const gstatic = "https://www.gstatic.com/generate_204";
+    const cloudflare = "https://cp.cloudflare.com/generate_204";
+    const tokenA = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+      delayTestUrl: gstatic,
+    });
+    const tokenB = buildMihomoSnapToken({
+      activePresetId: "preset-A",
+      presetsRevision: 1,
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+      delayTestUrl: cloudflare,
+    });
+    const ctxA = buildMihomoSnapContextKey({
+      activePresetId: "preset-A",
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+      delayTestUrl: gstatic,
+    });
+    const ctxB = buildMihomoSnapContextKey({
+      activePresetId: "preset-A",
+      activeProfileId: "prof-1",
+      activeRoutingTemplateId: "tpl-1",
+      runtimeConfigGeneration: 5,
+      mode: "rule",
+      delayTestUrl: cloudflare,
+    });
+    assert.notEqual(tokenA, tokenB);
+    assert.notEqual(ctxA, ctxB);
+
+    const scheduler = createFakeScheduler();
+    const state = {
+      page: "proxies",
+      serviceOffline: false,
+      mihomoRunning: true,
+      currentSnapToken: tokenA,
+      currentContextKey: ctxA,
+    };
+    let snap = null;
+    let snapToken = null;
+    let settledToken = null;
+    let snapContextKey = null;
+    let waitingRetry = false;
+    let shouldFail = false;
+
+    const lifecycle = createProxiesSnapshotLifecycle({
+      fetchProxies: async () => {
+        if (shouldFail) throw new Error("controller unavailable");
+        return { delayUrl: state.currentSnapToken.endsWith(cloudflare) ? cloudflare : gstatic };
+      },
+      scheduleTimer: scheduler.scheduleTimer,
+      clearTimer: scheduler.clearTimer,
+      getState: () => state,
+      onSnap: (s) => {
+        snap = s;
+      },
+      onSnapToken: (t) => {
+        snapToken = t;
+      },
+      onSettledToken: (t) => {
+        settledToken = t;
+      },
+      onSnapContextKey: (k) => {
+        snapContextKey = k;
+      },
+      onLoading: () => {},
+      onWaitingRetry: (w) => {
+        waitingRetry = w;
+      },
+    });
+
+    await lifecycle.refresh(true, tokenA);
+    assert.deepEqual(snap, { delayUrl: gstatic });
+    assert.equal(snapToken, tokenA);
+
+    // Switch delayTestUrl to Cloudflare; failed refresh must clear stale gstatic snapshot and retry.
+    state.currentSnapToken = tokenB;
+    state.currentContextKey = ctxB;
+    shouldFail = true;
+    await lifecycle.refresh(true, tokenB);
+    assert.equal(snap, null, "stale snapshot from previous delayTestUrl must be cleared on failure");
+    assert.equal(snapToken, null);
+    assert.equal(snapContextKey, null);
+    assert.equal(waitingRetry, true);
+
+    // Retry succeeds with fresh Cloudflare snapshot.
+    shouldFail = false;
+    await scheduler.advanceTo(500);
+    assert.deepEqual(snap, { delayUrl: cloudflare });
+    assert.equal(snapToken, tokenB);
+    assert.equal(settledToken, tokenB);
+    assert.equal(waitingRetry, false);
+    lifecycle.dispose();
+  });
 });

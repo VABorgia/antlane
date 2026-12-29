@@ -1,6 +1,7 @@
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type SetStateAction,
@@ -136,6 +137,7 @@ export function MihomoProxiesPanel({
   const [localDelays, setLocalDelays] = useState<Record<string, number | null>>({});
   const [timedOutNodes, setTimedOutNodes] = useState<Record<string, boolean>>({});
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  const delayEpochRef = useRef(0);
 
   const customProxyByMihomoName = useMemo(() => {
     const map = new Map<string, ProxyServerConfig>();
@@ -154,8 +156,13 @@ export function MihomoProxiesPanel({
   };
 
   useEffect(() => {
+    delayEpochRef.current += 1;
     clearCachedDelays();
-  }, [mihomoStatus?.active_profile_id, mihomoStatus?.config.unified_delay]);
+  }, [
+    mihomoStatus?.active_profile_id,
+    mihomoStatus?.config.unified_delay,
+    mihomoStatus?.config.delay_test_url,
+  ]);
 
   const visibleGroups = useMemo(() => {
     if (!snapshot) return [];
@@ -231,11 +238,13 @@ export function MihomoProxiesPanel({
 
   const handleTestNode = async (nodeName: string) => {
     if (testingNodes[nodeName]) return;
+    const reqEpoch = delayEpochRef.current;
     onError(null);
     setTestingNodes((prev) => ({ ...prev, [nodeName]: true }));
     setTimedOutNodes((prev) => ({ ...prev, [nodeName]: false }));
     try {
       const res = await api.testMihomoProxyDelay(nodeName);
+      if (delayEpochRef.current !== reqEpoch) return;
       if (res.delay_ms != null && res.delay_ms > 0) {
         setLocalDelays((prev) => ({ ...prev, [nodeName]: res.delay_ms ?? null }));
       } else {
@@ -243,6 +252,7 @@ export function MihomoProxiesPanel({
         setTimedOutNodes((prev) => ({ ...prev, [nodeName]: true }));
       }
     } catch (err) {
+      if (delayEpochRef.current !== reqEpoch) return;
       onError(String(err));
     } finally {
       setTestingNodes((prev) => ({ ...prev, [nodeName]: false }));
@@ -251,10 +261,12 @@ export function MihomoProxiesPanel({
 
   const handleTestGroup = async (group: MihomoProxyGroup) => {
     if (testingGroups[group.name]) return;
+    const reqEpoch = delayEpochRef.current;
     onError(null);
     setTestingGroups((prev) => ({ ...prev, [group.name]: true }));
     try {
       const delays = await api.testMihomoGroupDelay(group.name);
+      if (delayEpochRef.current !== reqEpoch) return;
       setLocalDelays((prev) => {
         const next = { ...prev };
         for (const member of group.all) {
@@ -277,6 +289,7 @@ export function MihomoProxiesPanel({
       });
       await onRefreshSnapshot();
     } catch (err) {
+      if (delayEpochRef.current !== reqEpoch) return;
       onError(String(err));
     } finally {
       setTestingGroups((prev) => ({ ...prev, [group.name]: false }));

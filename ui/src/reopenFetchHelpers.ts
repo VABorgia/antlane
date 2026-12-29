@@ -97,8 +97,13 @@ export function buildMihomoSnapToken(params: {
   activeRoutingTemplateId?: string | null;
   runtimeConfigGeneration?: number | null;
   mode?: string | null;
+  delayTestUrl?: string | null;
 }): string {
-  return `${params.activePresetId ?? ""}:${params.presetsRevision ?? 0}:${params.activeProfileId ?? ""}:${params.activeRoutingTemplateId ?? ""}:${params.runtimeConfigGeneration ?? 0}:${params.mode ?? "rule"}`;
+  const base = `${params.activePresetId ?? ""}:${params.presetsRevision ?? 0}:${params.activeProfileId ?? ""}:${params.activeRoutingTemplateId ?? ""}:${params.runtimeConfigGeneration ?? 0}:${params.mode ?? "rule"}`;
+  if (params.delayTestUrl === undefined) {
+    return base;
+  }
+  return `${base}:${params.delayTestUrl ?? ""}`;
 }
 
 export function buildMihomoSnapContextKey(params: {
@@ -107,14 +112,19 @@ export function buildMihomoSnapContextKey(params: {
   activeRoutingTemplateId?: string | null;
   runtimeConfigGeneration?: number | null;
   mode?: string | null;
+  delayTestUrl?: string | null;
 }): string {
-  return JSON.stringify([
+  const parts: Array<string | number> = [
     params.activePresetId ?? "",
     params.activeProfileId ?? "",
     params.activeRoutingTemplateId ?? "",
     params.runtimeConfigGeneration ?? 0,
     params.mode ?? "rule",
-  ]);
+  ];
+  if (params.delayTestUrl !== undefined) {
+    parts.push(params.delayTestUrl ?? "");
+  }
+  return JSON.stringify(parts);
 }
 
 export function shouldSkipDuplicateSilentFetch(params: {

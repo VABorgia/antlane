@@ -20869,15 +20869,73 @@ rules:
             .await
             .expect("standard user should edit unrelated custom proxy");
 
-        // 3. When SystemUpdater targets an `include-all-proxies: true` group, standard user MUST NOT
-        //    mutate free proxies OR insert a brand-new custom proxy that would enter that group!
+        // 3. When SystemUpdater targets an `include-all-proxies: true` group, `antlane-custom-*`
+        //    is excluded by runtime exclude-filter: chained custom proxy (via ExitNode -> dialer-proxy)
+        //    MUST remain protected, while unrelated free custom proxies and new insertions stay allowed.
         {
             let mut w = engine.state.config.write().unwrap();
             w.system_updater.target_override = Some("AllProxiesUpdater".into());
         }
+        let all_proxies_status = engine.get_user_status().await;
+        assert!(
+            all_proxies_status
+                .proxies
+                .iter()
+                .find(|p| p.id == chained_id)
+                .unwrap()
+                .privileged_bound
+        );
+        assert!(
+            !all_proxies_status
+                .proxies
+                .iter()
+                .find(|p| p.id == free_id)
+                .unwrap()
+                .privileged_bound
+        );
         assert!(engine
             .save_proxy_with_tls_policy_for_caller(
-                make_proxy(free_id, "Hijack AllProxies", 8888),
+                make_proxy(chained_id, "Hijack Chained via AllProxies", 9998),
+                true,
+                false,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .delete_proxy_for_caller(chained_id, false)
+            .await
+            .is_err());
+        engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(free_id, "Free Still Editable", 1098),
+                true,
+                false,
+            )
+            .await
+            .expect("standard user should edit unrelated custom proxy under include-all-proxies");
+        let extra_id = Uuid::new_v4();
+        engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(extra_id, "Extra Custom Allowed", 1097),
+                true,
+                false,
+            )
+            .await
+            .expect("standard user should insert custom proxy under include-all-proxies");
+        engine
+            .delete_proxy_for_caller(extra_id, false)
+            .await
+            .expect("standard user should delete unrelated custom proxy under include-all-proxies");
+
+        // 4. When SystemUpdater targets `GLOBAL` (which includes all proxies regardless of
+        //    exclude-filter), standard user MUST NOT mutate free proxies or insert new ones!
+        {
+            let mut w = engine.state.config.write().unwrap();
+            w.system_updater.target_override = Some("GLOBAL".into());
+        }
+        assert!(engine
+            .save_proxy_with_tls_policy_for_caller(
+                make_proxy(free_id, "Hijack GLOBAL", 8888),
                 true,
                 false,
             )
@@ -20885,7 +20943,7 @@ rules:
             .is_err());
         assert!(engine
             .save_proxy_with_tls_policy_for_caller(
-                make_proxy(Uuid::new_v4(), "Inject Into AllProxies", 7777),
+                make_proxy(Uuid::new_v4(), "Inject Into GLOBAL", 7777),
                 true,
                 false,
             )

@@ -76,6 +76,28 @@ import {
   type SelectOption,
 } from "../components/ui";
 
+const DELAY_TEST_PRESET_GSTATIC = "https://www.gstatic.com/generate_204";
+const DELAY_TEST_PRESET_CLOUDFLARE = "https://cp.cloudflare.com/generate_204";
+const DELAY_TEST_TIMEOUT_PRESETS = [5000, 8000, 10000] as const;
+
+type DelayTestUrlMode = "gstatic" | "cloudflare" | "custom";
+
+function resolveDelayTestUrlMode(rawUrl: string): DelayTestUrlMode {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === DELAY_TEST_PRESET_GSTATIC) return "gstatic";
+  if (trimmed === DELAY_TEST_PRESET_CLOUDFLARE) return "cloudflare";
+  return "custom";
+}
+
+function isValidHttpUrlInput(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 const DEFAULT_MIHOMO_DNS_CONFIG: MihomoDnsConfig = {
   scope: "off",
   enhanced_mode: "redir_host",
@@ -381,6 +403,11 @@ export function SettingsPage({
   const highlightTimerRef = useRef<number | null>(null);
   const mihomoPortDirtyRef = useRef(false);
   const [mihomoMixedPortInput, setMihomoMixedPortInput] = useState("7897");
+  const delayTestUrlDirtyRef = useRef(false);
+  const [delayTestUrlMode, setDelayTestUrlMode] = useState<DelayTestUrlMode>("gstatic");
+  const [delayTestUrlInput, setDelayTestUrlInput] = useState(DELAY_TEST_PRESET_GSTATIC);
+  const delayTestTimeoutDirtyRef = useRef(false);
+  const [delayTestTimeoutInput, setDelayTestTimeoutInput] = useState("5000");
   const [ipv6Pending, setIpv6Pending] = useState(false);
   const [systemUpdaterPending, setSystemUpdaterPending] = useState(false);
   const [showWfpDetails, setShowWfpDetails] = useState(false);
@@ -453,6 +480,20 @@ export function SettingsPage({
       setMihomoMixedPortInput(String(status.mihomo.config.mixed_port));
     }
   }, [status?.mihomo?.config.mixed_port]);
+
+  useEffect(() => {
+    if (delayTestUrlDirtyRef.current) return;
+    const raw = status?.mihomo?.config.delay_test_url ?? DELAY_TEST_PRESET_GSTATIC;
+    const effective = raw.trim() || DELAY_TEST_PRESET_GSTATIC;
+    setDelayTestUrlMode(resolveDelayTestUrlMode(effective));
+    setDelayTestUrlInput(effective);
+  }, [status?.mihomo?.config.delay_test_url]);
+
+  useEffect(() => {
+    if (delayTestTimeoutDirtyRef.current) return;
+    const timeout = status?.mihomo?.config.delay_test_timeout_ms ?? 5000;
+    setDelayTestTimeoutInput(String(timeout));
+  }, [status?.mihomo?.config.delay_test_timeout_ms]);
 
   useEffect(() => {
     if (showDnsAdvanced) return;
@@ -681,6 +722,81 @@ export function SettingsPage({
     }
     mihomoPortDirtyRef.current = false;
     await onSaveMihomoPatch({ mixed_port: parsed });
+  };
+
+  const restorePersistedDelayTestUrl = () => {
+    const raw = status?.mihomo?.config.delay_test_url ?? DELAY_TEST_PRESET_GSTATIC;
+    const effective = raw.trim() || DELAY_TEST_PRESET_GSTATIC;
+    setDelayTestUrlMode(resolveDelayTestUrlMode(effective));
+    setDelayTestUrlInput(effective);
+    delayTestUrlDirtyRef.current = false;
+  };
+
+  const handleSelectDelayTestUrlMode = async (mode: DelayTestUrlMode) => {
+    onError(null);
+    setDelayTestUrlMode(mode);
+    if (mode === "custom") {
+      delayTestUrlDirtyRef.current = true;
+      return;
+    }
+    const presetUrl =
+      mode === "cloudflare"
+        ? DELAY_TEST_PRESET_CLOUDFLARE
+        : DELAY_TEST_PRESET_GSTATIC;
+    setDelayTestUrlInput(presetUrl);
+    const ok = await onSaveMihomoPatch({ delay_test_url: presetUrl });
+    if (ok) {
+      delayTestUrlDirtyRef.current = false;
+    } else {
+      restorePersistedDelayTestUrl();
+    }
+  };
+
+  const handleApplyDelayTestUrl = async () => {
+    onError(null);
+    const trimmed = delayTestUrlInput.trim();
+    if (!trimmed) {
+      setDelayTestUrlMode("gstatic");
+      setDelayTestUrlInput(DELAY_TEST_PRESET_GSTATIC);
+      const ok = await onSaveMihomoPatch({
+        delay_test_url: DELAY_TEST_PRESET_GSTATIC,
+      });
+      if (ok) {
+        delayTestUrlDirtyRef.current = false;
+      } else {
+        restorePersistedDelayTestUrl();
+      }
+      return;
+    }
+    if (!isValidHttpUrlInput(trimmed)) {
+      onError(t("settings.mihomoErrInvalidDelayTestUrl"));
+      return;
+    }
+    const ok = await onSaveMihomoPatch({ delay_test_url: trimmed });
+    if (ok) {
+      setDelayTestUrlMode(resolveDelayTestUrlMode(trimmed));
+      setDelayTestUrlInput(trimmed);
+      delayTestUrlDirtyRef.current = false;
+    }
+  };
+
+  const handleApplyDelayTestTimeout = async (rawValue?: number) => {
+    onError(null);
+    const parsed = rawValue ?? Number(delayTestTimeoutInput.trim());
+    if (!Number.isInteger(parsed) || parsed < 500 || parsed > 15000) {
+      onError(t("settings.mihomoErrInvalidDelayTestTimeout"));
+      return;
+    }
+    setDelayTestTimeoutInput(String(parsed));
+    const ok = await onSaveMihomoPatch({ delay_test_timeout_ms: parsed });
+    if (ok) {
+      delayTestTimeoutDirtyRef.current = false;
+    } else if (rawValue !== undefined) {
+      setDelayTestTimeoutInput(
+        String(status?.mihomo?.config.delay_test_timeout_ms ?? 5000),
+      );
+      delayTestTimeoutDirtyRef.current = false;
+    }
   };
 
   const handleUpdateGeoAsset = async (name: string) => {
@@ -2073,6 +2189,121 @@ export function SettingsPage({
               }
               ariaLabel={t("settings.mihomoUnifiedDelayAria")}
             />
+          }
+        />
+        <SettingRow
+          icon={<GlobeIcon />}
+          iconTone="neutral"
+          title={t("settings.mihomoDelayTestUrlTitle")}
+          description={t("settings.mihomoDelayTestUrlDesc")}
+          control={
+            <div className="mihomo-delay-url-controls">
+              <CustomSelect<DelayTestUrlMode>
+                ariaLabel={t("settings.mihomoDelayTestUrlAria")}
+                disabled={userUnavailable || !status || mihomoPending}
+                value={delayTestUrlMode}
+                onChange={(mode) => void handleSelectDelayTestUrlMode(mode)}
+                options={[
+                  {
+                    value: "gstatic",
+                    label: t("settings.mihomoDelayTestUrlPresetGstatic"),
+                  },
+                  {
+                    value: "cloudflare",
+                    label: t("settings.mihomoDelayTestUrlPresetCloudflare"),
+                  },
+                  {
+                    value: "custom",
+                    label: t("settings.mihomoDelayTestUrlPresetCustom"),
+                  },
+                ]}
+              />
+              {delayTestUrlMode === "custom" && (
+                <div className="mihomo-delay-url-custom-row">
+                  <input
+                    type="text"
+                    className="input is-sm mono mihomo-delay-url-input"
+                    disabled={userUnavailable || !status || mihomoPending}
+                    placeholder={DELAY_TEST_PRESET_CLOUDFLARE}
+                    value={delayTestUrlInput}
+                    onChange={(e) => {
+                      delayTestUrlDirtyRef.current = true;
+                      setDelayTestUrlInput(e.target.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleApplyDelayTestUrl();
+                      }
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    disabled={userUnavailable || !status || mihomoPending}
+                    onClick={() => void handleApplyDelayTestUrl()}
+                  >
+                    <span>{t("settings.mihomoDelayTestSaveBtn")}</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+          }
+        />
+        <SettingRow
+          icon={<ZapIcon />}
+          iconTone="neutral"
+          title={t("settings.mihomoDelayTestTimeoutTitle")}
+          description={t("settings.mihomoDelayTestTimeoutDesc")}
+          control={
+            <div className="mihomo-delay-timeout-controls">
+              <div className="mihomo-delay-timeout-presets">
+                {DELAY_TEST_TIMEOUT_PRESETS.map((presetMs) => {
+                  const active =
+                    (status?.mihomo?.config.delay_test_timeout_ms ?? 5000) ===
+                    presetMs;
+                  return (
+                    <button
+                      key={presetMs}
+                      type="button"
+                      className={`mihomo-delay-preset-chip mono${active ? " is-active" : ""}`}
+                      disabled={userUnavailable || !status || mihomoPending}
+                      onClick={() => void handleApplyDelayTestTimeout(presetMs)}
+                    >
+                      {presetMs}ms
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mihomo-delay-timeout-input-row">
+                <input
+                  type="number"
+                  min={500}
+                  max={15000}
+                  step={500}
+                  className="input is-sm mono mihomo-delay-timeout-input"
+                  disabled={userUnavailable || !status || mihomoPending}
+                  value={delayTestTimeoutInput}
+                  onChange={(e) => {
+                    delayTestTimeoutDirtyRef.current = true;
+                    setDelayTestTimeoutInput(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleApplyDelayTestTimeout();
+                    }
+                  }}
+                />
+                <span className="mihomo-delay-unit mono">ms</span>
+                <Button
+                  size="sm"
+                  disabled={userUnavailable || !status || mihomoPending}
+                  onClick={() => void handleApplyDelayTestTimeout()}
+                >
+                  <span>{t("settings.mihomoDelayTestSaveBtn")}</span>
+                </Button>
+              </div>
+            </div>
           }
         />
         <SettingRow
