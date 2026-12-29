@@ -749,6 +749,7 @@ export default function App() {
     activeRoutingTemplateId: status?.mihomo?.active_routing_template_id,
     runtimeConfigGeneration: status?.mihomo?.runtime_config_generation,
     mode: status?.mihomo?.config.mode,
+    delayTestUrl: status?.mihomo?.config.delay_test_url ?? "",
   });
   const currentMihomoSnapTokenRef = useRef(currentMihomoSnapToken);
   currentMihomoSnapTokenRef.current = currentMihomoSnapToken;
@@ -758,6 +759,7 @@ export default function App() {
     activeRoutingTemplateId: status?.mihomo?.active_routing_template_id,
     runtimeConfigGeneration: status?.mihomo?.runtime_config_generation,
     mode: status?.mihomo?.config.mode,
+    delayTestUrl: status?.mihomo?.config.delay_test_url ?? "",
   });
   const currentMihomoSnapContextKeyRef = useRef(currentMihomoSnapContextKey);
   currentMihomoSnapContextKeyRef.current = currentMihomoSnapContextKey;
@@ -1202,6 +1204,7 @@ export default function App() {
     status?.mihomo?.profiles_count,
     status?.mihomo?.config.mode,
     status?.mihomo?.config.unified_delay,
+    status?.mihomo?.config.delay_test_url,
   ]);
 
   useEffect(() => {
@@ -2551,9 +2554,6 @@ export default function App() {
       }
       invalidateExitIpCache();
       await Promise.all([refreshStatus(true), refreshPresetsSnapshot()]);
-      if ("delay_test_url" in patch && statusRef.current?.mihomo?.running) {
-        await refreshMihomoProxies(true, undefined, true);
-      }
       return true;
     } catch (e) {
       handleMutationError(e);

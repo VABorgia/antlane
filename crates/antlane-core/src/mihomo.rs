@@ -2884,7 +2884,14 @@ fn exclude_internal_proxies_from_include_all_groups(root: &mut Mapping) {
             if let Some(v) = gmap.remove(&k) {
                 if preserved_fallback.is_none() {
                     if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        preserved_fallback = Some(s.to_string());
+                        let lower = s.to_ascii_lowercase();
+                        // Never allow an include-all group's empty-fallback to bypass internal
+                        // proxy isolation by pointing to a reserved custom or cross-profile node.
+                        if !lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+                            && !is_cross_profile_mihomo_name(s)
+                        {
+                            preserved_fallback = Some(s.to_string());
+                        }
                     }
                 }
             }
@@ -6336,16 +6343,84 @@ fn find_group_mapping<'a>(root: &'a Mapping, name: &str) -> Option<&'a Mapping> 
         })
 }
 
-fn find_group_mapping_ci<'a>(root: &'a Mapping, name: &str) -> Option<&'a Mapping> {
-    mapping_get_ci(root, "proxy-groups")
-        .and_then(|v| v.as_sequence())
-        .and_then(|groups| {
-            groups.iter().find_map(|item| {
-                let m = item.as_mapping()?;
-                let gname = mapping_get_ci(m, "name").and_then(yaml_mihomo_string)?;
-                gname.eq_ignore_ascii_case(name).then_some(m)
-            })
-        })
+fn find_group_mappings_exact_or_ci<'a>(root: &'a Mapping, name: &str) -> Vec<(String, &'a Mapping)> {
+    let Some(groups) = mapping_get_ci(root, "proxy-groups").and_then(|v| v.as_sequence()) else {
+        return Vec::new();
+    };
+    let mut exact = Vec::new();
+    let mut ci = Vec::new();
+    for item in groups {
+        let Some(m) = item.as_mapping() else {
+            continue;
+        };
+        let Some(gname) = mapping_get_ci(m, "name").and_then(yaml_mihomo_string) else {
+            continue;
+        };
+        let trimmed = gname.trim();
+        if trimmed == name {
+            exact.push((trimmed.to_string(), m));
+        } else if trimmed.eq_ignore_ascii_case(name) {
+            ci.push((trimmed.to_string(), m));
+        }
+    }
+    if !exact.is_empty() {
+        exact
+    } else {
+        ci
+    }
+}
+
+fn find_static_proxy_mappings_exact_or_ci<'a>(root: &'a Mapping, name: &str) -> Vec<&'a Mapping> {
+    let Some(proxies) = mapping_get_ci(root, "proxies").and_then(|v| v.as_sequence()) else {
+        return Vec::new();
+    };
+    let mut exact = Vec::new();
+    let mut ci = Vec::new();
+    for item in proxies {
+        let Some(m) = item.as_mapping() else {
+            continue;
+        };
+        let Some(pname) = mapping_get_ci(m, "name").and_then(yaml_mihomo_string) else {
+            continue;
+        };
+        let trimmed = pname.trim();
+        if trimmed == name {
+            exact.push(m);
+        } else if trimmed.eq_ignore_ascii_case(name) {
+            ci.push(m);
+        }
+    }
+    if !exact.is_empty() {
+        exact
+    } else {
+        ci
+    }
+}
+
+fn checked_yaml_empty_fallback(group_map: &Mapping) -> Result<Option<String>> {
+    let mut matched: Option<&Value> = None;
+    for (k, v) in group_map {
+        let Some(ks) = k.as_str() else {
+            continue;
+        };
+        if !ks.trim().eq_ignore_ascii_case("empty-fallback") {
+            continue;
+        }
+        if matched.is_some() {
+            bail!("存在重复或同名异写的 empty-fallback 字段");
+        }
+        matched = Some(v);
+    }
+    match matched {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(s) = yaml_mihomo_string(v) else {
+                bail!("empty-fallback 字段类型异常");
+            };
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+    }
 }
 
 fn collect_rule_targets_from_sequence(
@@ -6641,15 +6716,15 @@ fn collect_reachable_proxy_groups_ci(
     }
 
     while let Some(cur) = queue.pop() {
-        let lower = cur.to_ascii_lowercase();
-        if !visited.insert(lower.clone()) {
+        let exact_key = cur.trim().to_string();
+        if exact_key.is_empty() || !visited.insert(exact_key.clone()) {
             continue;
         }
-        if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
+        if let Some(cid) = parse_custom_proxy_mihomo_name(&exact_key) {
             protected_custom_proxy_ids.insert(cid);
             continue;
         }
-        if cur.eq_ignore_ascii_case("GLOBAL") {
+        if exact_key.eq_ignore_ascii_case("GLOBAL") {
             all_groups_protected = true;
             all_custom_proxies_protected = true;
             protected.insert("global".to_string());
@@ -6667,77 +6742,92 @@ fn collect_reachable_proxy_groups_ci(
             }
             continue;
         }
-        if let Some(group_map) = find_group_mapping_ci(root, &cur) {
-            protected.insert(lower);
-            if let Some(members) = mapping_get_ci(group_map, "proxies").and_then(Value::as_sequence)
-            {
-                for member in members {
-                    if let Some(name) = yaml_mihomo_string(member)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
-                        queue.push(name);
+        let matched_groups = find_group_mappings_exact_or_ci(root, &exact_key);
+        if !matched_groups.is_empty() {
+            protected.insert(exact_key.to_ascii_lowercase());
+            for (gname, group_map) in matched_groups {
+                protected.insert(gname.to_ascii_lowercase());
+                if let Some(members) =
+                    mapping_get_ci(group_map, "proxies").and_then(Value::as_sequence)
+                {
+                    for member in members {
+                        if let Some(name) = yaml_mihomo_string(member)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            queue.push(name);
+                        }
                     }
                 }
-            }
-            match checked_yaml_dialer_proxy(group_map) {
-                Ok(Some(dp)) => queue.push(dp),
-                Ok(None) => {}
-                Err(_) => all_groups_protected = true,
-            }
-            let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
-            if include_all_proxies {
-                if using_custom_binary || !group_has_clean_exclude_filter_slot(group_map) {
-                    all_custom_proxies_protected = true;
+                match checked_yaml_dialer_proxy(group_map) {
+                    Ok(Some(dp)) => queue.push(dp),
+                    Ok(None) => {}
+                    Err(_) => all_groups_protected = true,
                 }
-                if let Some(proxies) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence) {
-                    for item in proxies {
-                        if let Some(m) = item.as_mapping() {
-                            match checked_yaml_dialer_proxy(m) {
-                                Ok(Some(dp)) => queue.push(dp),
-                                Ok(None) => {}
-                                Err(_) => all_groups_protected = true,
+                match checked_yaml_empty_fallback(group_map) {
+                    Ok(Some(fb)) => queue.push(fb),
+                    Ok(None) => {}
+                    Err(_) => all_groups_protected = true,
+                }
+                let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
+                if include_all_proxies {
+                    if using_custom_binary || !group_has_clean_exclude_filter_slot(group_map) {
+                        all_custom_proxies_protected = true;
+                    }
+                    if let Some(proxies) =
+                        mapping_get_ci(root, "proxies").and_then(Value::as_sequence)
+                    {
+                        for item in proxies {
+                            if let Some(m) = item.as_mapping() {
+                                match checked_yaml_dialer_proxy(m) {
+                                    Ok(Some(dp)) => queue.push(dp),
+                                    Ok(None) => {}
+                                    Err(_) => all_groups_protected = true,
+                                }
                             }
                         }
                     }
                 }
-            }
-            let providers_map =
-                mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping);
-            for provider_name in group_provider_names(root, group_map) {
-                touched_providers = true;
-                let Some((canonical_name, pmap)) = providers_map
-                    .and_then(|providers| mapping_get_entry_ci(providers, &provider_name))
-                    .and_then(|(k, v)| Some((k, v.as_mapping()?)))
-                else {
-                    all_groups_protected = true;
-                    continue;
-                };
-                let inspected = inspect_provider_dialer_dependencies(
-                    &canonical_name,
-                    pmap,
-                    using_custom_binary,
-                    live_providers,
-                );
-                queue.extend(inspected.targets);
-                if inspected.auto_mutable {
-                    dynamic_provider_blocked = true;
-                }
-                if inspected.unverified {
-                    all_groups_protected = true;
+                let providers_map =
+                    mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping);
+                for provider_name in group_provider_names(root, group_map) {
+                    touched_providers = true;
+                    let Some((canonical_name, pmap)) = providers_map
+                        .and_then(|providers| mapping_get_entry_ci(providers, &provider_name))
+                        .and_then(|(k, v)| Some((k, v.as_mapping()?)))
+                    else {
+                        all_groups_protected = true;
+                        continue;
+                    };
+                    let inspected = inspect_provider_dialer_dependencies(
+                        &canonical_name,
+                        pmap,
+                        using_custom_binary,
+                        live_providers,
+                    );
+                    queue.extend(inspected.targets);
+                    if inspected.auto_mutable {
+                        dynamic_provider_blocked = true;
+                    }
+                    if inspected.unverified {
+                        all_groups_protected = true;
+                    }
                 }
             }
             continue;
         }
-        if let Some(proxy_map) = find_static_proxy_mapping_ci(root, &cur) {
-            match checked_yaml_dialer_proxy(proxy_map) {
-                Ok(Some(dp)) => queue.push(dp),
-                Ok(None) => {}
-                Err(_) => all_groups_protected = true,
+        let matched_proxies = find_static_proxy_mappings_exact_or_ci(root, &exact_key);
+        if !matched_proxies.is_empty() {
+            for proxy_map in matched_proxies {
+                match checked_yaml_dialer_proxy(proxy_map) {
+                    Ok(Some(dp)) => queue.push(dp),
+                    Ok(None) => {}
+                    Err(_) => all_groups_protected = true,
+                }
             }
             continue;
         }
-        if !is_direct_like_outbound(&cur) && !is_reject_outbound(&cur) {
+        if !is_direct_like_outbound(&exact_key) && !is_reject_outbound(&exact_key) {
             if let Some(providers_map) =
                 mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping)
             {
@@ -9096,9 +9186,9 @@ fn build_runtime_yaml_inner_with_nrpt(
     }
     root.insert(Value::String("listeners".into()), Value::Sequence(listeners));
 
-    if !cross_profile_proxies.is_empty() || !custom_proxies.is_empty() {
-        exclude_internal_proxies_from_include_all_groups(root);
-    }
+    // Always isolate internal proxies and enforce fail-closed empty-fallback on include-all groups
+    // regardless of whether any custom or cross-profile proxies currently exist.
+    exclude_internal_proxies_from_include_all_groups(root);
 
     let has_auto_selector_groups = root_has_auto_selector_groups(root);
     let has_proxy_providers = !all_root_provider_names(root).is_empty();
@@ -12567,6 +12657,7 @@ fn collect_reachable_custom_proxy_ids(
     root: Option<&Mapping>,
     start_targets: &[&str],
     custom_proxies: &[ProxyServerConfig],
+    using_custom_binary: bool,
 ) -> Vec<Uuid> {
     if custom_proxies.is_empty() || start_targets.is_empty() {
         return Vec::new();
@@ -12583,7 +12674,7 @@ fn collect_reachable_custom_proxy_ids(
     }
 
     let mut out: Vec<Uuid> = if let Some(root_map) = root {
-        let report = collect_reachable_proxy_groups_ci(root_map, &seeds, false, None);
+        let report = collect_reachable_proxy_groups_ci(root_map, &seeds, using_custom_binary, None);
         if report.all_custom_proxies_protected {
             custom_ids.into_iter().collect()
         } else {
@@ -12678,6 +12769,7 @@ fn collect_rule_targets<'a>(
     targets
 }
 
+#[cfg(test)]
 fn compute_system_updater_runtime_route(
     mode: MihomoMode,
     routing: &SystemUpdaterRoutingMode,
@@ -12685,6 +12777,26 @@ fn compute_system_updater_runtime_route(
     profile_yaml: Option<&str>,
     custom_rules: &[String],
     custom_proxies: &[ProxyServerConfig],
+) -> Option<SystemUpdaterRuntimeRoute> {
+    compute_system_updater_runtime_route_with_binary_kind(
+        mode,
+        routing,
+        active_profile_id,
+        profile_yaml,
+        custom_rules,
+        custom_proxies,
+        false,
+    )
+}
+
+fn compute_system_updater_runtime_route_with_binary_kind(
+    mode: MihomoMode,
+    routing: &SystemUpdaterRoutingMode,
+    active_profile_id: Option<Uuid>,
+    profile_yaml: Option<&str>,
+    custom_rules: &[String],
+    custom_proxies: &[ProxyServerConfig],
+    using_custom_binary: bool,
 ) -> Option<SystemUpdaterRuntimeRoute> {
     let mode_tag = match mode {
         MihomoMode::Rule => 0u8,
@@ -12757,6 +12869,7 @@ fn compute_system_updater_runtime_route(
                     parsed_profile_root.as_ref(),
                     &[pinned_target],
                     custom_proxies,
+                    using_custom_binary,
                 )
             } else {
                 antlane_common::parse_custom_proxy_mihomo_name(pinned_target)
@@ -12789,6 +12902,7 @@ fn compute_system_updater_runtime_route(
                 parsed_profile_root.as_ref(),
                 &start_targets,
                 custom_proxies,
+                using_custom_binary,
             )
         } else {
             Vec::new()
@@ -16706,21 +16820,28 @@ impl MihomoManager {
             .unwrap()
             .active_profile_id
             .or(cfg.active_profile_id);
-        let system_updater_runtime_route = compute_system_updater_runtime_route(
+        let using_custom_binary = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let system_updater_runtime_route = compute_system_updater_runtime_route_with_binary_kind(
             cfg.mode,
             &built.system_updater_routing,
             active_profile_id,
             profile.as_deref(),
             &cfg.custom_rules,
             &custom_proxies,
+            using_custom_binary,
         );
-        let wsl_runtime_route = compute_system_updater_runtime_route(
+        let wsl_runtime_route = compute_system_updater_runtime_route_with_binary_kind(
             cfg.mode,
             &built.wsl_routing,
             active_profile_id,
             profile.as_deref(),
             &cfg.custom_rules,
             &custom_proxies,
+            using_custom_binary,
         );
         Ok(GeneratedRuntimeYaml {
             path: final_path,
@@ -81196,7 +81317,10 @@ rules:
         let delay_a = test_controller_proxy_delay(ctrl_b, secret_b, "DIRECT", &url_a, 3000)
             .await
             .expect("delay test against local HTTP 204 mock should succeed");
-        assert!(delay_a > 0 || delay_a == 0);
+        assert!(
+            delay_a > 0,
+            "local 5ms mock HTTP 204 must report positive delay"
+        );
         let snap_url_a =
             fetch_controller_proxies_for_delay_url(ctrl_b, secret_b, MihomoMode::Rule, Some(&url_a))
                 .await
@@ -81216,7 +81340,278 @@ rules:
 
         let _ = child_b.kill();
         let _ = child_b.wait();
+
+        // Case C: Explicit `empty-fallback` pointing to an internal custom proxy must be replaced
+        // with `REJECT`, preventing isolation bypass in real Mihomo.
+        let ctrl_c = alloc_free(&used).unwrap();
+        used.insert(ctrl_c);
+        let socks_c = alloc_free(&used).unwrap();
+        used.insert(socks_c);
+        let secret_c = "p0-secret-c";
+        let built_c = build_runtime_yaml_with_custom_proxies(
+            Some(&format!(
+                "proxy-groups:\n  - name: \"BypassFallback\"\n    type: select\n    include-all: true\n    empty-fallback: \"{custom_name}\"\nrules:\n  - MATCH,BypassFallback\n"
+            )),
+            &MihomoConfig::default(),
+            false,
+            socks_c,
+            "s",
+            ctrl_c,
+            secret_c,
+            None,
+            &[],
+            std::slice::from_ref(&custom_proxy),
+        )
+        .unwrap();
+        let yaml_c_path = dir.join("case_c.yaml");
+        fs::write(&yaml_c_path, &built_c.yaml).unwrap();
+        let mut child_c = std::process::Command::new(&bin)
+            .args(["-d", dir.to_str().unwrap(), "-f", yaml_c_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut snap_c = None;
+        for _ in 0..40 {
+            if let Ok(s) =
+                fetch_controller_proxies_all_groups(ctrl_c, secret_c, MihomoMode::Rule).await
+            {
+                snap_c = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = child_c.kill();
+        let _ = child_c.wait();
+        let snap_c = snap_c.expect("real mihomo should serve /proxies for case C");
+        let bypass_fb = snap_c
+            .groups
+            .iter()
+            .find(|g| g.name == "BypassFallback")
+            .unwrap();
+        assert_eq!(
+            bypass_fb.now, "REJECT",
+            "explicit empty-fallback targeting custom proxy must be overwritten with REJECT (all={:?})",
+            bypass_fb.all
+        );
+        assert!(!bypass_fb.all.contains(&custom_name));
+
+        // Case D: Zero custom proxies and zero cross-profile proxies -> empty include-all group
+        // must STILL inject `empty-fallback: REJECT` and never revert to `COMPATIBLE`.
+        let ctrl_d = alloc_free(&used).unwrap();
+        used.insert(ctrl_d);
+        let socks_d = alloc_free(&used).unwrap();
+        used.insert(socks_d);
+        let secret_d = "p0-secret-d";
+        let built_d = build_runtime_yaml_with_custom_proxies(
+            Some(
+                "proxy-groups:\n  - name: \"ZeroNodesAll\"\n    type: select\n    include-all: true\nrules:\n  - MATCH,ZeroNodesAll\n",
+            ),
+            &MihomoConfig::default(),
+            false,
+            socks_d,
+            "s",
+            ctrl_d,
+            secret_d,
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let yaml_d_path = dir.join("case_d.yaml");
+        fs::write(&yaml_d_path, &built_d.yaml).unwrap();
+        let mut child_d = std::process::Command::new(&bin)
+            .args(["-d", dir.to_str().unwrap(), "-f", yaml_d_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut snap_d = None;
+        for _ in 0..40 {
+            if let Ok(s) =
+                fetch_controller_proxies_all_groups(ctrl_d, secret_d, MihomoMode::Rule).await
+            {
+                snap_d = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = child_d.kill();
+        let _ = child_d.wait();
+        let snap_d = snap_d.expect("real mihomo should serve /proxies for case D");
+        let zero_nodes = snap_d
+            .groups
+            .iter()
+            .find(|g| g.name == "ZeroNodesAll")
+            .unwrap();
+        assert_eq!(
+            zero_nodes.now, "REJECT",
+            "empty include-all group with zero custom proxies must stay REJECT, not COMPATIBLE (all={:?})",
+            zero_nodes.all
+        );
+
         mock_task.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reachability_and_fingerprint_track_empty_fallback_case_collision_and_custom_binary() {
+        let sub_id = Uuid::new_v4();
+        let target_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let target_name = custom_proxy_mihomo_name(target_id);
+        let make_custom = |id: Uuid, port: u16| ProxyServerConfig {
+            id,
+            name: format!("Custom-{port}"),
+            protocol: ProxyProtocol::Socks5,
+            host: "203.0.113.10".to_string(),
+            port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let proxies_base = vec![make_custom(target_id, 1080), make_custom(other_id, 2080)];
+        let proxies_target_changed =
+            vec![make_custom(target_id, 1099), make_custom(other_id, 2080)];
+
+        // 1. Explicit empty-fallback targeting custom proxy (even on include-all group in raw YAML)
+        //    must be tracked by both permission protection and route fingerprint.
+        let yaml_fb = format!(
+            r#"
+proxy-groups:
+  - name: "Updates"
+    type: select
+    include-all: true
+    empty-fallback: "{target_name}"
+rules:
+  - MATCH,Updates
+"#
+        );
+        let root_fb: Mapping = serde_yaml::from_str(&yaml_fb).unwrap();
+        let rep_fb = collect_reachable_proxy_groups_ci(&root_fb, &["Updates".into()], false, None);
+        assert!(rep_fb.protected_custom_proxy_ids.contains(&target_id));
+        assert!(!rep_fb.protected_custom_proxy_ids.contains(&other_id));
+        let pinned_updates = SystemUpdaterRoutingMode::PinnedTarget("Updates".into());
+        assert_ne!(
+            compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(&yaml_fb),
+                &[],
+                &proxies_base,
+            ),
+            compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(&yaml_fb),
+                &[],
+                &proxies_target_changed,
+            ),
+            "empty-fallback referencing custom proxy must update route fingerprint"
+        );
+
+        // 2. Case-colliding groups `updates` (DIRECT) and `Updates` (custom proxy) must resolve
+        //    exact match first instead of stopping at the first CI hit.
+        let yaml_case = format!(
+            r#"
+proxy-groups:
+  - name: "updates"
+    type: select
+    proxies: ["DIRECT"]
+  - name: "Updates"
+    type: select
+    proxies: ["{target_name}"]
+rules:
+  - MATCH,Updates
+"#
+        );
+        let root_case: Mapping = serde_yaml::from_str(&yaml_case).unwrap();
+        let rep_upper =
+            collect_reachable_proxy_groups_ci(&root_case, &["Updates".into()], false, None);
+        assert!(
+            rep_upper.protected_custom_proxy_ids.contains(&target_id),
+            "exact match for `Updates` must not be shadowed by earlier `updates`"
+        );
+        let rep_lower =
+            collect_reachable_proxy_groups_ci(&root_case, &["updates".into()], false, None);
+        assert!(
+            !rep_lower.protected_custom_proxy_ids.contains(&target_id),
+            "exact match for `updates` must stay scoped to `updates`"
+        );
+        assert_ne!(
+            compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(&yaml_case),
+                &[],
+                &proxies_base,
+            ),
+            compute_system_updater_runtime_route(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(&yaml_case),
+                &[],
+                &proxies_target_changed,
+            ),
+            "route fingerprint for `Updates` must track custom proxy even when `updates` appears first"
+        );
+
+        // 3. Custom binary mode must fail closed in route fingerprint just like permission check.
+        let yaml_bare_all = r#"
+proxy-groups:
+  - name: "Updates"
+    type: select
+    include-all-proxies: true
+rules:
+  - MATCH,Updates
+"#;
+        assert_eq!(
+            compute_system_updater_runtime_route_with_binary_kind(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(yaml_bare_all),
+                &[],
+                &proxies_base,
+                false,
+            ),
+            compute_system_updater_runtime_route_with_binary_kind(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(yaml_bare_all),
+                &[],
+                &proxies_target_changed,
+                false,
+            )
+        );
+        assert_ne!(
+            compute_system_updater_runtime_route_with_binary_kind(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(yaml_bare_all),
+                &[],
+                &proxies_base,
+                true,
+            ),
+            compute_system_updater_runtime_route_with_binary_kind(
+                MihomoMode::Rule,
+                &pinned_updates,
+                Some(sub_id),
+                Some(yaml_bare_all),
+                &[],
+                &proxies_target_changed,
+                true,
+            ),
+            "using_custom_binary=true must include custom proxies in route fingerprint for include-all-proxies groups"
+        );
     }
 }
