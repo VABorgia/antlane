@@ -10,7 +10,11 @@ import type {
   Locale,
   WindowsServiceState,
 } from "../types";
-import { formatLogRowTimestamp } from "../logTimeHelpers";
+import {
+  createLogCalendarSnapshot,
+  formatLogRowTimestamp,
+  isSameLogCalendarSnapshot,
+} from "../logTimeHelpers";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -587,18 +591,13 @@ export function SystemLogsPage({
 
   const mihomoLogLevel = status?.mihomo?.config.log_level ?? "info";
 
-  const [nowDate, setNowDate] = useState(() => new Date());
+  const [calendarSnap, setCalendarSnap] = useState(createLogCalendarSnapshot);
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      const next = new Date();
-      setNowDate((prev) =>
-        prev.getFullYear() === next.getFullYear() &&
-        prev.getMonth() === next.getMonth() &&
-        prev.getDate() === next.getDate() &&
-        prev.getTimezoneOffset() === next.getTimezoneOffset()
-          ? prev
-          : next,
+      const next = createLogCalendarSnapshot();
+      setCalendarSnap((prev) =>
+        isSameLogCalendarSnapshot(prev, next) ? prev : next,
       );
     }, 30_000);
     return () => window.clearInterval(id);
@@ -608,9 +607,13 @@ export function SystemLogsPage({
     () =>
       displayEntries.map((entry) => ({
         entry,
-        timeInfo: formatLogRowTimestamp(entry.timestampMs, locale, nowDate),
+        timeInfo: formatLogRowTimestamp(
+          entry.timestampMs,
+          locale,
+          calendarSnap.date,
+        ),
       })),
-    [displayEntries, locale, nowDate],
+    [displayEntries, locale, calendarSnap],
   );
 
   const hasDatedRows = useMemo(

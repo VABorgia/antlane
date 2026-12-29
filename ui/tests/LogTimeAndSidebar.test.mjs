@@ -26,9 +26,11 @@ before(async () => {
         export * as React from "react";
         export { renderToStaticMarkup } from "react-dom/server";
         export {
+          createLogCalendarSnapshot,
           formatLogRowTimestamp,
           hasNonTodayTimestamps,
           isSameLocalCalendarDay,
+          isSameLogCalendarSnapshot,
         } from "./src/logTimeHelpers.ts";
         export {
           SIDEBAR_COLLAPSED_STORAGE_KEY,
@@ -129,6 +131,27 @@ describe("logTimeHelpers", () => {
       const shRes = mod.formatLogRowTimestamp(ts, "en", new Date(ts));
       assert.equal(shRes.text, "04:15:00");
       assert.ok(shRes.fullTitle.includes("04:15:00"), shRes.fullTitle);
+    } finally {
+      if (originalTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = originalTz;
+      }
+    }
+  });
+
+  it("detects runtime timezone change via immutable LogCalendarSnapshot values", () => {
+    const originalTz = process.env.TZ;
+    const ts = Date.UTC(2026, 11, 29, 20, 15, 0);
+    try {
+      process.env.TZ = "UTC";
+      const snapUtc = mod.createLogCalendarSnapshot(new Date(ts));
+      const snapUtcAgain = mod.createLogCalendarSnapshot(new Date(ts + 60_000));
+      assert.equal(mod.isSameLogCalendarSnapshot(snapUtc, snapUtcAgain), true);
+
+      process.env.TZ = "Asia/Shanghai";
+      const snapShanghai = mod.createLogCalendarSnapshot(new Date(ts));
+      assert.equal(mod.isSameLogCalendarSnapshot(snapUtc, snapShanghai), false);
     } finally {
       if (originalTz === undefined) {
         delete process.env.TZ;

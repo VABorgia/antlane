@@ -19,7 +19,11 @@ import {
   resolveSelectedConnectionDetail,
   type CompactConnectionRow,
 } from "../connectionLogHelpers";
-import { formatLogRowTimestamp } from "../logTimeHelpers";
+import {
+  createLogCalendarSnapshot,
+  formatLogRowTimestamp,
+  isSameLogCalendarSnapshot,
+} from "../logTimeHelpers";
 import {
   diagnoseConnectionEvent,
   resolveVerifiedEventRule,
@@ -684,18 +688,13 @@ export function ConnectionsPage({
         })
       : undefined;
 
-  const [nowDate, setNowDate] = useState(() => new Date());
+  const [calendarSnap, setCalendarSnap] = useState(createLogCalendarSnapshot);
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      const next = new Date();
-      setNowDate((prev) =>
-        prev.getFullYear() === next.getFullYear() &&
-        prev.getMonth() === next.getMonth() &&
-        prev.getDate() === next.getDate() &&
-        prev.getTimezoneOffset() === next.getTimezoneOffset()
-          ? prev
-          : next,
+      const next = createLogCalendarSnapshot();
+      setCalendarSnap((prev) =>
+        isSameLogCalendarSnapshot(prev, next) ? prev : next,
       );
     }, 30_000);
     return () => window.clearInterval(id);
@@ -705,9 +704,13 @@ export function ConnectionsPage({
     () =>
       compactEvents.map((row) => ({
         row,
-        timeInfo: formatLogRowTimestamp(row.event.timestamp_ms, locale, nowDate),
+        timeInfo: formatLogRowTimestamp(
+          row.event.timestamp_ms,
+          locale,
+          calendarSnap.date,
+        ),
       })),
-    [compactEvents, locale, nowDate],
+    [compactEvents, locale, calendarSnap],
   );
 
   const hasDatedRows = useMemo(

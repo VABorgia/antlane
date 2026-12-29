@@ -6,6 +6,40 @@ export interface FormattedLogTimestamp {
   fullTitle: string;
 }
 
+export interface LogCalendarSnapshot {
+  date: Date;
+  year: number;
+  month: number;
+  day: number;
+  tzOffsetMin: number;
+}
+
+/**
+ * Captures both the calendar day and timezone offset as immutable primitive values
+ * so later system timezone changes do not mutate the stored comparison baseline.
+ */
+export function createLogCalendarSnapshot(now: Date = new Date()): LogCalendarSnapshot {
+  return {
+    date: now,
+    year: now.getFullYear(),
+    month: now.getMonth(),
+    day: now.getDate(),
+    tzOffsetMin: now.getTimezoneOffset(),
+  };
+}
+
+export function isSameLogCalendarSnapshot(
+  prev: LogCalendarSnapshot,
+  next: LogCalendarSnapshot,
+): boolean {
+  return (
+    prev.year === next.year &&
+    prev.month === next.month &&
+    prev.day === next.day &&
+    prev.tzOffsetMin === next.tzOffsetMin
+  );
+}
+
 const fullDateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
 function getFullDateTimeFormatter(locale: Locale): Intl.DateTimeFormat {
