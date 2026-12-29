@@ -347,6 +347,9 @@ export function RulesPage({
 }: RulesPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
+  const adminUac = adminLocked && !serviceOffline;
+  const adminActionDisabled = (extra = false) =>
+    extra || (adminUac ? relaunchingAdmin : adminUnavailable);
   const processReqSeqRef = useRef(0);
   const installedReqSeqRef = useRef(0);
   const inspectPathReqSeqRef = useRef(0);
@@ -2643,10 +2646,11 @@ export function RulesPage({
     (mainMixedEnabled ? 1 : 0) +
     (savedWslConfig.enabled ? 1 : 0) +
     customListeners.filter((c) => c.enabled).length;
+  const inboundAddUac =
+    adminUac && !inboundSaving && customListeners.length < MAX_CUSTOM_LISTENERS;
   const inboundAddDisabled =
-    adminUnavailable ||
-    inboundSaving ||
-    customListeners.length >= MAX_CUSTOM_LISTENERS;
+    customListeners.length >= MAX_CUSTOM_LISTENERS ||
+    adminActionDisabled(inboundSaving);
   const inboundAddTitle = adminLocked
     ? adminTip
     : customListeners.length >= MAX_CUSTOM_LISTENERS
@@ -2682,7 +2686,9 @@ export function RulesPage({
             <Button
               size="sm"
               variant="primary"
-              disabled={adminUnavailable || ruleSaving}
+              disabled={adminActionDisabled(ruleSaving)}
+              uacLocked={adminUac && !ruleSaving}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={() => {
                 if (ruleEditorOpen && !editingRule) {
@@ -2767,7 +2773,9 @@ export function RulesPage({
             <Button
               size="sm"
               variant="primary"
-              disabled={adminUnavailable || sysUpdaterQuickPending}
+              disabled={adminActionDisabled(sysUpdaterQuickPending)}
+              uacLocked={adminUac && !sysUpdaterQuickPending}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={() => void handleEnableSystemUpdaterQuick()}
             >
@@ -5055,6 +5063,7 @@ export function RulesPage({
                   <Button
                     variant="primary"
                     size="sm"
+                    showUacShield
                     disabled={relaunchingAdmin}
                     onClick={onRelaunchAsAdmin}
                   >
@@ -5679,7 +5688,13 @@ export function RulesPage({
             control={
               <Button
                 size="sm"
-                disabled={adminUnavailable || directBypassRestricted}
+                disabled={
+                  adminLocked
+                    ? relaunchingAdmin
+                    : adminUnavailable || directBypassRestricted
+                }
+                uacLocked={adminUac}
+                onUacElevate={onRelaunchAsAdmin}
                 title={getAdminRequiredTooltip(
                   t,
                   adminLocked || (!serviceOffline && directBypassRestricted),
@@ -5802,8 +5817,10 @@ export function RulesPage({
                         serviceOffline ||
                         !status ||
                         mihomoPending ||
-                        mainMixedToggleLocked
+                        (mainMixedToggleLocked && !(adminUac && !relaunchingAdmin))
                       }
+                      uacLocked={adminUac && mainMixedToggleLocked && Boolean(status) && !mihomoPending}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={
                         adminLocked && mainMixedToggleLocked
                           ? t("settings.mihomoMixedPortLanAdminTip")
@@ -5943,7 +5960,9 @@ export function RulesPage({
                     </Button>
                     <ToggleSwitch
                       checked={savedWslConfig.enabled}
-                      disabled={adminUnavailable || wslSaving}
+                      disabled={adminActionDisabled(wslSaving)}
+                      uacLocked={adminUac && !wslSaving}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={adminTip}
                       onChange={handleToggleWsl}
                       ariaLabel={t("rules.wslTitle")}
@@ -5978,6 +5997,8 @@ export function RulesPage({
             <Button
               size="sm"
               disabled={inboundAddDisabled}
+              uacLocked={inboundAddUac}
+              onUacElevate={onRelaunchAsAdmin}
               title={inboundAddTitle}
               onClick={handleOpenAddInbound}
             >
@@ -6015,6 +6036,8 @@ export function RulesPage({
                     size="sm"
                     variant="primary"
                     disabled={inboundAddDisabled}
+                    uacLocked={inboundAddUac}
+                    onUacElevate={onRelaunchAsAdmin}
                     title={inboundAddTitle}
                     onClick={handleOpenAddInbound}
                   >
@@ -6181,10 +6204,14 @@ export function RulesPage({
                               <CopyIcon width={15} height={15} />
                             )}
                           </button>
-                          <button
-                            type="button"
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            iconOnly
                             className="rule-icon-btn"
-                            disabled={adminUnavailable || inboundSaving || rowPending}
+                            disabled={adminActionDisabled(inboundSaving || rowPending)}
+                            uacLocked={adminUac && !inboundSaving && !rowPending}
+                            onUacElevate={onRelaunchAsAdmin}
                             title={getAdminRequiredTooltip(t, adminLocked, {
                               actionLabel: t("rules.inboundEditBtn"),
                               fallbackTitle: t("rules.inboundEditBtn"),
@@ -6193,21 +6220,27 @@ export function RulesPage({
                             onClick={() => handleOpenEditInbound(entry)}
                           >
                             <EditIcon width={15} height={15} />
-                          </button>
+                          </Button>
                           <ToggleSwitch
                             size="sm"
                             checked={entry.enabled}
-                            disabled={adminUnavailable || inboundSaving || rowPending}
+                            disabled={adminActionDisabled(inboundSaving || rowPending)}
+                            uacLocked={adminUac && !inboundSaving && !rowPending}
+                            onUacElevate={onRelaunchAsAdmin}
                             title={adminTip}
                             onChange={() => void handleToggleInbound(entry)}
                             ariaLabel={t("rules.inboundToggleAria", {
                               name: entry.name,
                             })}
                           />
-                          <button
-                            type="button"
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            iconOnly
                             className="rule-icon-btn is-danger"
-                            disabled={adminUnavailable || inboundSaving || rowPending}
+                            disabled={adminActionDisabled(inboundSaving || rowPending)}
+                            uacLocked={adminUac && !inboundSaving && !rowPending}
+                            onUacElevate={onRelaunchAsAdmin}
                             title={getAdminRequiredTooltip(t, adminLocked, {
                               actionLabel: t("rules.inboundDeleteBtn"),
                               fallbackTitle: t("rules.inboundDeleteBtn"),
@@ -6216,7 +6249,7 @@ export function RulesPage({
                             onClick={() => setDeleteInboundTarget(entry)}
                           >
                             <TrashIcon width={15} height={15} />
-                          </button>
+                          </Button>
                         </div>
                       }
                     />

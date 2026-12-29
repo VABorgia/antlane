@@ -743,6 +743,7 @@ export function TrafficStatsPage({
             <Button
               variant="primary"
               size="sm"
+              showUacShield
               disabled={relaunchingAdmin}
               onClick={onRelaunchAsAdmin}
             >
@@ -776,7 +777,9 @@ export function TrafficStatsPage({
             variant="warn"
             size="sm"
             iconOnly
-            disabled={serviceOffline || isElevated !== true}
+            disabled={serviceOffline || (adminLocked ? relaunchingAdmin : isElevated !== true)}
+            uacLocked={adminLocked && !serviceOffline}
+            onUacElevate={onRelaunchAsAdmin}
             title={getAdminRequiredTooltip(t, adminLocked, {
               actionLabel: t("traffic.clearBtnTitle"),
               fallbackTitle: t("traffic.clearBtnTitle"),
@@ -1047,14 +1050,18 @@ export function TrafficStatsPage({
                 {
                   value: "domains",
                   label: t("traffic.tabDomains"),
-                  disabled: isElevated === false,
+                  disabled: adminLocked ? relaunchingAdmin : isElevated === false,
+                  uacLocked: adminLocked,
+                  onUacElevate: onRelaunchAsAdmin,
                   title: adminTip,
                 },
                 { value: "proxies", label: t("traffic.tabProxies") },
                 {
                   value: "apps",
                   label: t("traffic.tabApps"),
-                  disabled: isElevated === false,
+                  disabled: adminLocked ? relaunchingAdmin : isElevated === false,
+                  uacLocked: adminLocked,
+                  onUacElevate: onRelaunchAsAdmin,
                   title: adminTip,
                 },
               ]}

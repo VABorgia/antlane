@@ -1,4 +1,5 @@
 import { useRef, type KeyboardEvent, type ReactNode } from "react";
+import { UacShieldIcon } from "../Icons";
 
 export interface SegmentedOption<T extends string = string> {
   value: T;
@@ -6,6 +7,8 @@ export interface SegmentedOption<T extends string = string> {
   title?: string;
   ariaLabel?: string;
   disabled?: boolean;
+  uacLocked?: boolean;
+  onUacElevate?: () => void;
 }
 
 export interface SegmentedControlProps<T extends string = string> {
@@ -15,6 +18,8 @@ export interface SegmentedControlProps<T extends string = string> {
   tone?: "accent" | "surface";
   size?: "default" | "sm" | "xs";
   disabled?: boolean;
+  uacLocked?: boolean;
+  onUacElevate?: () => void;
   ariaLabel?: string;
   title?: string;
   role?: "group" | "radiogroup";
@@ -85,6 +90,8 @@ export function SegmentedControl<T extends string = string>({
   tone = "accent",
   size = "default",
   disabled = false,
+  uacLocked = false,
+  onUacElevate,
   ariaLabel,
   title,
   role = "group",
@@ -93,6 +100,7 @@ export function SegmentedControl<T extends string = string>({
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   buttonRefs.current.length = options.length;
 
+  const groupUac = Boolean(uacLocked && !disabled);
   const isRadioGroup = role === "radiogroup";
   const radioTabStopIndex = isRadioGroup
     ? resolveRadioGroupTabStopIndex(options, value, disabled)
@@ -103,6 +111,20 @@ export function SegmentedControl<T extends string = string>({
     ev: KeyboardEvent<HTMLButtonElement>,
   ) => {
     if (!isRadioGroup || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    if (groupUac) {
+      if (
+        ev.key === "ArrowRight" ||
+        ev.key === "ArrowDown" ||
+        ev.key === "ArrowLeft" ||
+        ev.key === "ArrowUp" ||
+        ev.key === "Home" ||
+        ev.key === "End"
+      ) {
+        ev.preventDefault();
+        onUacElevate?.();
+      }
+      return;
+    }
     const targetIndex = resolveRadioGroupKeyTargetIndex(
       options,
       index,
@@ -111,8 +133,12 @@ export function SegmentedControl<T extends string = string>({
     );
     if (targetIndex === null) return;
     ev.preventDefault();
-    buttonRefs.current[targetIndex]?.focus();
     const targetOpt = options[targetIndex];
+    if (targetOpt?.uacLocked && !targetOpt.disabled) {
+      (targetOpt.onUacElevate ?? onUacElevate)?.();
+      return;
+    }
+    buttonRefs.current[targetIndex]?.focus();
     if (targetOpt && targetOpt.value !== value) {
       onChange(targetOpt.value);
     }
@@ -122,16 +148,18 @@ export function SegmentedControl<T extends string = string>({
     "seg-control",
     tone === "surface" ? "is-surface" : "",
     size === "sm" ? "is-sm" : size === "xs" ? "is-xs" : "",
+    groupUac ? "is-uac-locked" : "",
     className,
   ]
     .filter(Boolean)
     .join(" ");
 
-  return (
+  const groupEl = (
     <div className={classes} role={role} aria-label={ariaLabel}>
       {options.map((opt, index) => {
         const isActive = opt.value === value;
         const optDisabled = disabled || opt.disabled;
+        const optUac = !groupUac && Boolean(opt.uacLocked && !optDisabled);
         return (
           <button
             key={opt.value}
@@ -143,21 +171,60 @@ export function SegmentedControl<T extends string = string>({
             tabIndex={
               isRadioGroup ? (index === radioTabStopIndex ? 0 : -1) : undefined
             }
-            className={`seg-btn ${isActive ? "active" : ""}`}
+            data-uac-locked={groupUac || optUac ? "true" : undefined}
+            className={`seg-btn ${isActive ? "active" : ""}${
+              optUac ? " is-uac-locked" : ""
+            }`}
             aria-label={opt.ariaLabel}
             aria-pressed={role === "group" ? isActive : undefined}
             aria-checked={isRadioGroup ? isActive : undefined}
             disabled={optDisabled}
             title={opt.title ?? title}
-            onClick={() => onChange(opt.value)}
+            onClick={() => {
+              if (groupUac) {
+                onUacElevate?.();
+                return;
+              }
+              if (optUac) {
+                (opt.onUacElevate ?? onUacElevate)?.();
+                return;
+              }
+              onChange(opt.value);
+            }}
             onKeyDown={
               isRadioGroup ? (ev) => handleRadioKeyDown(index, ev) : undefined
             }
           >
+            {optUac && (
+              <UacShieldIcon
+                width={12}
+                height={12}
+                className="uac-shield-inline"
+              />
+            )}
             {opt.label}
           </button>
         );
       })}
     </div>
+  );
+
+  if (!groupUac) return groupEl;
+
+  return (
+    <span className="uac-control-wrap is-uac-locked">
+      <span
+        className="uac-control-badge"
+        aria-hidden="true"
+        title={title}
+        onClick={(e) => {
+          e.stopPropagation();
+          onUacElevate?.();
+        }}
+      >
+        <UacShieldIcon width={13} height={13} />
+      </span>
+      {groupEl}
+    </span>
   );
 }

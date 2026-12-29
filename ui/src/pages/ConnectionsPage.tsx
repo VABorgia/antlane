@@ -20,6 +20,10 @@ import {
   type CompactConnectionRow,
 } from "../connectionLogHelpers";
 import {
+  formatLogRowTimestamp,
+  hasNonTodayTimestamps,
+} from "../logTimeHelpers";
+import {
   diagnoseConnectionEvent,
   resolveVerifiedEventRule,
   type ConnectionQuickAction,
@@ -198,15 +202,6 @@ const DECISION_ACRONYMS = new Set([
   "HTTPS",
   "SOCKS5",
 ]);
-
-function formatLogTime(timestampMs: number, locale: Locale): string {
-  return new Date(timestampMs).toLocaleTimeString(locale, {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
-}
 
 function formatFallbackDecision(raw: string): string {
   const words = raw
@@ -692,6 +687,31 @@ export function ConnectionsPage({
         })
       : undefined;
 
+  const [nowDate, setNowDate] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const next = new Date();
+      setNowDate((prev) =>
+        prev.getFullYear() === next.getFullYear() &&
+        prev.getMonth() === next.getMonth() &&
+        prev.getDate() === next.getDate()
+          ? prev
+          : next,
+      );
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const hasDatedRows = useMemo(
+    () =>
+      hasNonTodayTimestamps(
+        compactEvents.map((row) => row.event.timestamp_ms),
+        nowDate,
+      ),
+    [compactEvents, nowDate],
+  );
+
   return (
     <>
       <PageHeader
@@ -775,6 +795,7 @@ export function ConnectionsPage({
             <Button
               variant="primary"
               size="sm"
+              showUacShield
               disabled={relaunchingAdmin}
               onClick={onRelaunchAsAdmin}
             >
@@ -848,7 +869,11 @@ export function ConnectionsPage({
             }
           />
         ) : (
-          <div className="conn-log-list" role="list" ref={setListEl}>
+          <div
+            className={`conn-log-list${hasDatedRows ? " has-dated-rows" : ""}`}
+            role="list"
+            ref={setListEl}
+          >
             {compactEvents.map((row) => {
               const ev = row.event;
               const isMixedEvent = ev.process_name === TRAFFIC_MIXED_PORT_KEY;
@@ -913,6 +938,11 @@ export function ConnectionsPage({
                   ? `${ev.root_process_name} · ${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`
                   : `${ev.process_name} (PID ${ev.pid})\n${ev.process_path}`;
               const lane = decision.filterGroup ?? "neutral";
+              const timeInfo = formatLogRowTimestamp(
+                ev.timestamp_ms,
+                locale,
+                nowDate,
+              );
               const metaDisplay = resolveConnectionLogMetaDisplay(ev);
 
               return (
@@ -933,8 +963,8 @@ export function ConnectionsPage({
                     setSelectedLogRow(row);
                   }}
                 >
-                  <span className="conn-log-time mono">
-                    {formatLogTime(ev.timestamp_ms, locale)}
+                  <span className="conn-log-time mono" title={timeInfo.fullTitle || undefined}>
+                    {timeInfo.text}
                   </span>
                   <span
                     className={`conn-proto mono${protoDisplay.toneClass ? ` ${protoDisplay.toneClass}` : ""}`}

@@ -497,3 +497,46 @@ export function SlidersIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+/** Windows UAC-style 4-quadrant shield icon indicating Administrator elevation. */
+export function UacShieldIcon({
+  width = 13,
+  height = 13,
+  className = "",
+  ...rest
+}: IconProps) {
+  const classes = ["uac-shield-icon", className].filter(Boolean).join(" ");
+  return (
+    <svg
+      width={width}
+      height={height}
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      className={classes}
+      {...rest}
+    >
+      <path d="M8 1.5L2.5 3.6V7.7C2.5 8.15 2.54 8.59 2.61 9H8V1.5Z" className="uac-q-primary" />
+      <path d="M8 1.5V9H13.39C13.46 8.59 13.5 8.15 13.5 7.7V3.6L8 1.5Z" className="uac-q-accent" />
+      <path d="M8 9H2.61C3.28 11.79 5.34 13.73 8 14.5V9Z" className="uac-q-accent" />
+      <path d="M8 9V14.5C10.66 13.73 12.72 11.79 13.39 9H8Z" className="uac-q-primary" />
+      <path
+        d="M8 1.5L2.5 3.6V7.7C2.5 11.15 4.86 13.55 8 14.5C11.14 13.55 13.5 11.15 13.5 7.7V3.6L8 1.5Z"
+        stroke="currentColor"
+        strokeOpacity="0.28"
+        strokeWidth="0.9"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+/** Fluent-style panel icon for collapsing/expanding the left sidebar. */
+export function PanelLeftIcon({ width = 15, height = 15, ...rest }: IconProps) {
+  return (
+    <IconBase width={width} height={height} {...rest}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <line x1="9" y1="4" x2="9" y2="20" />
+    </IconBase>
+  );
+}

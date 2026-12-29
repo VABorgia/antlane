@@ -2651,6 +2651,16 @@ select option {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   flex-shrink: 0;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.conn-log-list.has-dated-rows .conn-log-row {
+  grid-template-columns: 98px 34px minmax(120px, 196px) 12px minmax(0, 1fr) auto;
+}
+
+.conn-log-list.has-dated-rows .conn-log-time {
+  min-width: 98px;
 }
 
 .conn-proto {
@@ -5190,6 +5200,12 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   flex-shrink: 0;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.syslog-viewport.has-dated-rows .syslog-time {
+  min-width: 98px;
 }
 
 .syslog-source {
@@ -7998,11 +8014,177 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
     animation: none !important;
   }
 
+  .sidebar,
+  .titlebar-sidebar-toggle,
   .sidebar-priv-mode,
   .sidebar-priv-action {
     transition: none !important;
     transform: none !important;
   }
+}
+
+/* Titlebar sidebar toggle & collapsible icon-rail sidebar */
+.titlebar-sidebar-toggle {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.titlebar-sidebar-toggle:hover {
+  background: var(--nav-hover-bg);
+  color: var(--text);
+}
+
+.titlebar-sidebar-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+html[data-mica="on"] .titlebar-sidebar-toggle:hover {
+  background: rgba(54, 58, 56, 0.55);
+}
+
+html[data-theme="light"][data-mica="on"] .titlebar-sidebar-toggle:hover {
+  background: rgba(15, 23, 19, 0.05);
+}
+
+.sidebar {
+  transition: width 0.16s ease, padding 0.16s ease;
+}
+
+.sidebar.is-collapsed {
+  width: 58px;
+  padding: 4px 8px 12px;
+}
+
+.sidebar.is-collapsed .nav-section-label {
+  height: 1px;
+  padding: 0;
+  margin: 4px 8px 8px;
+  font-size: 0;
+  line-height: 0;
+  overflow: hidden;
+  background: var(--divider);
+}
+
+.sidebar.is-collapsed .nav-item {
+  width: 40px;
+  height: 36px;
+  margin: 0 auto;
+  padding: 0;
+  justify-content: center;
+  position: relative;
+}
+
+.sidebar.is-collapsed .nav-item-label,
+.sidebar.is-collapsed .nav-count,
+.sidebar.is-collapsed .sidebar-protect-label,
+.sidebar.is-collapsed .sidebar-priv-text,
+.sidebar.is-collapsed .sidebar-priv-switch {
+  display: none;
+}
+
+.sidebar.is-collapsed .nav-status-dot,
+.sidebar.is-collapsed .nav-update-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  margin-left: 0;
+}
+
+.sidebar.is-collapsed .sidebar-protect-status,
+.sidebar.is-collapsed .sidebar-priv-trigger {
+  width: 40px;
+  height: 34px;
+  margin: 0 auto;
+  padding: 0;
+  justify-content: center;
+  border-radius: 6px;
+}
+
+/* Windows UAC-style shield icons & click-to-elevate wrappers */
+.uac-shield-icon {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.uac-q-primary {
+  fill: #2f7ed8;
+}
+
+.uac-q-accent {
+  fill: #eab308;
+}
+
+[data-theme="light"] .uac-q-primary {
+  fill: #1d64b8;
+}
+
+[data-theme="light"] .uac-q-accent {
+  fill: #d99b00;
+}
+
+.uac-shield-inline {
+  margin-right: 1px;
+}
+
+.btn.is-icon.is-uac-locked {
+  position: relative;
+}
+
+.uac-shield-corner {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  pointer-events: none;
+  filter: drop-shadow(0 0 1.5px var(--card-bg));
+}
+
+.uac-control-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
+}
+
+.uac-control-wrap.is-full {
+  width: 100%;
+}
+
+.uac-control-wrap.is-full .cselect-trigger {
+  flex: 1;
+  min-width: 0;
+}
+
+.uac-control-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  line-height: 1;
+  border-radius: 4px;
+}
+
+.switch.is-uac-locked,
+.cselect-trigger.is-uac-locked,
+.seg-control.is-uac-locked .seg-btn,
+.seg-btn.is-uac-locked {
+  cursor: pointer;
 }
 
 /* Lane hover card: rule details for the hovered app, anchored beside its node. */

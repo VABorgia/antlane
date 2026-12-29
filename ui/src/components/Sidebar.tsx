@@ -117,6 +117,7 @@ export function resolveSidebarAutomationState(
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
+  collapsed?: boolean;
   protectState: ProtectState;
   automationState?: SidebarAutomationState;
   isElevated?: boolean | null;
@@ -139,6 +140,7 @@ interface SidebarProps {
 export function Sidebar({
   page,
   onSelectPage,
+  collapsed = false,
   protectState,
   automationState = "off",
   isElevated,
@@ -183,15 +185,33 @@ export function Sidebar({
   const privTooltip = isElevated
     ? t("sidebar.privTooltipAdmin")
     : t("sidebar.privTooltipStandard");
+  const navTip = (label: string, count?: string | number | null) => {
+    if (!collapsed) return undefined;
+    return count !== undefined && count !== null && count !== ""
+      ? `${label} (${count})`
+      : label;
+  };
+  const proxiesCountValue =
+    !proxiesCountLoading || mihomoProxiesSnap !== null
+      ? mihomoProxiesSnap
+        ? countRealMihomoNodes(mihomoProxiesSnap)
+        : proxiesCount
+      : null;
+  const routingCountValue =
+    routingRulesCount !== null || customRulesCount > 0
+      ? formatNavCount(routingRulesCount ?? customRulesCount)
+      : null;
 
   return (
-    <aside className="sidebar">
+    <aside className={`sidebar${collapsed ? " is-collapsed" : ""}`}>
       <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
         <div>
           <div className="nav-list">
             <button
               type="button"
               className={`nav-item ${page === "dashboard" ? "active" : ""}`}
+              title={navTip(t("sidebar.navDashboard"))}
+              aria-label={collapsed ? t("sidebar.navDashboard") : undefined}
               onClick={() => onSelectPage("dashboard")}
             >
               <span className="nav-item-icon">
@@ -208,23 +228,27 @@ export function Sidebar({
             <button
               type="button"
               className={`nav-item ${page === "proxies" ? "active" : ""}`}
+              title={navTip(t("sidebar.navProxies"), proxiesCountValue)}
+              aria-label={
+                collapsed ? navTip(t("sidebar.navProxies"), proxiesCountValue) : undefined
+              }
               onClick={() => onSelectPage("proxies")}
             >
               <span className="nav-item-icon">
                 <ServerIcon />
               </span>
               <span className="nav-item-label">{t("sidebar.navProxies")}</span>
-              {(!proxiesCountLoading || mihomoProxiesSnap !== null) && (
-                <span className="nav-count">
-                  {mihomoProxiesSnap
-                    ? countRealMihomoNodes(mihomoProxiesSnap)
-                    : proxiesCount}
-                </span>
+              {proxiesCountValue !== null && (
+                <span className="nav-count">{proxiesCountValue}</span>
               )}
             </button>
             <button
               type="button"
               className={`nav-item ${page === "rules" ? "active" : ""}`}
+              title={navTip(t("sidebar.navRules"), rulesCount)}
+              aria-label={
+                collapsed ? navTip(t("sidebar.navRules"), rulesCount) : undefined
+              }
               onClick={() => onSelectPage("rules")}
             >
               <span className="nav-item-icon">
@@ -236,21 +260,27 @@ export function Sidebar({
             <button
               type="button"
               className={`nav-item ${page === "routing" ? "active" : ""}`}
+              title={navTip(t("sidebar.navRouting"), routingCountValue)}
+              aria-label={
+                collapsed ? navTip(t("sidebar.navRouting"), routingCountValue) : undefined
+              }
               onClick={() => onSelectPage("routing")}
             >
               <span className="nav-item-icon">
                 <RouteIcon />
               </span>
               <span className="nav-item-label">{t("sidebar.navRouting")}</span>
-              {(routingRulesCount !== null || customRulesCount > 0) && (
-                <span className="nav-count">
-                  {formatNavCount(routingRulesCount ?? customRulesCount)}
-                </span>
+              {routingCountValue !== null && (
+                <span className="nav-count">{routingCountValue}</span>
               )}
             </button>
             <button
               type="button"
               className={`nav-item ${page === "profiles" ? "active" : ""}`}
+              title={navTip(t("sidebar.navProfiles"), profilesCount)}
+              aria-label={
+                collapsed ? navTip(t("sidebar.navProfiles"), profilesCount) : undefined
+              }
               onClick={() => onSelectPage("profiles")}
             >
               <span className="nav-item-icon">
@@ -262,6 +292,10 @@ export function Sidebar({
             <button
               type="button"
               className={`nav-item ${page === "presets" ? "active" : ""}`}
+              title={navTip(t("sidebar.navPresets"), presetsCount)}
+              aria-label={
+                collapsed ? navTip(t("sidebar.navPresets"), presetsCount) : undefined
+              }
               onClick={() => onSelectPage("presets")}
             >
               <span className="nav-item-icon">
@@ -274,11 +308,19 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "automation" ? "active" : ""}`}
               onClick={() => onSelectPage("automation")}
-              title={automationTooltip}
+              title={
+                automationTooltip
+                  ? collapsed
+                    ? `${t("sidebar.navAutomation")} - ${automationTooltip}`
+                    : automationTooltip
+                  : navTip(t("sidebar.navAutomation"))
+              }
               aria-label={
                 automationTooltip
                   ? `${t("sidebar.navAutomation")} - ${automationTooltip}`
-                  : undefined
+                  : collapsed
+                    ? t("sidebar.navAutomation")
+                    : undefined
               }
             >
               <span className="nav-item-icon">
@@ -303,6 +345,8 @@ export function Sidebar({
             <button
               type="button"
               className={`nav-item ${page === "connections" ? "active" : ""}`}
+              title={navTip(t("sidebar.navConnections"))}
+              aria-label={collapsed ? t("sidebar.navConnections") : undefined}
               onClick={() => onSelectPage("connections")}
             >
               <span className="nav-item-icon">
@@ -313,6 +357,8 @@ export function Sidebar({
             <button
               type="button"
               className={`nav-item ${page === "traffic" ? "active" : ""}`}
+              title={navTip(t("sidebar.navTraffic"))}
+              aria-label={collapsed ? t("sidebar.navTraffic") : undefined}
               onClick={() => onSelectPage("traffic")}
             >
               <span className="nav-item-icon">
@@ -323,6 +369,8 @@ export function Sidebar({
             <button
               type="button"
               className={`nav-item ${page === "logs" ? "active" : ""}`}
+              title={navTip(t("sidebar.navSystemLogs"))}
+              aria-label={collapsed ? t("sidebar.navSystemLogs") : undefined}
               onClick={() => onSelectPage("logs")}
             >
               <span className="nav-item-icon">
@@ -339,6 +387,8 @@ export function Sidebar({
             <button
               type="button"
               className={`nav-item ${page === "settings" ? "active" : ""}`}
+              title={navTip(t("sidebar.navSettings"))}
+              aria-label={collapsed ? t("sidebar.navSettings") : undefined}
               onClick={() => onSelectPage("settings")}
             >
               <span className="nav-item-icon">

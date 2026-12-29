@@ -11,6 +11,10 @@ import type {
   WindowsServiceState,
 } from "../types";
 import {
+  formatLogRowTimestamp,
+  hasNonTodayTimestamps,
+} from "../logTimeHelpers";
+import {
   AlertIcon,
   CheckCircleIcon,
   CopyIcon,
@@ -599,6 +603,31 @@ export function SystemLogsPage({
 
   const mihomoLogLevel = status?.mihomo?.config.log_level ?? "info";
 
+  const [nowDate, setNowDate] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const next = new Date();
+      setNowDate((prev) =>
+        prev.getFullYear() === next.getFullYear() &&
+        prev.getMonth() === next.getMonth() &&
+        prev.getDate() === next.getDate()
+          ? prev
+          : next,
+      );
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const hasDatedRows = useMemo(
+    () =>
+      hasNonTodayTimestamps(
+        displayEntries.map((entry) => entry.timestampMs),
+        nowDate,
+      ),
+    [displayEntries, nowDate],
+  );
+
   return (
     <>
       <PageHeader
@@ -704,6 +733,7 @@ export function SystemLogsPage({
             <Button
               variant="primary"
               size="sm"
+              showUacShield
               disabled={relaunchingAdmin}
               onClick={onRelaunchAsAdmin}
             >
@@ -783,7 +813,7 @@ export function SystemLogsPage({
 
       <div className="syslog-card">
         <div
-          className="syslog-viewport"
+          className={`syslog-viewport${hasDatedRows ? " has-dated-rows" : ""}`}
           ref={setViewportEl}
           onScroll={handleScrollViewport}
           role="log"
@@ -800,10 +830,19 @@ export function SystemLogsPage({
               }
             />
           ) : (
-            displayEntries.map((entry) => (
+            displayEntries.map((entry) => {
+              const timeInfo = formatLogRowTimestamp(
+                entry.timestampMs,
+                locale,
+                nowDate,
+              );
+              return (
               <div key={entry.key} className={`syslog-row is-level-${entry.level}`}>
-                <span className="syslog-time mono">
-                  {entry.timeDisplay || "--:--:--"}
+                <span
+                  className="syslog-time mono"
+                  title={timeInfo.fullTitle || undefined}
+                >
+                  {timeInfo.text || "--:--:--"}
                 </span>
                 {activeSubTab === "antlane" && (
                   <span
@@ -821,7 +860,8 @@ export function SystemLogsPage({
                 </span>
                 <span className="syslog-msg mono">{entry.message}</span>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

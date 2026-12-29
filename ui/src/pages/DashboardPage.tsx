@@ -1492,6 +1492,7 @@ export function DashboardPage({
                 {onRelaunchAsAdmin && (
                   <Button
                     size="sm"
+                    showUacShield
                     disabled={relaunchingAdmin}
                     onClick={onRelaunchAsAdmin}
                     className="lane-empty-card-action"
@@ -1733,8 +1734,13 @@ export function DashboardPage({
                   size="sm"
                   checked={mixedEnabled}
                   disabled={
-                    serviceOffline || !mihomoCfg || mihomoPending || mixedToggleLocked
+                    serviceOffline ||
+                    !mihomoCfg ||
+                    mihomoPending ||
+                    (mixedToggleLocked && !(adminLocked && !relaunchingAdmin && Boolean(onRelaunchAsAdmin)))
                   }
+                  uacLocked={adminLocked && mixedToggleLocked && !serviceOffline && Boolean(mihomoCfg) && !mihomoPending && Boolean(onRelaunchAsAdmin)}
+                  onUacElevate={onRelaunchAsAdmin}
                   onChange={(next) => onSaveMihomoPatch({ mixed_port_enabled: next })}
                   ariaLabel={t("settings.mihomoMixedAria")}
                   title={

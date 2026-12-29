@@ -1283,7 +1283,9 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       }),
     );
 
-    assert.ok(stdHtml.includes("普通用户模式权限说明"));
+    assert.ok(!stdHtml.includes("普通用户模式权限说明"));
+    assert.ok(stdHtml.includes('data-uac-locked="true"'));
+    assert.ok(stdHtml.includes("uac-shield-icon"));
     assert.ok(stdHtml.includes("订阅缺失"));
     assert.ok(stdHtml.includes("默认: 代理"));
     assert.ok(stdHtml.includes("默认: 阻止"));
@@ -1527,7 +1529,14 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!rulesHtml.includes("direct-bypass-panel"));
     const configBtn =
       rulesHtml.match(/<button[^>]*>[\s\S]*?配置[\s\S]*?<\/button>/)?.[0] ?? "";
-    assert.ok(configBtn.includes("disabled"), `expected disabled config button: ${configBtn}`);
+    assert.ok(
+      configBtn.includes('data-uac-locked="true"'),
+      `expected UAC-locked config button: ${configBtn}`,
+    );
+    assert.ok(
+      configBtn.includes("uac-shield-icon"),
+      `expected UAC shield icon on config button: ${configBtn}`,
+    );
 
     const inboundsHtml = renderToStaticMarkup(
       React.createElement(mod.RulesPage, {
@@ -1647,8 +1656,15 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(trafficHtml.includes(">规则<"));
     assert.ok(trafficHtml.includes(">代理<"));
     const appsBtn =
-      trafficHtml.match(/<button[^>]*>应用<\/button>/)?.[0] ?? "";
-    assert.ok(appsBtn.includes("disabled"), `expected disabled Apps tab button: ${appsBtn}`);
+      trafficHtml.match(/<button[^>]*>[\s\S]*?应用<\/button>/)?.[0] ?? "";
+    assert.ok(
+      appsBtn.includes('data-uac-locked="true"'),
+      `expected UAC-locked Apps tab button: ${appsBtn}`,
+    );
+    assert.ok(
+      appsBtn.includes("uac-shield-icon"),
+      `expected UAC shield icon on Apps tab button: ${appsBtn}`,
+    );
     assert.ok(appsBtn.includes(mod.translate("zh-CN", "common.adminRequiredTip")));
   });
 

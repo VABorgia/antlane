@@ -30,7 +30,9 @@ before(async () => {
           getAdminRequiredTooltip,
         } from "./src/adminTooltip.ts";
         export { translate } from "./src/i18n.ts";
-        export { CustomSelect } from "./src/components/Controls.tsx";
+        export { CustomSelect, ToggleSwitch } from "./src/components/Controls.tsx";
+        export { Button } from "./src/components/ui/Button.tsx";
+        export { SegmentedControl } from "./src/components/ui/SegmentedControl.tsx";
       `,
       resolveDir: uiRoot,
       loader: "ts",
@@ -129,5 +131,127 @@ describe("CustomSelect title prop", () => {
 
     assert.match(html, /<button\b[^>]*disabled=""/);
     assert.match(html, /title="Requires Administrator privileges\."/);
+  });
+});
+
+describe("UAC shield click-to-elevate controls", () => {
+  it("renders inline and corner UAC shields on Button without disabling when uacLocked", () => {
+    const inlineHtml = renderToStaticMarkup(
+      React.createElement(
+        mod.Button,
+        {
+          variant: "primary",
+          uacLocked: true,
+          onUacElevate: () => {},
+          title: "Elevate",
+        },
+        "Save",
+      ),
+    );
+    assert.match(inlineHtml, /data-uac-locked="true"/);
+    assert.match(inlineHtml, /uac-shield-icon/);
+    assert.match(inlineHtml, /uac-shield-inline/);
+    assert.doesNotMatch(inlineHtml, /\bdisabled=""/);
+
+    const iconHtml = renderToStaticMarkup(
+      React.createElement(
+        mod.Button,
+        {
+          variant: "ghost",
+          iconOnly: true,
+          uacLocked: true,
+          onUacElevate: () => {},
+          "aria-label": "Edit",
+        },
+        "E",
+      ),
+    );
+    assert.match(iconHtml, /data-uac-locked="true"/);
+    assert.match(iconHtml, /uac-shield-corner/);
+    assert.match(iconHtml, /uac-shield-icon/);
+    assert.doesNotMatch(iconHtml, /\bdisabled=""/);
+
+    const explicitHtml = renderToStaticMarkup(
+      React.createElement(
+        mod.Button,
+        {
+          variant: "primary",
+          showUacShield: true,
+        },
+        "Relaunch as Administrator",
+      ),
+    );
+    assert.match(explicitHtml, /uac-shield-icon/);
+    assert.match(explicitHtml, /uac-shield-inline/);
+  });
+
+  it("renders UAC shield badge alongside enabled ToggleSwitch when uacLocked", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.ToggleSwitch, {
+        checked: false,
+        onChange: () => {},
+        uacLocked: true,
+        onUacElevate: () => {},
+        ariaLabel: "Engine",
+      }),
+    );
+    assert.match(html, /uac-control-wrap is-uac-locked/);
+    assert.match(html, /uac-shield-icon/);
+    assert.match(html, /data-uac-locked="true"/);
+    assert.doesNotMatch(html, /\bdisabled=""/);
+  });
+
+  it("renders UAC shield badge alongside enabled CustomSelect when uacLocked", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.CustomSelect, {
+        value: "info",
+        options: [{ value: "info", label: "Info" }],
+        onChange: () => {},
+        uacLocked: true,
+        onUacElevate: () => {},
+        ariaLabel: "Log level",
+      }),
+    );
+    assert.match(html, /uac-control-wrap is-uac-locked/);
+    assert.match(html, /uac-shield-icon/);
+    assert.match(html, /data-uac-locked="true"/);
+    assert.doesNotMatch(html, /\bdisabled=""/);
+  });
+
+  it("renders UAC shields for group and per-option SegmentedControl locks", () => {
+    const groupHtml = renderToStaticMarkup(
+      React.createElement(mod.SegmentedControl, {
+        value: "off",
+        options: [
+          { value: "off", label: "Off" },
+          { value: "system_transparent", label: "System" },
+        ],
+        onChange: () => {},
+        uacLocked: true,
+        onUacElevate: () => {},
+        ariaLabel: "DNS Scope",
+      }),
+    );
+    assert.match(groupHtml, /uac-control-wrap is-uac-locked/);
+    assert.match(groupHtml, /uac-shield-icon/);
+    assert.match(groupHtml, /data-uac-locked="true"/);
+    assert.doesNotMatch(groupHtml, /\bdisabled=""/);
+
+    const optHtml = renderToStaticMarkup(
+      React.createElement(mod.SegmentedControl, {
+        value: "rules",
+        options: [
+          { value: "rules", label: "Rules" },
+          { value: "apps", label: "Apps", uacLocked: true },
+        ],
+        onChange: () => {},
+        ariaLabel: "Breakdown",
+      }),
+    );
+    assert.doesNotMatch(optHtml, /uac-control-wrap/);
+    const appsBtn = optHtml.match(/<button[^>]*>[\s\S]*?Apps<\/button>/)?.[0] ?? "";
+    assert.match(appsBtn, /data-uac-locked="true"/);
+    assert.match(appsBtn, /uac-shield-icon/);
+    assert.doesNotMatch(appsBtn, /\bdisabled=""/);
   });
 });

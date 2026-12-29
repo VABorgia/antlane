@@ -371,6 +371,10 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
+  const adminControlDisabled = adminLocked
+    ? userUnavailable || relaunchingAdmin
+    : controlUnavailable;
+  const uacLock = adminLocked && !userUnavailable;
   const [highlightedTarget, setHighlightedTarget] =
     useState<SettingsFocusTarget | null>(null);
   const scrollRafRef = useRef<number | null>(null);
@@ -987,28 +991,6 @@ export function SettingsPage({
     <>
       <PageHeader title={t("settings.title")} />
 
-      {!serviceOffline && isElevated === false && (
-        <Banner
-          tone="info"
-          compact
-          icon={<ShieldIcon />}
-          title={t("banner.adminSettingsTitle")}
-          description={t("banner.adminSettingsDesc")}
-          actions={
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={relaunchingAdmin}
-              onClick={onRelaunchAsAdmin}
-            >
-              {relaunchingAdmin
-                ? t("banner.relaunchingAdminBtn")
-                : t("banner.relaunchAdminBtn")}
-            </Button>
-          }
-        />
-      )}
-
       <SettingGroup title={t("settings.appearance")}>
         {isElevated !== null && (
           <SettingRow
@@ -1042,6 +1024,7 @@ export function SettingsPage({
                 <Button
                   variant="primary"
                   size="sm"
+                  showUacShield
                   disabled={relaunchingAdmin}
                   onClick={onRelaunchAsAdmin}
                 >
@@ -1201,7 +1184,9 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.config.engine_enabled)}
-              disabled={controlUnavailable || !status}
+              disabled={adminControlDisabled || !status}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onChange={() => void onToggleEngine()}
               ariaLabel={t("settings.masterSwitchAria")}
@@ -1218,7 +1203,9 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.config.block_ipv6_on_proxy)}
-              disabled={controlUnavailable || !status || ipv6Pending}
+              disabled={adminControlDisabled || !status || ipv6Pending}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onChange={(next) => {
                 if (ipv6Pending) return;
@@ -1361,7 +1348,9 @@ export function SettingsPage({
                 control={
                   <ToggleSwitch
                     checked={curUpdater.enabled}
-                    disabled={controlUnavailable || !status || systemUpdaterPending}
+                    disabled={adminControlDisabled || !status || systemUpdaterPending}
+                    uacLocked={uacLock}
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onChange={(next) => saveSystemUpdater({ enabled: next })}
                     ariaLabel={t("settings.sysUpdaterAria")}
@@ -1378,7 +1367,9 @@ export function SettingsPage({
                     control={
                       <CustomSelect
                         value={savedTarget}
-                        disabled={controlUnavailable || !status || systemUpdaterPending}
+                        disabled={adminControlDisabled || !status || systemUpdaterPending}
+                        uacLocked={uacLock}
+                        onUacElevate={onRelaunchAsAdmin}
                         title={adminTip}
                         onChange={(next) =>
                           saveSystemUpdater({ target_override: next || null })
@@ -1405,7 +1396,9 @@ export function SettingsPage({
                     control={
                       <ToggleSwitch
                         checked={curUpdater.bypass_microsoft_update}
-                        disabled={controlUnavailable || !status || systemUpdaterPending}
+                        disabled={adminControlDisabled || !status || systemUpdaterPending}
+                        uacLocked={uacLock}
+                        onUacElevate={onRelaunchAsAdmin}
                         title={adminTip}
                         onChange={(next) =>
                           saveSystemUpdater({ bypass_microsoft_update: next })
@@ -1606,7 +1599,9 @@ export function SettingsPage({
               )}
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.enabled)}
-                disabled={controlUnavailable || !status || mihomoPending}
+                disabled={adminControlDisabled || !status || mihomoPending}
+                uacLocked={uacLock}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onChange={(next) => void onSaveMihomoPatch({ enabled: next })}
                 ariaLabel={t("settings.mihomoEnableAria")}
@@ -1743,7 +1738,9 @@ export function SettingsPage({
                 <Button
                   variant={activeCoreMissing ? "primary" : "default"}
                   size="sm"
-                  disabled={controlUnavailable || mihomoPending || updateRunning}
+                  disabled={adminControlDisabled || mihomoPending || updateRunning}
+                  uacLocked={uacLock}
+                  onUacElevate={onRelaunchAsAdmin}
                   title={adminTip}
                   onClick={() => void handleRepairBundledMihomo()}
                 >
@@ -1762,7 +1759,9 @@ export function SettingsPage({
               {!isUsingCustomBinary && supportsBundledRename && (
                 <Button
                   size="sm"
-                  disabled={controlUnavailable || !status || mihomoPending}
+                  disabled={adminControlDisabled || !status || mihomoPending}
+                  uacLocked={uacLock}
+                  onUacElevate={onRelaunchAsAdmin}
                   title={adminTip}
                   onClick={handleOpenRenameModal}
                 >
@@ -1773,7 +1772,9 @@ export function SettingsPage({
               {status?.mihomo?.config.custom_binary_path && (
                 <Button
                   size="sm"
-                  disabled={controlUnavailable || mihomoPending}
+                  disabled={adminControlDisabled || mihomoPending}
+                  uacLocked={uacLock}
+                  onUacElevate={onRelaunchAsAdmin}
                   title={adminTip}
                   onClick={() =>
                     void onSaveMihomoPatch({ custom_binary_path: null })
@@ -1784,7 +1785,9 @@ export function SettingsPage({
               )}
               <Button
                 size="sm"
-                disabled={controlUnavailable || mihomoPending}
+                disabled={adminControlDisabled || mihomoPending}
+                uacLocked={uacLock}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onClick={() => void handlePickCustomMihomoBinary()}
               >
@@ -1910,7 +1913,13 @@ export function SettingsPage({
                     />
                     <Button
                       size="sm"
-                      disabled={userUnavailable || mihomoPending || mixedPortLocked}
+                      disabled={
+                        userUnavailable ||
+                        mihomoPending ||
+                        (mixedPortLocked && !(uacLock && !relaunchingAdmin))
+                      }
+                      uacLocked={uacLock && mixedPortLocked}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={
                         adminLocked && mixedPortLocked
                           ? t("settings.mihomoMixedPortLanAdminTip")
@@ -1929,8 +1938,13 @@ export function SettingsPage({
                     <ToggleSwitch
                       checked={mixedEnabled}
                       disabled={
-                        userUnavailable || !status || mihomoPending || mixedToggleLocked
+                        userUnavailable ||
+                        !status ||
+                        mihomoPending ||
+                        (mixedToggleLocked && !(uacLock && !relaunchingAdmin))
                       }
+                      uacLocked={uacLock && mixedToggleLocked}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={
                         adminLocked && mixedToggleLocked
                           ? t("settings.mihomoMixedPortLanAdminTip")
@@ -2029,7 +2043,9 @@ export function SettingsPage({
                 control={
                   <ToggleSwitch
                     checked={mixedAllowLan}
-                    disabled={controlUnavailable || !status || mihomoPending}
+                    disabled={adminControlDisabled || !status || mihomoPending}
+                    uacLocked={uacLock}
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onChange={(next) =>
                       void onSaveMihomoPatch({ mixed_allow_lan: next })
@@ -2069,7 +2085,9 @@ export function SettingsPage({
           control={
             <CustomSelect<MihomoLogLevel>
               ariaLabel={t("settings.mihomoLogLevelAria")}
-              disabled={controlUnavailable || mihomoPending}
+              disabled={adminControlDisabled || mihomoPending}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               value={status?.mihomo?.config.log_level ?? "info"}
               onChange={(level) => void onChangeMihomoLogLevel(level)}
@@ -2132,7 +2150,9 @@ export function SettingsPage({
           control={
             <SegmentedControl<DnsProxyScope>
               value={status?.mihomo?.config.dns?.scope ?? "off"}
-              disabled={controlUnavailable || !status || mihomoPending}
+              disabled={adminControlDisabled || !status || mihomoPending}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               ariaLabel={t("settings.dnsScopeTitle")}
               onChange={(val) => void saveDnsConfigPatch({ scope: val })}
@@ -2156,7 +2176,9 @@ export function SettingsPage({
           control={
             <SegmentedControl<DnsEnhancedMode>
               value={status?.mihomo?.config.dns?.enhanced_mode ?? "redir_host"}
-              disabled={controlUnavailable || !status || mihomoPending}
+              disabled={adminControlDisabled || !status || mihomoPending}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               ariaLabel={t("settings.dnsModeTitle")}
               onChange={(val) => void saveDnsConfigPatch({ enhanced_mode: val })}
@@ -2177,7 +2199,9 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.mihomo?.config.dns?.block_dot_853 ?? true)}
-              disabled={controlUnavailable || !status || mihomoPending}
+              disabled={adminControlDisabled || !status || mihomoPending}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onChange={(next) => void saveDnsConfigPatch({ block_dot_853: next })}
               ariaLabel={t("settings.dnsBlockDotAria")}
@@ -2195,7 +2219,9 @@ export function SettingsPage({
             control={
               <ToggleSwitch
                 checked={Boolean(status?.mihomo?.config.dns?.fail_closed ?? false)}
-                disabled={controlUnavailable || !status || mihomoPending}
+                disabled={adminControlDisabled || !status || mihomoPending}
+                uacLocked={uacLock}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onChange={(next) => void saveDnsConfigPatch({ fail_closed: next })}
                 ariaLabel={t("settings.dnsFailClosedAria")}
@@ -2215,7 +2241,9 @@ export function SettingsPage({
           control={
             <ToggleSwitch
               checked={Boolean(status?.mihomo?.config.dns?.sync_windows_nrpt ?? false)}
-              disabled={controlUnavailable || !status || mihomoPending}
+              disabled={adminControlDisabled || !status || mihomoPending}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onChange={(next) => void saveDnsConfigPatch({ sync_windows_nrpt: next })}
               ariaLabel={t("settings.dnsSyncNrptAria")}
@@ -2276,7 +2304,9 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={controlUnavailable || !status}
+              disabled={adminControlDisabled || !status}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={() => {
                 const d = currentDnsConfig();
@@ -2368,7 +2398,9 @@ export function SettingsPage({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={controlUnavailable || mihomoPending}
+                disabled={adminControlDisabled || mihomoPending}
+                uacLocked={uacLock}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onClick={() => void handleSaveDnsLists()}
               >
@@ -2492,7 +2524,9 @@ export function SettingsPage({
               {status && !status.windivert_loaded && (
                 <Button
                   size="sm"
-                  disabled={controlUnavailable || windivertReloadPending}
+                  disabled={adminControlDisabled || windivertReloadPending}
+                  uacLocked={uacLock}
+                  onUacElevate={onRelaunchAsAdmin}
                   title={adminTip}
                   onClick={onReloadWinDivert}
                 >
@@ -2603,7 +2637,9 @@ export function SettingsPage({
           control={
             <Button
               size="sm"
-              disabled={controlUnavailable || backupPicking}
+              disabled={adminControlDisabled || backupPicking}
+              uacLocked={uacLock}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={() => void handlePickImportFile()}
             >

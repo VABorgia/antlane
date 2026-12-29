@@ -96,6 +96,11 @@ import {
   type SingleFlightRunner,
 } from "./pollingHelpers";
 import { useTheme } from "./theme";
+import {
+  readStoredSidebarCollapsed,
+  shouldHandleSidebarToggleShortcut,
+  writeStoredSidebarCollapsed,
+} from "./sidebarState";
 import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
   hasBuiltinCoreKillSwitchProtection,
@@ -472,6 +477,27 @@ export default function App() {
     ruleProviderQueueState.hasAnyUpdating;
   const [proxyGroupsDefaultCollapsed, setProxyGroupsDefaultCollapsed] =
     useState<boolean>(readStoredProxyGroupsDefaultCollapsed);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    readStoredSidebarCollapsed(),
+  );
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      writeStoredSidebarCollapsed(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (shouldHandleSidebarToggleShortcut(e)) {
+        e.preventDefault();
+        toggleSidebarCollapsed();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [toggleSidebarCollapsed]);
   const [proxyGroupCollapseOverrides, setProxyGroupCollapseOverrides] =
     useState<Record<string, boolean>>({});
   const [openAddProfileSignal, setOpenAddProfileSignal] = useState(0);
@@ -3466,6 +3492,8 @@ export default function App() {
       <TitleBar
         appVersion={appVersion}
         isMaximized={isWindowMaximized}
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleSidebar={toggleSidebarCollapsed}
         onStartDragging={() => void api.windowStartDragging().catch(() => {})}
         onMinimize={() => void api.windowMinimize().catch(() => {})}
         onToggleMaximize={() =>
@@ -3481,6 +3509,7 @@ export default function App() {
         <Sidebar
           page={page}
           onSelectPage={setPage}
+          collapsed={sidebarCollapsed}
           protectState={protectState}
           automationState={resolveSidebarAutomationState(
             status?.automation,
@@ -3958,6 +3987,8 @@ export default function App() {
               serviceOffline={userUnavailable}
               adminUnavailable={adminUnavailable}
               isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               mihomoProxiesSnap={mihomoProxiesSnap}
               mihomoPending={mihomoPending}
               activeRules={mihomoRules ?? []}
@@ -4012,6 +4043,8 @@ export default function App() {
               serviceOffline={userUnavailable}
               adminUnavailable={adminUnavailable}
               isElevated={isElevated}
+              relaunchingAdmin={relaunchingAdmin}
+              onRelaunchAsAdmin={() => void handleRelaunchAsAdmin()}
               proxySubTab={proxySubTab}
               onSubTabChange={setProxySubTab}
               mihomoProxiesSnap={proxiesPanelView.snapshot}

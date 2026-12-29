@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { CheckIcon, ChevronDownIcon, SearchIcon, XIcon } from "./Icons";
+import { CheckIcon, ChevronDownIcon, SearchIcon, UacShieldIcon, XIcon } from "./Icons";
 import {
   filterSelectOptions,
   resolveHighlightedValue,
@@ -27,6 +27,8 @@ interface ToggleSwitchProps {
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
+  uacLocked?: boolean;
+  onUacElevate?: () => void;
   ariaLabel: string;
   title?: string;
   size?: "default" | "sm";
@@ -37,11 +39,14 @@ export function ToggleSwitch({
   checked,
   onChange,
   disabled,
+  uacLocked = false,
+  onUacElevate,
   ariaLabel,
   title,
   size = "default",
 }: ToggleSwitchProps) {
-  return (
+  const uacInteractive = Boolean(uacLocked && !disabled);
+  const btn = (
     <button
       id={id}
       type="button"
@@ -50,11 +55,40 @@ export function ToggleSwitch({
       aria-label={ariaLabel}
       title={title}
       disabled={disabled}
-      className={`switch ${size === "sm" ? "is-sm" : ""} ${checked ? "is-on" : ""}`}
-      onClick={() => onChange(!checked)}
+      data-uac-locked={uacInteractive ? "true" : undefined}
+      className={`switch ${size === "sm" ? "is-sm" : ""} ${checked ? "is-on" : ""}${
+        uacInteractive ? " is-uac-locked" : ""
+      }`}
+      onClick={
+        uacInteractive
+          ? (e) => {
+              e.stopPropagation();
+              onUacElevate?.();
+            }
+          : () => onChange(!checked)
+      }
     >
       <span className="switch-thumb" />
     </button>
+  );
+
+  if (!uacInteractive) return btn;
+
+  return (
+    <span className="uac-control-wrap is-uac-locked">
+      <span
+        className="uac-control-badge"
+        aria-hidden="true"
+        title={title}
+        onClick={(e) => {
+          e.stopPropagation();
+          onUacElevate?.();
+        }}
+      >
+        <UacShieldIcon width={13} height={13} />
+      </span>
+      {btn}
+    </span>
   );
 }
 
@@ -124,6 +158,8 @@ interface CustomSelectProps<T extends string = string> {
   options: SelectOption<T>[];
   onChange: (next: T) => void;
   disabled?: boolean;
+  uacLocked?: boolean;
+  onUacElevate?: () => void;
   ariaLabel?: string;
   title?: string;
   className?: string;
@@ -149,6 +185,8 @@ export function CustomSelect<T extends string = string>({
   options,
   onChange,
   disabled,
+  uacLocked = false,
+  onUacElevate,
   ariaLabel,
   title,
   className = "",
@@ -159,6 +197,7 @@ export function CustomSelect<T extends string = string>({
   searchPlaceholder = "",
   emptySearchText = "",
 }: CustomSelectProps<T>) {
+  const uacInteractive = Boolean(uacLocked && !disabled);
   const [open, setOpen] = useState(false);
   const [highlightedValue, setHighlightedValue] = useState<T | null>(null);
   const [geometry, setGeometry] = useState<MenuGeometry | null>(null);
@@ -292,10 +331,10 @@ export function CustomSelect<T extends string = string>({
   }, [menuReady, highlightedIdx]);
 
   useEffect(() => {
-    if (disabled && open) {
+    if ((disabled || uacInteractive) && open) {
       setOpen(false);
     }
-  }, [disabled, open]);
+  }, [disabled, uacInteractive, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -394,6 +433,18 @@ export function CustomSelect<T extends string = string>({
 
   const handleTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return;
+    if (uacInteractive) {
+      if (
+        e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        e.key === "Enter" ||
+        e.key === " "
+      ) {
+        e.preventDefault();
+        onUacElevate?.();
+      }
+      return;
+    }
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!open) {
@@ -456,37 +507,65 @@ export function CustomSelect<T extends string = string>({
     size === "sm" ? "is-sm" : "",
     fullWidth ? "is-full" : "",
     open ? "is-open" : "",
+    uacInteractive ? "is-uac-locked" : "",
     className,
   ]
     .filter(Boolean)
     .join(" ");
 
+  const triggerBtn = (
+    <button
+      ref={triggerRef}
+      type="button"
+      role="combobox"
+      aria-haspopup="listbox"
+      aria-expanded={uacInteractive ? false : open}
+      aria-label={ariaLabel}
+      title={title}
+      disabled={disabled}
+      data-uac-locked={uacInteractive ? "true" : undefined}
+      className={triggerClasses}
+      onClick={() => {
+        if (disabled) return;
+        if (uacInteractive) {
+          onUacElevate?.();
+          return;
+        }
+        setOpen((prev) => !prev);
+      }}
+      onKeyDown={handleTriggerKeyDown}
+    >
+      <span className="cselect-value">
+        {selectedOption?.label ?? placeholder}
+      </span>
+      <span className={`cselect-chevron ${open ? "is-open" : ""}`}>
+        <ChevronDownIcon width={14} height={14} />
+      </span>
+    </button>
+  );
+
   return (
     <>
-      <button
-        ref={triggerRef}
-        type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-label={ariaLabel}
-        title={title}
-        disabled={disabled}
-        className={triggerClasses}
-        onClick={() => {
-          if (!disabled) {
-            setOpen((prev) => !prev);
-          }
-        }}
-        onKeyDown={handleTriggerKeyDown}
-      >
-        <span className="cselect-value">
-          {selectedOption?.label ?? placeholder}
+      {uacInteractive ? (
+        <span
+          className={`uac-control-wrap is-uac-locked${fullWidth ? " is-full" : ""}`}
+        >
+          <span
+            className="uac-control-badge"
+            aria-hidden="true"
+            title={title}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUacElevate?.();
+            }}
+          >
+            <UacShieldIcon width={13} height={13} />
+          </span>
+          {triggerBtn}
         </span>
-        <span className={`cselect-chevron ${open ? "is-open" : ""}`}>
-          <ChevronDownIcon width={14} height={14} />
-        </span>
-      </button>
+      ) : (
+        triggerBtn
+      )}
 
       {open &&
         geometry &&
