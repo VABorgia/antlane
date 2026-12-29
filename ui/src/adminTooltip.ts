@@ -25,7 +25,8 @@ export function isStandardUserAdminLocked(
 }
 
 /**
- * Resolve a unified tooltip explaining that Administrator mode is required.
+ * Resolve a unified tooltip explaining that Administrator mode is required
+ * (for interactive controls that trigger click-to-elevate).
  */
 export function getAdminRequiredTooltip(
   t: TranslateFn,
@@ -36,6 +37,23 @@ export function getAdminRequiredTooltip(
     return options?.fallbackTitle;
   }
   const tip = t("common.adminRequiredTip");
+  const actionLabel = options?.actionLabel?.trim();
+  return actionLabel ? `${actionLabel} — ${tip}` : tip;
+}
+
+/**
+ * Resolve a unified tooltip for genuinely read-only / disabled controls that
+ * cannot be clicked directly to trigger UAC elevation (e.g., text/numeric inputs).
+ */
+export function getAdminReadOnlyTooltip(
+  t: TranslateFn,
+  locked: boolean,
+  options?: AdminTooltipOptions,
+): string | undefined {
+  if (!locked) {
+    return options?.fallbackTitle;
+  }
+  const tip = t("common.adminReadOnlyTip");
   const actionLabel = options?.actionLabel?.trim();
   return actionLabel ? `${actionLabel} — ${tip}` : tip;
 }

@@ -41,6 +41,7 @@ export interface ShortcutKeyEventLike {
   metaKey: boolean;
   altKey: boolean;
   shiftKey: boolean;
+  repeat?: boolean;
   target?: EventTarget | null;
 }
 
@@ -61,6 +62,7 @@ function isEditableTarget(target: EventTarget | null | undefined): boolean {
 export function shouldHandleSidebarToggleShortcut(
   ev: ShortcutKeyEventLike,
 ): boolean {
+  if (ev.repeat) return false;
   if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey) return false;
   if (ev.key.toLowerCase() !== "b") return false;
   return !isEditableTarget(ev.target);

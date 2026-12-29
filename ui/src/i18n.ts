@@ -177,6 +177,7 @@ const zhCN = {
   "common.cancel": "取消",
   "common.unknown": "未知",
   "common.adminRequiredTip": "需要管理员权限，点击将以管理员身份重启并解锁操作",
+  "common.adminReadOnlyTip": "需要管理员权限，请切换至管理员模式后修改",
 
   "mode.executable_path": "程序路径",
   "mode.directory_prefix": "目录前缀",
@@ -2190,6 +2191,7 @@ const zhTW: Record<TranslationKey, string> = {
   "common.cancel": "取消",
   "common.unknown": "未知",
   "common.adminRequiredTip": "需要系統管理員權限，點擊將以系統管理員身分重啟並解鎖操作",
+  "common.adminReadOnlyTip": "需要系統管理員權限，請切換至系統管理員模式後修改",
 
   "mode.executable_path": "執行檔路徑",
   "mode.directory_prefix": "資料夾路徑",
@@ -4201,6 +4203,7 @@ const en: Record<TranslationKey, string> = {
   "common.cancel": "Cancel",
   "common.unknown": "Unknown",
   "common.adminRequiredTip": "Requires Administrator privileges. Click to relaunch as Administrator.",
+  "common.adminReadOnlyTip": "Requires Administrator privileges. Switch to Administrator mode to edit.",
 
   "mode.executable_path": "Executable",
   "mode.directory_prefix": "Folder",
@@ -6212,6 +6215,7 @@ const ru: Record<TranslationKey, string> = {
   "common.cancel": "Отмена",
   "common.unknown": "Неизвестно",
   "common.adminRequiredTip": "Требуются права администратора. Нажмите, чтобы перезапустить от имени администратора.",
+  "common.adminReadOnlyTip": "Требуются права администратора. Переключитесь в режим администратора для редактирования.",
 
   "mode.executable_path": "Исполняемый файл",
   "mode.directory_prefix": "Папка",

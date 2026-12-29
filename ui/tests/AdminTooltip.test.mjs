@@ -28,6 +28,7 @@ before(async () => {
         export {
           isStandardUserAdminLocked,
           getAdminRequiredTooltip,
+          getAdminReadOnlyTooltip,
         } from "./src/adminTooltip.ts";
         export { translate } from "./src/i18n.ts";
         export { CustomSelect, ToggleSwitch } from "./src/components/Controls.tsx";
@@ -103,16 +104,39 @@ describe("getAdminRequiredTooltip", () => {
   });
 });
 
-describe("common.adminRequiredTip i18n coverage", () => {
+describe("common.adminRequiredTip & adminReadOnlyTip i18n coverage", () => {
   it("provides non-empty copy in all supported locales", () => {
     for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
-      const value = mod.translate(locale, "common.adminRequiredTip");
-      assert.equal(
-        typeof value === "string" && value.trim().length > 0,
-        true,
-        `Missing common.adminRequiredTip for ${locale}`,
+      for (const key of ["common.adminRequiredTip", "common.adminReadOnlyTip"]) {
+        const value = mod.translate(locale, key);
+        assert.equal(
+          typeof value === "string" && value.trim().length > 0,
+          true,
+          `Missing ${key} for ${locale}`,
+        );
+      }
+      assert.notEqual(
+        mod.translate(locale, "common.adminRequiredTip"),
+        mod.translate(locale, "common.adminReadOnlyTip"),
+        `Expected distinct click-to-elevate and read-only tips for ${locale}`,
       );
     }
+  });
+
+  it("getAdminReadOnlyTooltip returns fallbackTitle when unlocked and read-only tip when locked", () => {
+    const t = (key) => mod.translate("en", key);
+    assert.equal(
+      mod.getAdminReadOnlyTooltip(t, false, { fallbackTitle: "Edit" }),
+      "Edit",
+    );
+    assert.equal(
+      mod.getAdminReadOnlyTooltip(t, true),
+      mod.translate("en", "common.adminReadOnlyTip"),
+    );
+    assert.equal(
+      mod.getAdminReadOnlyTooltip(t, true, { actionLabel: "Port" }),
+      `Port — ${mod.translate("en", "common.adminReadOnlyTip")}`,
+    );
   });
 });
 

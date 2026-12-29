@@ -9,6 +9,7 @@ import {
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
 import {
+  getAdminReadOnlyTooltip,
   getAdminRequiredTooltip,
   isStandardUserAdminLocked,
 } from "../adminTooltip";
@@ -347,6 +348,7 @@ export function RulesPage({
 }: RulesPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
+  const adminReadOnlyTip = getAdminReadOnlyTooltip(t, adminLocked);
   const adminUac = adminLocked && !serviceOffline;
   const adminActionDisabled = (extra = false) =>
     extra || (adminUac ? relaunchingAdmin : adminUnavailable);
@@ -3981,7 +3983,7 @@ export function RulesPage({
                           className="rule-adv-net-toggle"
                           aria-expanded={showSplitLanes}
                           disabled={formDisabled}
-                          title={adminTip}
+                          title={adminReadOnlyTip}
                           onClick={() => setShowSplitLanes((v) => !v)}
                         >
                           <span className="rule-adv-net-left">
@@ -4119,7 +4121,7 @@ export function RulesPage({
                                           size="sm"
                                           checked={lane.enabled}
                                           disabled={formDisabled}
-                                          title={adminTip}
+                                          title={adminReadOnlyTip}
                                           ariaLabel={lane.name}
                                           onChange={(checked) => {
                                             setSplitLanes((prev) =>
@@ -4138,7 +4140,7 @@ export function RulesPage({
                                           size="sm"
                                           variant="ghost"
                                           disabled={formDisabled || idx === 0}
-                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                          title={getAdminReadOnlyTooltip(t, adminLocked, {
                                             actionLabel: t("rules.splitLaneMoveUp"),
                                             fallbackTitle: t("rules.splitLaneMoveUp"),
                                           })}
@@ -4156,7 +4158,7 @@ export function RulesPage({
                                           disabled={
                                             formDisabled || idx === splitLanes.length - 1
                                           }
-                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                          title={getAdminReadOnlyTooltip(t, adminLocked, {
                                             actionLabel: t("rules.splitLaneMoveDown"),
                                             fallbackTitle: t("rules.splitLaneMoveDown"),
                                           })}
@@ -4172,7 +4174,7 @@ export function RulesPage({
                                           size="sm"
                                           variant="ghost"
                                           disabled={formDisabled}
-                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                          title={getAdminReadOnlyTooltip(t, adminLocked, {
                                             actionLabel: t("rules.splitLaneEditBtn"),
                                             fallbackTitle: t("rules.splitLaneEditBtn"),
                                           })}
@@ -4184,7 +4186,7 @@ export function RulesPage({
                                           size="sm"
                                           variant="ghost"
                                           disabled={formDisabled}
-                                          title={getAdminRequiredTooltip(t, adminLocked, {
+                                          title={getAdminReadOnlyTooltip(t, adminLocked, {
                                             actionLabel: t("rules.splitLaneDeleteBtn"),
                                             fallbackTitle: t("rules.splitLaneDeleteBtn"),
                                           })}
@@ -4637,7 +4639,7 @@ export function RulesPage({
                           className="rule-adv-net-toggle"
                           aria-expanded={showExitGuard}
                           disabled={formDisabled}
-                          title={adminTip}
+                          title={adminReadOnlyTip}
                           onClick={() => setShowExitGuard((v) => !v)}
                         >
                           <span className="rule-adv-net-left">
@@ -4670,7 +4672,7 @@ export function RulesPage({
 
                             <label
                               className="rule-eg-toggle-row"
-                              title={adminTip}
+                              title={adminReadOnlyTip}
                             >
                               <div className="rule-eg-toggle-copy">
                                 <span className="rule-eg-toggle-title">
@@ -4700,7 +4702,7 @@ export function RulesPage({
                                 type="text"
                                 className="input mono"
                                 disabled={formDisabled}
-                                title={adminTip}
+                                title={adminReadOnlyTip}
                                 placeholder={t("exitGuard.allowedCountriesPlaceholder")}
                                 value={exitGuardDraft.allowedCountriesText}
                                 onChange={(e) => {
@@ -4722,7 +4724,7 @@ export function RulesPage({
                                       key={cc}
                                       type="button"
                                       disabled={formDisabled}
-                                      title={adminTip}
+                                      title={adminReadOnlyTip}
                                       className={`rule-eg-chip${active ? " is-active" : ""}`}
                                       onClick={() => toggleQuickCountry(cc)}
                                     >
@@ -4750,7 +4752,7 @@ export function RulesPage({
                                       key={svc}
                                       type="button"
                                       disabled={formDisabled}
-                                      title={adminTip}
+                                      title={adminReadOnlyTip}
                                       className={`rule-eg-chip${active ? " is-active" : ""}`}
                                       onClick={() => toggleAiService(svc)}
                                     >
@@ -4770,7 +4772,7 @@ export function RulesPage({
                                   max={100}
                                   className="input mono"
                                   disabled={formDisabled}
-                                  title={adminTip}
+                                  title={adminReadOnlyTip}
                                   placeholder={t("exitGuard.maxRiskPlaceholder")}
                                   value={exitGuardDraft.maxRiskScoreText}
                                   onChange={(e) => {
@@ -4816,7 +4818,7 @@ export function RulesPage({
                               </div>
                             </div>
 
-                            <label className="rule-eg-check-row" title={adminTip}>
+                            <label className="rule-eg-check-row" title={adminReadOnlyTip}>
                               <input
                                 type="checkbox"
                                 disabled={formDisabled}
@@ -4943,7 +4945,7 @@ export function RulesPage({
                                     options={fbProxyOptions}
                                   />
                                 </div>
-                                <label className="rule-eg-check-row" title={adminTip}>
+                                <label className="rule-eg-check-row" title={adminReadOnlyTip}>
                                   <input
                                     type="checkbox"
                                     disabled={formDisabled}
@@ -4961,7 +4963,7 @@ export function RulesPage({
                             )}
 
                             {exitGuardDraft.actionType !== "alert_only" && (
-                              <label className="rule-eg-check-row" title={adminTip}>
+                              <label className="rule-eg-check-row" title={adminReadOnlyTip}>
                                 <input
                                   type="checkbox"
                                   disabled={formDisabled}
@@ -5082,7 +5084,9 @@ export function RulesPage({
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={adminUnavailable}
+                    disabled={adminActionDisabled()}
+                    uacLocked={adminUac}
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onClick={() => {
                       resetRuleForm();
@@ -5497,7 +5501,7 @@ export function RulesPage({
                                           disabled={
                                             adminUnavailable || isProbing || inCooldown
                                           }
-                                          title={getAdminRequiredTooltip(
+                                          title={getAdminReadOnlyTooltip(
                                             t,
                                             adminLocked,
                                             { fallbackTitle: t("exitGuard.probeBtn") },
@@ -5524,7 +5528,7 @@ export function RulesPage({
                                               type="button"
                                               className="rule-eg-mini-btn is-accent"
                                               disabled={adminUnavailable || isPendingAction}
-                                              title={adminTip}
+                                              title={adminReadOnlyTip}
                                               onClick={() =>
                                                 void handleAcceptBaselineAction(r.id)
                                               }
@@ -5538,7 +5542,7 @@ export function RulesPage({
                                                 type="button"
                                                 className="rule-eg-mini-btn is-accent"
                                                 disabled={adminUnavailable || isPendingAction}
-                                                title={adminTip}
+                                                title={adminReadOnlyTip}
                                                 onClick={() =>
                                                   void handlePauseGuardAction(r.id, 0)
                                                 }
@@ -5550,7 +5554,7 @@ export function RulesPage({
                                                 type="button"
                                                 className="rule-eg-mini-btn"
                                                 disabled={adminUnavailable || isPendingAction}
-                                                title={adminTip}
+                                                title={adminReadOnlyTip}
                                                 onClick={() =>
                                                   void handlePauseGuardAction(r.id, 30)
                                                 }
@@ -5603,7 +5607,9 @@ export function RulesPage({
                           <ToggleSwitch
                             size="sm"
                             checked={r.enabled}
-                            disabled={adminUnavailable || isPending}
+                            disabled={adminActionDisabled(isPending)}
+                            uacLocked={adminUac && !isPending}
+                            onUacElevate={onRelaunchAsAdmin}
                             title={adminTip}
                             onChange={() => handleToggleRule(r)}
                             ariaLabel={t("rules.enableAria", { name: r.name })}
@@ -5612,10 +5618,14 @@ export function RulesPage({
                       </td>
                       <td className="col-actions">
                         <div className="rule-actions-cell">
-                          <button
-                            type="button"
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            iconOnly
                             className="rule-icon-btn"
-                            disabled={adminUnavailable || isPending || ruleSaving}
+                            disabled={adminActionDisabled(isPending || ruleSaving)}
+                            uacLocked={adminUac && !isPending && !ruleSaving}
+                            onUacElevate={onRelaunchAsAdmin}
                             title={getAdminRequiredTooltip(t, adminLocked, {
                               actionLabel: t("rules.editTitle"),
                               fallbackTitle: t("rules.editTitle"),
@@ -5624,11 +5634,15 @@ export function RulesPage({
                             onClick={() => handleEditRule(r)}
                           >
                             <EditIcon width={15} height={15} />
-                          </button>
-                          <button
-                            type="button"
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            iconOnly
                             className="rule-icon-btn is-danger"
-                            disabled={adminUnavailable || isPending || ruleSaving}
+                            disabled={adminActionDisabled(isPending || ruleSaving)}
+                            uacLocked={adminUac && !isPending && !ruleSaving}
+                            onUacElevate={onRelaunchAsAdmin}
                             title={getAdminRequiredTooltip(t, adminLocked, {
                               actionLabel: t("rules.deleteTitle"),
                               fallbackTitle: t("rules.deleteTitle"),
@@ -5637,7 +5651,7 @@ export function RulesPage({
                             onClick={() => void handleDeleteRule(r.id)}
                           >
                             <TrashIcon width={15} height={15} />
-                          </button>
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -5924,7 +5938,9 @@ export function RulesPage({
                         )
                       }
                       options={wslTargetOptions}
-                      disabled={adminUnavailable}
+                      disabled={adminActionDisabled()}
+                      uacLocked={adminUac}
+                      onUacElevate={onRelaunchAsAdmin}
                       title={adminTip}
                     />
                     <Button
@@ -6544,7 +6560,9 @@ export function RulesPage({
               <ToggleSwitch
                 size="sm"
                 checked={mixedAllowLanDraft}
-                disabled={adminUnavailable || mihomoPending}
+                disabled={adminActionDisabled(mihomoPending)}
+                uacLocked={adminUac && !mihomoPending}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onChange={(next) => {
                   setMixedAllowLanDraft(next);
@@ -6915,7 +6933,9 @@ export function RulesPage({
             </Button>
             <Button
               variant="primary"
-              disabled={adminUnavailable || wslSaving}
+              disabled={adminActionDisabled(wslSaving)}
+              uacLocked={adminUac && !wslSaving}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={handleSaveWslModal}
             >
@@ -6937,7 +6957,7 @@ export function RulesPage({
                 inputMode="numeric"
                 value={wslPortInput}
                 disabled={adminUnavailable || wslSaving}
-                title={adminTip}
+                title={adminReadOnlyTip}
                 onChange={(e) => setWslPortInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -6958,7 +6978,9 @@ export function RulesPage({
               <ToggleSwitch
                 size="sm"
                 checked={wslConfig.bypass_lan}
-                disabled={adminUnavailable || wslSaving}
+                disabled={adminActionDisabled(wslSaving)}
+                uacLocked={adminUac && !wslSaving}
+                onUacElevate={onRelaunchAsAdmin}
                 title={adminTip}
                 onChange={(bypass_lan) => setWslDraft({ ...wslConfig, bypass_lan })}
                 ariaLabel={t("rules.wslBypassLanTitle")}
@@ -6972,7 +6994,9 @@ export function RulesPage({
             <label>{t("rules.wslAdaptersTitle")}</label>
             <Button
               size="sm"
-              disabled={adminUnavailable || wslRefreshing}
+              disabled={adminActionDisabled(wslRefreshing)}
+              uacLocked={adminUac && !wslRefreshing}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={() => void handleRefreshWsl()}
             >

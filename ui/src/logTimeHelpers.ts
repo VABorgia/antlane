@@ -6,6 +6,25 @@ export interface FormattedLogTimestamp {
   fullTitle: string;
 }
 
+const fullDateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getFullDateTimeFormatter(locale: Locale): Intl.DateTimeFormat {
+  let formatter = fullDateTimeFormatterCache.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    fullDateTimeFormatterCache.set(locale, formatter);
+  }
+  return formatter;
+}
+
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
@@ -55,15 +74,7 @@ export function formatLogRowTimestamp(
     ? `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${timePart}`
     : timePart;
 
-  const fullTitle = date.toLocaleString(locale, {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
+  const fullTitle = getFullDateTimeFormatter(locale).format(date);
 
   return { text, isNonToday, fullTitle };
 }

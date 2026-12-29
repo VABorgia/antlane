@@ -166,6 +166,18 @@ describe("sidebarState helpers", () => {
       }),
       false,
     );
+    assert.equal(
+      mod.shouldHandleSidebarToggleShortcut({
+        key: "b",
+        ctrlKey: true,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        repeat: true,
+        target: { tagName: "DIV" },
+      }),
+      false,
+    );
     for (const target of [
       { tagName: "INPUT" },
       { tagName: "TEXTAREA" },

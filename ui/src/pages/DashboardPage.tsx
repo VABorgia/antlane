@@ -1367,7 +1367,18 @@ export function DashboardPage({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={recheckingGuard || adminUnavailable}
+                    disabled={
+                      recheckingGuard ||
+                      (adminLocked && onRelaunchAsAdmin
+                        ? relaunchingAdmin
+                        : adminUnavailable)
+                    }
+                    uacLocked={
+                      adminLocked &&
+                      !recheckingGuard &&
+                      Boolean(onRelaunchAsAdmin)
+                    }
+                    onUacElevate={onRelaunchAsAdmin}
                     title={adminTip}
                     onClick={async () => {
                       setRecheckingGuard(true);
@@ -1426,7 +1437,13 @@ export function DashboardPage({
             <Button
               size="sm"
               variant={engineEnabled ? "warn" : "primary"}
-              disabled={adminUnavailable}
+              disabled={
+                adminLocked && onRelaunchAsAdmin
+                  ? relaunchingAdmin
+                  : adminUnavailable
+              }
+              uacLocked={adminLocked && Boolean(onRelaunchAsAdmin)}
+              onUacElevate={onRelaunchAsAdmin}
               title={adminTip}
               onClick={onToggleEngine}
             >

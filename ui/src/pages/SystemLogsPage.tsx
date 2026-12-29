@@ -10,10 +10,7 @@ import type {
   Locale,
   WindowsServiceState,
 } from "../types";
-import {
-  formatLogRowTimestamp,
-  hasNonTodayTimestamps,
-} from "../logTimeHelpers";
+import { formatLogRowTimestamp } from "../logTimeHelpers";
 import {
   AlertIcon,
   CheckCircleIcon,
@@ -46,7 +43,6 @@ interface ParsedLogEntry {
   source: LogSource;
   level: ParsedLevel;
   timestampMs: number | null;
-  timeDisplay: string;
   message: string;
   raw: string;
   seq: number;
@@ -89,16 +85,6 @@ function normalizeLevel(raw: string): ParsedLevel {
   return "info";
 }
 
-function formatClock(timestampMs: number | null, locale: Locale): string {
-  if (timestampMs === null || Number.isNaN(timestampMs)) return "";
-  return new Date(timestampMs).toLocaleTimeString(locale, {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-}
-
 function unquoteCoreMsg(rawMsg: string): string {
   const trimmed = rawMsg.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
@@ -114,7 +100,6 @@ function unquoteCoreMsg(rawMsg: string): string {
 function parseLogLines(
   rawLines: string[],
   source: LogSource,
-  locale: Locale,
 ): ParsedLogEntry[] {
   let prevTimestampMs: number | null = null;
   return rawLines.map((rawOriginal, idx) => {
@@ -163,7 +148,6 @@ function parseLogLines(
       source,
       level,
       timestampMs,
-      timeDisplay: formatClock(timestampMs, locale),
       message,
       raw,
       seq: idx,
@@ -397,8 +381,8 @@ export function SystemLogsPage({
   }, [fetchLogs, liveUpdates]);
 
   const antlaneEntries = useMemo(() => {
-    const svc = parseLogLines(serviceLines, "service", locale);
-    const app = parseLogLines(appLines, "app", locale);
+    const svc = parseLogLines(serviceLines, "service");
+    const app = parseLogLines(appLines, "app");
     const merged = [...svc, ...app];
     merged.sort((a, b) => {
       if (a.timestampMs !== null && b.timestampMs !== null) {
@@ -414,11 +398,11 @@ export function SystemLogsPage({
       return a.seq - b.seq;
     });
     return merged;
-  }, [appLines, locale, serviceLines]);
+  }, [appLines, serviceLines]);
 
   const mihomoEntries = useMemo(
-    () => parseLogLines(mihomoLines, "mihomo", locale),
-    [locale, mihomoLines],
+    () => parseLogLines(mihomoLines, "mihomo"),
+    [mihomoLines],
   );
 
   const activeEntries = activeSubTab === "antlane" ? antlaneEntries : mihomoEntries;
@@ -619,13 +603,18 @@ export function SystemLogsPage({
     return () => window.clearInterval(id);
   }, []);
 
-  const hasDatedRows = useMemo(
+  const formattedDisplayEntries = useMemo(
     () =>
-      hasNonTodayTimestamps(
-        displayEntries.map((entry) => entry.timestampMs),
-        nowDate,
-      ),
-    [displayEntries, nowDate],
+      displayEntries.map((entry) => ({
+        entry,
+        timeInfo: formatLogRowTimestamp(entry.timestampMs, locale, nowDate),
+      })),
+    [displayEntries, locale, nowDate],
+  );
+
+  const hasDatedRows = useMemo(
+    () => formattedDisplayEntries.some((item) => item.timeInfo.isNonToday),
+    [formattedDisplayEntries],
   );
 
   return (
@@ -830,13 +819,7 @@ export function SystemLogsPage({
               }
             />
           ) : (
-            displayEntries.map((entry) => {
-              const timeInfo = formatLogRowTimestamp(
-                entry.timestampMs,
-                locale,
-                nowDate,
-              );
-              return (
+            formattedDisplayEntries.map(({ entry, timeInfo }) => (
               <div key={entry.key} className={`syslog-row is-level-${entry.level}`}>
                 <span
                   className="syslog-time mono"
@@ -860,8 +843,7 @@ export function SystemLogsPage({
                 </span>
                 <span className="syslog-msg mono">{entry.message}</span>
               </div>
-              );
-            })
+            ))
           )}
         </div>
       </div>

@@ -76,6 +76,7 @@ before(async () => {
           formatNetworkConditionTarget,
         } from "./src/pages/AutomationPage.tsx";
         export { RulesPage } from "./src/pages/RulesPage.tsx";
+        export { ConnectionsPage } from "./src/pages/ConnectionsPage.tsx";
         export { TrafficStatsPage } from "./src/pages/TrafficStatsPage.tsx";
         export {
           DEFAULT_PRESET_ID,
@@ -165,6 +166,20 @@ function makeStatus(overrides = {}) {
     },
     ...overrides,
   };
+}
+
+function findSingleButtonByText(html, labelText) {
+  const buttons = html.match(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?<\/button>/g) ?? [];
+  const matches = buttons.filter((btn) => {
+    const plain = btn.replace(/<[^>]+>/g, "").trim();
+    return plain === labelText || plain.includes(labelText);
+  });
+  assert.equal(
+    matches.length,
+    1,
+    `Expected exactly 1 <button> matching "${labelText}", found ${matches.length}: ${JSON.stringify(matches)}`,
+  );
+  return matches[0];
 }
 
 function makePreset(overrides = {}) {
@@ -1236,6 +1251,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(standardUserHtml.includes(t("banner.relaunchAdminBtn")));
     assert.ok(!standardUserHtml.includes("还没有启用的应用规则"));
     assert.ok(!standardUserHtml.includes(t("rules.newRule")));
+    const dashStopBtn = findSingleButtonByText(standardUserHtml, t("dash.stopBtn"));
+    assert.ok(dashStopBtn.includes('data-uac-locked="true"'));
+    assert.ok(dashStopBtn.includes("uac-shield-icon"));
+    assert.ok(!dashStopBtn.includes('disabled=""'));
   });
 
   it("PresetsPage renders missing-subscription blocker and enforces standard-user switch authorization", () => {
@@ -1527,8 +1546,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!rulesHtml.includes("内网目标:"));
     assert.ok(!rulesHtml.includes("严格模式"));
     assert.ok(!rulesHtml.includes("direct-bypass-panel"));
-    const configBtn =
-      rulesHtml.match(/<button[^>]*>[\s\S]*?配置[\s\S]*?<\/button>/)?.[0] ?? "";
+    const configBtn = findSingleButtonByText(rulesHtml, "配置");
     assert.ok(
       configBtn.includes('data-uac-locked="true"'),
       `expected UAC-locked config button: ${configBtn}`,
@@ -1536,6 +1554,10 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(
       configBtn.includes("uac-shield-icon"),
       `expected UAC shield icon on config button: ${configBtn}`,
+    );
+    assert.ok(
+      !configBtn.includes('disabled=""'),
+      `expected clickable UAC-locked config button: ${configBtn}`,
     );
 
     const inboundsHtml = renderToStaticMarkup(
@@ -1623,6 +1645,12 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(inboundsHtml.includes("WSL 2"));
     assert.ok(inboundsHtml.includes("LAN TV"));
     assert.ok(inboundsHtml.includes("SOCKS5"));
+    const wslTargetBtns = (
+      inboundsHtml.match(/<button\b[^>]*role="combobox"[^>]*>(?:(?!<\/button>)[\s\S])*?<\/button>/g) ?? []
+    ).filter((b) => b.includes("wsl-target-select"));
+    assert.equal(wslTargetBtns.length, 1, "Expected 1 WSL target combobox button");
+    assert.ok(wslTargetBtns[0].includes('data-uac-locked="true"'));
+    assert.ok(!wslTargetBtns[0].includes('disabled=""'));
     assert.ok(inboundsHtml.includes("0.0.0.0:7901"));
     assert.ok(inboundsHtml.includes("已启用认证"));
     assert.ok(inboundsHtml.includes("防串线"));
@@ -1655,8 +1683,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
 
     assert.ok(trafficHtml.includes(">规则<"));
     assert.ok(trafficHtml.includes(">代理<"));
-    const appsBtn =
-      trafficHtml.match(/<button[^>]*>[\s\S]*?应用<\/button>/)?.[0] ?? "";
+    const appsBtn = findSingleButtonByText(trafficHtml, "应用");
     assert.ok(
       appsBtn.includes('data-uac-locked="true"'),
       `expected UAC-locked Apps tab button: ${appsBtn}`,
@@ -1665,7 +1692,31 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       appsBtn.includes("uac-shield-icon"),
       `expected UAC shield icon on Apps tab button: ${appsBtn}`,
     );
+    assert.ok(!appsBtn.includes('disabled=""'));
     assert.ok(appsBtn.includes(mod.translate("zh-CN", "common.adminRequiredTip")));
+
+    const connHtml = renderToStaticMarkup(
+      React.createElement(mod.ConnectionsPage, {
+        status: makeStatus({ user_scoped: true }),
+        events: [],
+        recordingLogs: true,
+        serviceOffline: false,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        locale: "zh-CN",
+        t,
+        subTab: "logs",
+        onSubTabChange: () => {},
+        onToggleRecordingLogs: () => {},
+        onClearEvents: () => {},
+        onError: () => {},
+      }),
+    );
+    const clearLogsBtn = findSingleButtonByText(connHtml, t("conn.clearLogs"));
+    assert.ok(clearLogsBtn.includes('data-uac-locked="true"'));
+    assert.ok(clearLogsBtn.includes("uac-shield-icon"));
+    assert.ok(!clearLogsBtn.includes('disabled=""'));
   });
 
   it("distinguishes core_down without Kill Switch from locked with Kill Switch", () => {
