@@ -2551,6 +2551,9 @@ export default function App() {
       }
       invalidateExitIpCache();
       await Promise.all([refreshStatus(true), refreshPresetsSnapshot()]);
+      if ("delay_test_url" in patch && statusRef.current?.mihomo?.running) {
+        await refreshMihomoProxies(true, undefined, true);
+      }
       return true;
     } catch (e) {
       handleMutationError(e);

@@ -2826,24 +2826,72 @@ fn exclude_internal_proxies_from_include_all_groups(root: &mut Mapping) {
         if !include_all {
             continue;
         }
-        let existing_key = mapping_find_key_ci(gmap, "exclude-filter");
-        let existing_val = existing_key
-            .as_ref()
-            .and_then(|k| gmap.get(k))
-            .and_then(yaml_mihomo_string)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let next_filter = match existing_val {
-            Some(existing) if existing.contains("^antlane-(?:xp|custom)-") => continue,
-            Some(existing) => format!("{INTERNAL_EXCLUDE_PATTERN}|(?:{existing})"),
-            None => INTERNAL_EXCLUDE_PATTERN.to_string(),
-        };
-        if let Some(k) = existing_key {
-            gmap.remove(&k);
+        // Remove all case-variant exclude-filter keys and unconditionally merge the controlled
+        // internal exclusion pattern (never rely on substring `.contains(...)` checks).
+        let exclude_keys: Vec<Value> = gmap
+            .keys()
+            .filter(|k| {
+                k.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("exclude-filter"))
+            })
+            .cloned()
+            .collect();
+        let mut existing_filters: Vec<String> = Vec::new();
+        let mut seen_filters: HashSet<String> = HashSet::new();
+        for k in exclude_keys {
+            if let Some(v) = gmap.remove(&k) {
+                if let Some(s) = yaml_mihomo_string(&v) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && seen_filters.insert(trimmed.to_string()) {
+                        existing_filters.push(trimmed.to_string());
+                    }
+                }
+            }
         }
+        let next_filter = if existing_filters.is_empty()
+            || (existing_filters.len() == 1 && existing_filters[0] == INTERNAL_EXCLUDE_PATTERN)
+        {
+            INTERNAL_EXCLUDE_PATTERN.to_string()
+        } else {
+            let wrapped: Vec<String> = existing_filters
+                .into_iter()
+                .filter(|f| f != INTERNAL_EXCLUDE_PATTERN)
+                .map(|f| format!("(?:{f})"))
+                .collect();
+            if wrapped.is_empty() {
+                INTERNAL_EXCLUDE_PATTERN.to_string()
+            } else {
+                format!("{INTERNAL_EXCLUDE_PATTERN}|{}", wrapped.join("|"))
+            }
+        };
         gmap.insert(
             Value::String("exclude-filter".into()),
             Value::String(next_filter),
+        );
+
+        // Prevent filtered-empty include-all groups from falling back to Mihomo's default
+        // `COMPATIBLE` outbound (which allows direct traffic bypass).
+        let empty_fallback_keys: Vec<Value> = gmap
+            .keys()
+            .filter(|k| {
+                k.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("empty-fallback"))
+            })
+            .cloned()
+            .collect();
+        let mut preserved_fallback: Option<String> = None;
+        for k in empty_fallback_keys {
+            if let Some(v) = gmap.remove(&k) {
+                if preserved_fallback.is_none() {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        preserved_fallback = Some(s.to_string());
+                    }
+                }
+            }
+        }
+        gmap.insert(
+            Value::String("empty-fallback".into()),
+            Value::String(preserved_fallback.unwrap_or_else(|| "REJECT".to_string())),
         );
     }
 }
@@ -6553,6 +6601,24 @@ struct ReachableProxyGroupsReport {
     touched_providers: bool,
 }
 
+fn group_has_clean_exclude_filter_slot(group_map: &Mapping) -> bool {
+    let mut count = 0usize;
+    for (k, v) in group_map {
+        if k.as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("exclude-filter"))
+        {
+            count += 1;
+            if count > 1 {
+                return false;
+            }
+            if !v.is_null() && yaml_mihomo_string(v).is_none() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn collect_reachable_proxy_groups_ci(
     root: &Mapping,
     seeds: &[String],
@@ -6621,6 +6687,9 @@ fn collect_reachable_proxy_groups_ci(
             }
             let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
             if include_all_proxies {
+                if using_custom_binary || !group_has_clean_exclude_filter_slot(group_map) {
+                    all_custom_proxies_protected = true;
+                }
                 if let Some(proxies) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence) {
                     for item in proxies {
                         if let Some(m) = item.as_mapping() {
@@ -10651,8 +10720,23 @@ pub async fn fetch_controller_proxies(
     secret: &str,
     current_mode: MihomoMode,
 ) -> Result<MihomoProxiesSnapshot> {
+    fetch_controller_proxies_for_delay_url(port, secret, current_mode, None).await
+}
+
+pub async fn fetch_controller_proxies_for_delay_url(
+    port: u16,
+    secret: &str,
+    current_mode: MihomoMode,
+    delay_test_url: Option<&str>,
+) -> Result<MihomoProxiesSnapshot> {
     let (status, body) = controller_http_request(port, secret, "GET", "/proxies", None).await?;
-    parse_proxies_response(status, &body, current_mode)
+    parse_proxies_response_with_options_and_delay_url(
+        status,
+        &body,
+        current_mode,
+        current_mode == MihomoMode::Global,
+        delay_test_url,
+    )
 }
 
 pub async fn fetch_controller_proxies_all_groups(
@@ -10674,6 +10758,7 @@ fn filter_proxies_snapshot_for_ui(
     snap
 }
 
+#[cfg(test)]
 fn parse_proxies_response(
     status: u16,
     body: &[u8],
@@ -10687,11 +10772,52 @@ fn parse_proxies_response(
     )
 }
 
+fn extract_proxy_delay_ms(
+    val: &serde_json::Value,
+    delay_test_url: Option<&str>,
+) -> Option<u64> {
+    let url = delay_test_url.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_url) = url {
+        if let Some(extra_obj) = val.get("extra").and_then(|v| v.as_object()) {
+            return extra_obj
+                .get(target_url)
+                .and_then(|entry| entry.get("history"))
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.last())
+                .and_then(|item| item.get("delay"))
+                .and_then(|d| d.as_u64())
+                .filter(|&d| d > 0);
+        }
+    }
+    val.get("history")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|item| item.get("delay"))
+        .and_then(|d| d.as_u64())
+        .filter(|&d| d > 0)
+}
+
 fn parse_proxies_response_with_options(
     status: u16,
     body: &[u8],
     current_mode: MihomoMode,
     include_global: bool,
+) -> Result<MihomoProxiesSnapshot> {
+    parse_proxies_response_with_options_and_delay_url(
+        status,
+        body,
+        current_mode,
+        include_global,
+        None,
+    )
+}
+
+fn parse_proxies_response_with_options_and_delay_url(
+    status: u16,
+    body: &[u8],
+    current_mode: MihomoMode,
+    include_global: bool,
+    delay_test_url: Option<&str>,
 ) -> Result<MihomoProxiesSnapshot> {
     if !(200..300).contains(&status) {
         bail!(
@@ -10722,13 +10848,7 @@ fn parse_proxies_response_with_options(
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let delay_ms = val
-            .get("history")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.last())
-            .and_then(|item| item.get("delay"))
-            .and_then(|d| d.as_u64())
-            .filter(|&d| d > 0);
+        let delay_ms = extract_proxy_delay_ms(val, delay_test_url);
 
         nodes.insert(
             name.clone(),
@@ -12451,107 +12571,42 @@ fn collect_reachable_custom_proxy_ids(
     if custom_proxies.is_empty() || start_targets.is_empty() {
         return Vec::new();
     }
-    let groups: Vec<&Mapping> = root
-        .and_then(|r| mapping_get_ci(r, "proxy-groups"))
-        .and_then(Value::as_sequence)
-        .map(|seq| seq.iter().filter_map(Value::as_mapping).collect())
-        .unwrap_or_default();
-    let proxies: Vec<&Mapping> = root
-        .and_then(|r| mapping_get_ci(r, "proxies"))
-        .and_then(Value::as_sequence)
-        .map(|seq| seq.iter().filter_map(Value::as_mapping).collect())
-        .unwrap_or_default();
-
     let custom_ids: HashSet<Uuid> = custom_proxies.iter().map(|p| p.id).collect();
-    let mut reachable = HashSet::new();
-    let mut visited_targets: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-
-    for target in start_targets {
-        let trimmed = target.trim();
-        if !trimmed.is_empty() && visited_targets.insert(trimmed.to_string()) {
-            queue.push_back(trimmed.to_string());
-        }
+    let seeds: Vec<String> = start_targets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if seeds.is_empty() {
+        return Vec::new();
     }
 
-    while let Some(target) = queue.pop_front() {
-        if let Some(cid) = antlane_common::parse_custom_proxy_mihomo_name(&target) {
-            if custom_ids.contains(&cid) {
-                reachable.insert(cid);
-            }
-            continue;
+    let mut out: Vec<Uuid> = if let Some(root_map) = root {
+        let report = collect_reachable_proxy_groups_ci(root_map, &seeds, false, None);
+        if report.all_custom_proxies_protected {
+            custom_ids.into_iter().collect()
+        } else {
+            report
+                .protected_custom_proxy_ids
+                .into_iter()
+                .filter(|id| custom_ids.contains(id))
+                .collect()
         }
-        let matching_group = groups.iter().copied().find(|group| {
-            mapping_get_ci(group, "name")
-                .and_then(yaml_mihomo_string)
-                .map(|s| s.trim().to_string())
-                .as_deref()
-                == Some(target.as_str())
-        });
-        if let Some(group) = matching_group {
-            let includes_all_proxies = mapping_get_ci(group, "include-all")
-                .and_then(yaml_mihomo_bool)
-                == Some(true)
-                || mapping_get_ci(group, "include-all-proxies")
-                    .and_then(yaml_mihomo_bool)
-                    == Some(true);
-            if includes_all_proxies {
-                for proxy in &proxies {
-                    let is_custom = mapping_get_ci(proxy, "name")
-                        .and_then(yaml_mihomo_string)
-                        .is_some_and(|n| {
-                            n.trim()
-                                .to_ascii_lowercase()
-                                .starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
-                        });
-                    if is_custom {
-                        continue;
-                    }
-                    if let Some(dialer) = mapping_get_ci(proxy, "dialer-proxy")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if visited_targets.insert(dialer.to_string()) {
-                            queue.push_back(dialer.to_string());
-                        }
-                    }
+    } else if seeds.iter().any(|s| s.eq_ignore_ascii_case("GLOBAL")) {
+        custom_ids.into_iter().collect()
+    } else {
+        let mut reachable = HashSet::new();
+        for seed in &seeds {
+            if let Some(cid) = antlane_common::parse_custom_proxy_mihomo_name(seed) {
+                if custom_ids.contains(&cid) {
+                    reachable.insert(cid);
                 }
             }
-            if let Some(members) = mapping_get_ci(group, "proxies").and_then(Value::as_sequence) {
-                for member in members {
-                    if let Some(member_name) = yaml_mihomo_string(member)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                    {
-                        if visited_targets.insert(member_name.clone()) {
-                            queue.push_back(member_name);
-                        }
-                    }
-                }
-            }
-        } else if let Some(proxy) = proxies.iter().copied().find(|p| {
-            mapping_get_ci(p, "name")
-                .and_then(yaml_mihomo_string)
-                .map(|s| s.trim().to_string())
-                .as_deref()
-                == Some(target.as_str())
-        }) {
-            if let Some(dialer) = mapping_get_ci(proxy, "dialer-proxy")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if visited_targets.insert(dialer.to_string()) {
-                    queue.push_back(dialer.to_string());
-                }
-            }
-        } else if target == "GLOBAL" {
-            reachable.extend(custom_ids.iter().copied());
         }
-    }
+        reachable.into_iter().collect()
+    };
 
-    let mut out: Vec<Uuid> = reachable.into_iter().collect();
     out.sort();
     out
 }
@@ -19225,6 +19280,9 @@ impl MihomoManager {
         *self.next_restart_at.lock().unwrap() = None;
         self.reset_watchdog_reload_backoff();
 
+        if new_cfg.delay_test_url != existing_cfg.delay_test_url {
+            self.invalidate_proxies_reuse_ttl();
+        }
         let only_unified_delay_changed = config_changes_only_unified_delay(&existing_cfg, &new_cfg);
         if !(remove_staged_after_stop || cleanup_bundled_alias_after_stop) {
             if config_changes_only_non_runtime_yaml_fields(&existing_cfg, &new_cfg) {
@@ -22715,12 +22773,17 @@ impl MihomoManager {
         }
         let _fetch_guard = self.proxies_fetch_lock.lock().await;
         let (port, secret) = self.active_controller()?;
-        let mode = self.config.read().unwrap().mode;
+        let (mode, delay_test_url) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.mode, cfg.delay_test_url.clone())
+        };
         if let Some(cached) = self.try_reuse_fresh_proxies_snapshot(mode) {
             return Ok(cached);
         }
         let cache_epoch = self.proxies_cache_epoch.load(Ordering::Acquire);
-        let mut snap = fetch_controller_proxies(port, &secret, mode).await?;
+        let mut snap =
+            fetch_controller_proxies_for_delay_url(port, &secret, mode, Some(&delay_test_url))
+                .await?;
         snap.bindable_nodes = self.active_profile_bindable_nodes();
         self.update_cached_proxies_snapshot_with_ttl_if_epoch(cache_epoch, snap.clone(), mode);
         Ok(snap)
@@ -80739,5 +80802,421 @@ target:
 
         drop(mock);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_reachable_proxy_groups_ci_fails_closed_for_custom_binary_and_dirty_exclude_filter() {
+        let yaml_clean = r#"
+proxy-groups:
+  - name: "AllGroup"
+    type: select
+    include-all-proxies: true
+"#;
+        let root_clean: Mapping = serde_yaml::from_str(yaml_clean).unwrap();
+        let report_builtin =
+            collect_reachable_proxy_groups_ci(&root_clean, &["AllGroup".into()], false, None);
+        assert!(
+            !report_builtin.all_custom_proxies_protected,
+            "builtin core with clean exclude-filter slot excludes antlane-custom-*"
+        );
+        let report_custom_bin =
+            collect_reachable_proxy_groups_ci(&root_clean, &["AllGroup".into()], true, None);
+        assert!(
+            report_custom_bin.all_custom_proxies_protected,
+            "custom binary cannot guarantee exclusion and must fail closed"
+        );
+
+        let yaml_dup_filter = r#"
+proxy-groups:
+  - name: "AllGroup"
+    type: select
+    include-all-proxies: true
+    exclude-filter: "foo"
+    EXCLUDE-FILTER: "bar"
+"#;
+        let root_dup: Mapping = serde_yaml::from_str(yaml_dup_filter).unwrap();
+        let report_dup =
+            collect_reachable_proxy_groups_ci(&root_dup, &["AllGroup".into()], false, None);
+        assert!(
+            report_dup.all_custom_proxies_protected,
+            "duplicate case-variant exclude-filter keys must fail closed"
+        );
+
+        let yaml_non_string_filter = r#"
+proxy-groups:
+  - name: "AllGroup"
+    type: select
+    include-all-proxies: true
+    exclude-filter: ["foo"]
+"#;
+        let root_bad: Mapping = serde_yaml::from_str(yaml_non_string_filter).unwrap();
+        let report_bad =
+            collect_reachable_proxy_groups_ci(&root_bad, &["AllGroup".into()], false, None);
+        assert!(
+            report_bad.all_custom_proxies_protected,
+            "non-string exclude-filter value must fail closed"
+        );
+    }
+
+    #[test]
+    fn compute_system_updater_runtime_route_tracks_inline_provider_dialer_chain() {
+        let sub_id = Uuid::new_v4();
+        let chained_id = Uuid::new_v4();
+        let free_id = Uuid::new_v4();
+        let chained_name = custom_proxy_mihomo_name(chained_id);
+        let make_custom = |id: Uuid, port: u16| ProxyServerConfig {
+            id,
+            name: format!("Custom-{port}"),
+            protocol: ProxyProtocol::Socks5,
+            host: "203.0.113.10".to_string(),
+            port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let yaml = format!(
+            r#"
+proxy-providers:
+  InlineChain:
+    type: inline
+    payload:
+      - name: "ExitViaInline"
+        type: ss
+        server: 198.51.100.40
+        port: 8388
+        cipher: aes-128-gcm
+        password: secret
+        dialer-proxy: "{chained_name}"
+proxy-groups:
+  - name: "Updates"
+    type: select
+    include-all: true
+rules:
+  - MATCH,Updates
+"#
+        );
+        let base_proxies = vec![make_custom(chained_id, 1080), make_custom(free_id, 2080)];
+        let free_changed = vec![make_custom(chained_id, 1080), make_custom(free_id, 2099)];
+        let chained_changed = vec![make_custom(chained_id, 1099), make_custom(free_id, 2080)];
+        let pinned = SystemUpdaterRoutingMode::PinnedTarget("Updates".into());
+
+        let fp_base = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned,
+            Some(sub_id),
+            Some(&yaml),
+            &[],
+            &base_proxies,
+        );
+        let fp_free_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned,
+            Some(sub_id),
+            Some(&yaml),
+            &[],
+            &free_changed,
+        );
+        let fp_chained_changed = compute_system_updater_runtime_route(
+            MihomoMode::Rule,
+            &pinned,
+            Some(sub_id),
+            Some(&yaml),
+            &[],
+            &chained_changed,
+        );
+        assert_eq!(
+            fp_base, fp_free_changed,
+            "unrelated custom proxy edit must not alter inline-provider fingerprint"
+        );
+        assert_ne!(
+            fp_base, fp_chained_changed,
+            "custom proxy reached via include-all -> inline provider -> dialer-proxy must alter fingerprint"
+        );
+    }
+
+    #[test]
+    fn parse_proxies_response_filters_delay_by_url_extra_history() {
+        let gstatic = "https://www.gstatic.com/generate_204";
+        let cf = "https://cp.cloudflare.com/generate_204";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "proxies": {
+                "NodeA": {
+                    "type": "Shadowsocks",
+                    "udp": true,
+                    "history": [{ "delay": 123 }],
+                    "extra": {
+                        "https://www.gstatic.com/generate_204": {
+                            "history": [{ "delay": 123 }]
+                        }
+                    }
+                },
+                "NodeB": {
+                    "type": "Shadowsocks",
+                    "udp": true,
+                    "history": [{ "delay": 200 }],
+                    "extra": {
+                        "https://www.gstatic.com/generate_204": {
+                            "history": [{ "delay": 200 }]
+                        },
+                        "https://cp.cloudflare.com/generate_204": {
+                            "history": [{ "delay": 88 }]
+                        }
+                    }
+                },
+                "LegacyNode": {
+                    "type": "Socks5",
+                    "udp": true,
+                    "history": [{ "delay": 55 }]
+                }
+            }
+        }))
+        .unwrap();
+
+        let snap_gstatic = parse_proxies_response_with_options_and_delay_url(
+            200,
+            &body,
+            MihomoMode::Rule,
+            false,
+            Some(gstatic),
+        )
+        .unwrap();
+        assert_eq!(snap_gstatic.nodes["NodeA"].delay_ms, Some(123));
+        assert_eq!(snap_gstatic.nodes["NodeB"].delay_ms, Some(200));
+        assert_eq!(snap_gstatic.nodes["LegacyNode"].delay_ms, Some(55));
+
+        let snap_cf = parse_proxies_response_with_options_and_delay_url(
+            200,
+            &body,
+            MihomoMode::Rule,
+            false,
+            Some(cf),
+        )
+        .unwrap();
+        assert_eq!(
+            snap_cf.nodes["NodeA"].delay_ms, None,
+            "NodeA has no Cloudflare delay in extra and must not leak gstatic history"
+        );
+        assert_eq!(snap_cf.nodes["NodeB"].delay_ms, Some(88));
+        assert_eq!(snap_cf.nodes["LegacyNode"].delay_ms, Some(55));
+    }
+
+    #[tokio::test]
+    async fn verify_real_mihomo_include_all_isolation_empty_fallback_and_per_url_delay() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        let in_ci = std::env::var_os("CI").is_some();
+        if !bin.is_file() {
+            if in_ci {
+                panic!("Expected bundled runtime/mihomo/x64/mihomo.exe in CI");
+            }
+            return;
+        }
+        // Probe loopback TCP bind/connect (blocked in standard Windows sandbox)
+        let tcp_probe = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("TCP probe bind failed: {e}"),
+        };
+        let probe_port = tcp_probe.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = tcp_probe.accept().await;
+        });
+        match TcpStream::connect(("127.0.0.1", probe_port)).await {
+            Ok(mut probe) => {
+                let _ = probe.shutdown().await;
+            }
+            Err(e) if !in_ci && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                accept_task.abort();
+                return;
+            }
+            Err(e) => panic!("TCP probe connect failed: {e}"),
+        }
+        accept_task.abort();
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane-p0-real-mihomo-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let custom_proxy = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "IsolatedCustom".to_string(),
+            protocol: ProxyProtocol::Socks5,
+            host: "203.0.113.10".to_string(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+        };
+        let custom_name = custom_proxy_mihomo_name(custom_proxy.id);
+
+        // Start a local HTTP 204 mock server for real per-URL delay testing
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let alloc_free = |used: &HashSet<u16>| -> Result<u16> {
+            for _ in 0..32 {
+                let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+                let p = l.local_addr()?.port();
+                drop(l);
+                if p > 0 && !used.contains(&p) {
+                    return Ok(p);
+                }
+            }
+            bail!("failed allocating free port")
+        };
+
+        // Case A: Profile with ONLY a custom proxy (no subscription nodes) -> include-all group
+        // must NOT select the custom proxy and must NOT fall back to COMPATIBLE (must be REJECT).
+        let mut used = HashSet::new();
+        let ctrl_a = alloc_free(&used).unwrap();
+        used.insert(ctrl_a);
+        let socks_a = alloc_free(&used).unwrap();
+        used.insert(socks_a);
+        let secret_a = "p0-secret-a";
+        let built_a = build_runtime_yaml_with_custom_proxies(
+            Some(
+                "proxy-groups:\n  - name: \"OnlyAll\"\n    type: select\n    include-all: true\nrules:\n  - MATCH,OnlyAll\n",
+            ),
+            &MihomoConfig::default(),
+            false,
+            socks_a,
+            "s",
+            ctrl_a,
+            secret_a,
+            None,
+            &[],
+            std::slice::from_ref(&custom_proxy),
+        )
+        .unwrap();
+        let yaml_a_path = dir.join("case_a.yaml");
+        fs::write(&yaml_a_path, &built_a.yaml).unwrap();
+        let mut child_a = std::process::Command::new(&bin)
+            .args(["-d", dir.to_str().unwrap(), "-f", yaml_a_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut snap_a = None;
+        for _ in 0..40 {
+            if let Ok(s) = fetch_controller_proxies_all_groups(ctrl_a, secret_a, MihomoMode::Rule).await {
+                snap_a = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = child_a.kill();
+        let _ = child_a.wait();
+        let snap_a = snap_a.expect("real mihomo should serve /proxies for case A");
+        let only_all = snap_a.groups.iter().find(|g| g.name == "OnlyAll").unwrap();
+        assert_eq!(
+            only_all.now, "REJECT",
+            "filtered-empty include-all group must fall back to REJECT, not COMPATIBLE or custom proxy (all={:?})",
+            only_all.all
+        );
+        assert!(!only_all.all.contains(&custom_name));
+
+        // Case B: Hostile narrow exclude-filter containing the literal pattern substring must
+        // STILL exclude custom proxy while keeping SubNode; and /proxies delay history is isolated
+        // per test URL via `extra`.
+        let ctrl_b = alloc_free(&used).unwrap();
+        used.insert(ctrl_b);
+        let socks_b = alloc_free(&used).unwrap();
+        used.insert(socks_b);
+        let secret_b = "p0-secret-b";
+        let built_b = build_runtime_yaml_with_custom_proxies(
+            Some(
+                "proxies:\n  - name: \"SubNode\"\n    type: ss\n    server: 198.51.100.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: \"HostileAll\"\n    type: select\n    include-all-proxies: true\n    exclude-filter: \"nevermatch^antlane-(?:xp|custom)-\"\nrules:\n  - MATCH,HostileAll\n",
+            ),
+            &MihomoConfig::default(),
+            false,
+            socks_b,
+            "s",
+            ctrl_b,
+            secret_b,
+            None,
+            &[],
+            std::slice::from_ref(&custom_proxy),
+        )
+        .unwrap();
+        let yaml_b_path = dir.join("case_b.yaml");
+        fs::write(&yaml_b_path, &built_b.yaml).unwrap();
+        let mut child_b = std::process::Command::new(&bin)
+            .args(["-d", dir.to_str().unwrap(), "-f", yaml_b_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut snap_b = None;
+        for _ in 0..40 {
+            if let Ok(s) = fetch_controller_proxies_all_groups(ctrl_b, secret_b, MihomoMode::Rule).await {
+                snap_b = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let snap_b = snap_b.expect("real mihomo should serve /proxies for case B");
+        let hostile_all = snap_b.groups.iter().find(|g| g.name == "HostileAll").unwrap();
+        assert!(hostile_all.all.contains(&"SubNode".to_string()));
+        assert!(
+            !hostile_all.all.contains(&custom_name),
+            "hostile exclude-filter must not let custom proxy leak into HostileAll: {:?}",
+            hostile_all.all
+        );
+
+        let url_a = format!("http://127.0.0.1:{mock_port}/a");
+        let url_b = format!("http://127.0.0.1:{mock_port}/b");
+        let delay_a = test_controller_proxy_delay(ctrl_b, secret_b, "DIRECT", &url_a, 3000)
+            .await
+            .expect("delay test against local HTTP 204 mock should succeed");
+        assert!(delay_a > 0 || delay_a == 0);
+        let snap_url_a =
+            fetch_controller_proxies_for_delay_url(ctrl_b, secret_b, MihomoMode::Rule, Some(&url_a))
+                .await
+                .unwrap();
+        let snap_url_b =
+            fetch_controller_proxies_for_delay_url(ctrl_b, secret_b, MihomoMode::Rule, Some(&url_b))
+                .await
+                .unwrap();
+        assert!(
+            snap_url_a.nodes["DIRECT"].delay_ms.is_some(),
+            "delay tested for url_a should appear when querying with url_a"
+        );
+        assert_eq!(
+            snap_url_b.nodes["DIRECT"].delay_ms, None,
+            "delay tested for url_a must NOT leak when querying with url_b"
+        );
+
+        let _ = child_b.kill();
+        let _ = child_b.wait();
+        mock_task.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -720,6 +720,14 @@ export function SettingsPage({
     await onSaveMihomoPatch({ mixed_port: parsed });
   };
 
+  const restorePersistedDelayTestUrl = () => {
+    const raw = status?.mihomo?.config.delay_test_url ?? DELAY_TEST_PRESET_GSTATIC;
+    const effective = raw.trim() || DELAY_TEST_PRESET_GSTATIC;
+    setDelayTestUrlMode(resolveDelayTestUrlMode(effective));
+    setDelayTestUrlInput(effective);
+    delayTestUrlDirtyRef.current = false;
+  };
+
   const handleSelectDelayTestUrlMode = async (mode: DelayTestUrlMode) => {
     onError(null);
     setDelayTestUrlMode(mode);
@@ -735,6 +743,8 @@ export function SettingsPage({
     const ok = await onSaveMihomoPatch({ delay_test_url: presetUrl });
     if (ok) {
       delayTestUrlDirtyRef.current = false;
+    } else {
+      restorePersistedDelayTestUrl();
     }
   };
 
@@ -749,6 +759,8 @@ export function SettingsPage({
       });
       if (ok) {
         delayTestUrlDirtyRef.current = false;
+      } else {
+        restorePersistedDelayTestUrl();
       }
       return;
     }
@@ -774,6 +786,11 @@ export function SettingsPage({
     setDelayTestTimeoutInput(String(parsed));
     const ok = await onSaveMihomoPatch({ delay_test_timeout_ms: parsed });
     if (ok) {
+      delayTestTimeoutDirtyRef.current = false;
+    } else if (rawValue !== undefined) {
+      setDelayTestTimeoutInput(
+        String(status?.mihomo?.config.delay_test_timeout_ms ?? 5000),
+      );
       delayTestTimeoutDirtyRef.current = false;
     }
   };
