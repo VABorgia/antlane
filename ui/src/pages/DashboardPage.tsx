@@ -32,6 +32,7 @@ import {
   type AiServiceProbeResult,
   type AppRule,
   type DefaultAppPolicy,
+  type DnsProxyScope,
   type EngineStatus,
   type ExitIpInfo,
   type ExitIpNetworkType,
@@ -588,6 +589,47 @@ export function orderLanesForDisplay<T extends { idle?: boolean }>(
   const visible =
     remaining > 0 ? [...active, ...idle.slice(0, remaining)] : active;
   return { visible, overflow: 0 };
+}
+
+export type DirectLaneSubKey =
+  | "dash.laneDirectSub"
+  | "dash.laneDirectSubDefault"
+  | "dash.laneDirectSubDefaultLocalDns"
+  | "dash.laneDirectSubAllowLocalDns";
+
+export interface DirectLaneSubInput {
+  serviceOffline: boolean;
+  engineEnabled: boolean;
+  windivertLoaded: boolean;
+  defaultPolicyType: DefaultAppPolicy["type"];
+  dnsScope?: DnsProxyScope | null;
+  dnsFailClosed?: boolean;
+  dnsIntercepting: boolean;
+}
+
+export function resolveDirectLaneSubKey(
+  input: DirectLaneSubInput,
+): DirectLaneSubKey {
+  if (input.serviceOffline || !input.engineEnabled) {
+    return "dash.laneDirectSub";
+  }
+  const isDefaultDirect = input.defaultPolicyType === "direct";
+  const dnsFailClosedBlocking = Boolean(
+    input.windivertLoaded &&
+      input.dnsScope === "system_transparent" &&
+      input.dnsFailClosed &&
+      !input.dnsIntercepting,
+  );
+  const dnsOnDirect = !input.dnsIntercepting && !dnsFailClosedBlocking;
+
+  if (isDefaultDirect) {
+    return dnsOnDirect
+      ? "dash.laneDirectSubDefaultLocalDns"
+      : "dash.laneDirectSubDefault";
+  }
+  return dnsOnDirect
+    ? "dash.laneDirectSubAllowLocalDns"
+    : "dash.laneDirectSub";
 }
 
 function readStoredMaskExitIp(): boolean {
@@ -1294,6 +1336,29 @@ export function DashboardPage({
         .join(" · ")
     : null;
 
+  const dnsCfg = mihomoCfg?.dns;
+  const dnsPortReady = Boolean(
+    mihomo?.internal_dns_ready ?? mihomo?.internal_dns_port,
+  );
+  const dnsIntercepting = Boolean(
+    !serviceOffline &&
+      engineEnabled &&
+      windivertLoaded &&
+      mihomoHealthy &&
+      dnsPortReady &&
+      dnsCfg &&
+      dnsCfg.scope !== "off",
+  );
+  const directLaneSubKey = resolveDirectLaneSubKey({
+    serviceOffline,
+    engineEnabled,
+    windivertLoaded,
+    defaultPolicyType: activeDefaultPolicy.type,
+    dnsScope: dnsCfg?.scope,
+    dnsFailClosed: dnsCfg?.fail_closed,
+    dnsIntercepting,
+  });
+
   const laneOutputs: LaneOutput[] = [
     {
       kind: "proxy",
@@ -1307,7 +1372,7 @@ export function DashboardPage({
     {
       kind: "direct",
       title: t("dash.laneDirect"),
-      sub: t("dash.laneDirectSub"),
+      sub: t(directLaneSubKey),
       count: null,
       active: laneModel.targets.has("direct") || mihomoMode === "direct",
     },
@@ -1823,7 +1888,6 @@ export function DashboardPage({
             >
               <span className="dash-kv-key">{t("dash.dnsGuardLabel")}</span>
               {(() => {
-                const dnsCfg = mihomoCfg?.dns;
                 if (!status) {
                   return <Badge tone="neutral">-</Badge>;
                 }
@@ -1838,16 +1902,6 @@ export function DashboardPage({
                   dnsCfg.enhanced_mode === "fake_ip"
                     ? t("dash.dnsFakeIp")
                     : t("dash.dnsRedirHost");
-                const dnsPortReady = Boolean(
-                  mihomo?.internal_dns_ready ?? mihomo?.internal_dns_port,
-                );
-                const dnsIntercepting = Boolean(
-                  !serviceOffline &&
-                    engineEnabled &&
-                    windivertLoaded &&
-                    mihomoHealthy &&
-                    dnsPortReady,
-                );
                 if (dnsIntercepting) {
                   const portSuffix = mihomo?.internal_dns_port
                     ? ` :${mihomo.internal_dns_port}`
