@@ -2714,6 +2714,8 @@ export function RulesPage({
               size="sm"
               variant="primary"
               disabled={inboundAddDisabled}
+              uacLocked={inboundAddUac}
+              onUacElevate={onRelaunchAsAdmin}
               title={inboundAddTitle}
               onClick={handleOpenAddInbound}
             >

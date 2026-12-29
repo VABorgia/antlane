@@ -595,7 +595,8 @@ export function SystemLogsPage({
       setNowDate((prev) =>
         prev.getFullYear() === next.getFullYear() &&
         prev.getMonth() === next.getMonth() &&
-        prev.getDate() === next.getDate()
+        prev.getDate() === next.getDate() &&
+        prev.getTimezoneOffset() === next.getTimezoneOffset()
           ? prev
           : next,
       );
@@ -646,7 +647,18 @@ export function SystemLogsPage({
             <Button
               size="sm"
               variant="warn"
-              disabled={activeSubTab === "mihomo" && serviceOffline}
+              disabled={
+                activeSubTab === "mihomo" &&
+                (adminLocked && !serviceActuallyOffline
+                  ? relaunchingAdmin
+                  : serviceOffline)
+              }
+              uacLocked={
+                activeSubTab === "mihomo" &&
+                adminLocked &&
+                !serviceActuallyOffline
+              }
+              onUacElevate={onRelaunchAsAdmin}
               title={
                 activeSubTab === "mihomo"
                   ? getAdminRequiredTooltip(t, adminLocked)

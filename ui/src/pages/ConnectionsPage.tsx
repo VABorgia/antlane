@@ -692,7 +692,8 @@ export function ConnectionsPage({
       setNowDate((prev) =>
         prev.getFullYear() === next.getFullYear() &&
         prev.getMonth() === next.getMonth() &&
-        prev.getDate() === next.getDate()
+        prev.getDate() === next.getDate() &&
+        prev.getTimezoneOffset() === next.getTimezoneOffset()
           ? prev
           : next,
       );

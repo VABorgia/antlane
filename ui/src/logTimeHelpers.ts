@@ -19,6 +19,7 @@ function getFullDateTimeFormatter(locale: Locale): Intl.DateTimeFormat {
       minute: "2-digit",
       second: "2-digit",
       hourCycle: "h23",
+      timeZone: "UTC",
     });
     fullDateTimeFormatterCache.set(locale, formatter);
   }
@@ -74,7 +75,17 @@ export function formatLogRowTimestamp(
     ? `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${timePart}`
     : timePart;
 
-  const fullTitle = getFullDateTimeFormatter(locale).format(date);
+  const localWallClockUtc = new Date(
+    Date.UTC(
+      date.getFullYear(),
+      date.getMonth(),
+      date.getDate(),
+      date.getHours(),
+      date.getMinutes(),
+      date.getSeconds(),
+    ),
+  );
+  const fullTitle = getFullDateTimeFormatter(locale).format(localWallClockUtc);
 
   return { text, isNonToday, fullTitle };
 }

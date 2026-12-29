@@ -77,6 +77,7 @@ before(async () => {
         } from "./src/pages/AutomationPage.tsx";
         export { RulesPage } from "./src/pages/RulesPage.tsx";
         export { ConnectionsPage } from "./src/pages/ConnectionsPage.tsx";
+        export { SystemLogsPage } from "./src/pages/SystemLogsPage.tsx";
         export { TrafficStatsPage } from "./src/pages/TrafficStatsPage.tsx";
         export {
           DEFAULT_PRESET_ID,
@@ -1651,6 +1652,18 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.equal(wslTargetBtns.length, 1, "Expected 1 WSL target combobox button");
     assert.ok(wslTargetBtns[0].includes('data-uac-locked="true"'));
     assert.ok(!wslTargetBtns[0].includes('disabled=""'));
+    const addInboundButtons = (
+      inboundsHtml.match(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?<\/button>/g) ?? []
+    ).filter((b) => b.replace(/<[^>]+>/g, "").trim() === t("rules.inboundAddBtn"));
+    assert.ok(
+      addInboundButtons.length >= 2,
+      `Expected at least 2 Add Inbound buttons (header + section), got ${addInboundButtons.length}`,
+    );
+    for (const btn of addInboundButtons) {
+      assert.ok(btn.includes('data-uac-locked="true"'), `Missing data-uac-locked on Add Inbound button: ${btn}`);
+      assert.ok(btn.includes("uac-shield-icon"), `Missing UAC shield on Add Inbound button: ${btn}`);
+      assert.ok(!btn.includes('disabled=""'), `Expected clickable UAC Add Inbound button: ${btn}`);
+    }
     assert.ok(inboundsHtml.includes("0.0.0.0:7901"));
     assert.ok(inboundsHtml.includes("已启用认证"));
     assert.ok(inboundsHtml.includes("防串线"));
@@ -1717,6 +1730,29 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(clearLogsBtn.includes('data-uac-locked="true"'));
     assert.ok(clearLogsBtn.includes("uac-shield-icon"));
     assert.ok(!clearLogsBtn.includes('disabled=""'));
+
+    const sysLogsHtml = renderToStaticMarkup(
+      React.createElement(mod.SystemLogsPage, {
+        activeSubTab: "mihomo",
+        onSubTabChange: () => {},
+        status: makeStatus({ user_scoped: true }),
+        serviceOffline: true,
+        serviceActuallyOffline: false,
+        isElevated: false,
+        relaunchingAdmin: false,
+        onRelaunchAsAdmin: () => {},
+        windowsServiceState: "running",
+        appVersion: "1.7.1",
+        locale: "zh-CN",
+        t,
+        onOpenSettings: () => {},
+        onError: () => {},
+      }),
+    );
+    const clearMihomoViewBtn = findSingleButtonByText(sysLogsHtml, t("logs.clearBtn"));
+    assert.ok(clearMihomoViewBtn.includes('data-uac-locked="true"'));
+    assert.ok(clearMihomoViewBtn.includes("uac-shield-icon"));
+    assert.ok(!clearMihomoViewBtn.includes('disabled=""'));
   });
 
   it("distinguishes core_down without Kill Switch from locked with Kill Switch", () => {

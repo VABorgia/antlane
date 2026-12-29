@@ -115,6 +115,28 @@ describe("logTimeHelpers", () => {
       true,
     );
   });
+
+  it("keeps fullTitle wall-clock time aligned with inline text when TZ changes at runtime", () => {
+    const originalTz = process.env.TZ;
+    const ts = Date.UTC(2026, 11, 29, 20, 15, 0);
+    try {
+      process.env.TZ = "UTC";
+      const utcRes = mod.formatLogRowTimestamp(ts, "en", new Date(ts));
+      assert.equal(utcRes.text, "20:15:00");
+      assert.ok(utcRes.fullTitle.includes("20:15:00"), utcRes.fullTitle);
+
+      process.env.TZ = "Asia/Shanghai";
+      const shRes = mod.formatLogRowTimestamp(ts, "en", new Date(ts));
+      assert.equal(shRes.text, "04:15:00");
+      assert.ok(shRes.fullTitle.includes("04:15:00"), shRes.fullTitle);
+    } finally {
+      if (originalTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = originalTz;
+      }
+    }
+  });
 });
 
 describe("sidebarState helpers", () => {
