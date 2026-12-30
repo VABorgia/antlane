@@ -7054,7 +7054,17 @@ struct ReachableProxyGroupsReport {
     all_custom_proxies_protected: bool,
     protected: HashSet<String>,
     protected_custom_proxy_ids: HashSet<Uuid>,
+    protected_cross_profile_ids: HashSet<Uuid>,
     touched_providers: bool,
+}
+
+/// Matches the runtime `exclude-filter` regex `(?i)^antlane-(?:xp|custom|ks)-` WITHOUT `.trim()`
+/// so leading-space spoof names remain conservatively scanned in `include-all` groups.
+fn is_internal_excluded_proxy_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        || lower.starts_with("antlane-xp-")
+        || lower.starts_with("antlane-ks-")
 }
 
 fn group_has_clean_exclude_filter_slot(group_map: &Mapping) -> bool {
@@ -7087,6 +7097,7 @@ fn collect_reachable_proxy_groups_ci(
     let mut touched_providers = false;
     let mut protected = HashSet::new();
     let mut protected_custom_proxy_ids = HashSet::new();
+    let mut protected_cross_profile_ids = HashSet::new();
     let mut visited = HashSet::new();
     let mut queue: Vec<String> = Vec::new();
     for seed in seeds {
@@ -7128,13 +7139,24 @@ fn collect_reachable_proxy_groups_ci(
             }
             let (include_all_proxies, _, _) = group_has_dynamic_sources(root, group_map);
             if include_all_proxies {
-                if using_custom_binary || !group_has_clean_exclude_filter_slot(group_map) {
+                let internal_excluded =
+                    !using_custom_binary && group_has_clean_exclude_filter_slot(group_map);
+                if !internal_excluded {
                     *all_custom_proxies_protected = true;
                 }
                 if let Some(proxies) = mapping_get_ci(root, "proxies").and_then(Value::as_sequence)
                 {
                     for item in proxies {
                         if let Some(m) = item.as_mapping() {
+                            if internal_excluded {
+                                if let Some(name) =
+                                    mapping_get_ci(m, "name").and_then(yaml_mihomo_string)
+                                {
+                                    if is_internal_excluded_proxy_name(&name) {
+                                        continue;
+                                    }
+                                }
+                            }
                             match checked_yaml_dialer_proxy(m) {
                                 Ok(Some(dp)) => queue.push(dp),
                                 Ok(None) => {}
@@ -7196,6 +7218,14 @@ fn collect_reachable_proxy_groups_ci(
         }
         if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
             protected_custom_proxy_ids.insert(cid);
+            let exact_proxies = find_static_proxy_mappings_exact(root, &cur);
+            if !exact_proxies.is_empty() {
+                inspect_matched_proxies(exact_proxies, &mut queue, &mut all_groups_protected);
+            }
+            continue;
+        }
+        if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(&cur) {
+            protected_cross_profile_ids.insert(pid);
             let exact_proxies = find_static_proxy_mappings_exact(root, &cur);
             if !exact_proxies.is_empty() {
                 inspect_matched_proxies(exact_proxies, &mut queue, &mut all_groups_protected);
@@ -7302,6 +7332,7 @@ fn collect_reachable_proxy_groups_ci(
         all_custom_proxies_protected: all_custom_proxies_protected || all_groups_protected,
         protected,
         protected_custom_proxy_ids,
+        protected_cross_profile_ids,
         touched_providers,
     }
 }
@@ -22139,74 +22170,13 @@ impl MihomoManager {
 
     fn system_updater_pins_cross_profile(&self, profile_id: Uuid) -> bool {
         let sys_upd = self.system_updater.read().unwrap().clone();
-        if !sys_upd.enabled {
-            return false;
+        let (all_protected, _custom_ids, cross_profile_ids) =
+            self.collect_system_updater_reachable_report(&sys_upd);
+        if cross_profile_ids.contains(&profile_id) {
+            return true;
         }
-        let custom_proxies = self.custom_proxies.read().unwrap().clone();
-        let any_custom_reaches_profile = |all_protected: bool, reachable_ids: &HashSet<Uuid>| -> bool {
-            if all_protected {
-                return custom_proxies.iter().any(|p| {
-                    let name = custom_proxy_mihomo_name(p.id);
-                    analyze_custom_proxy_chain_external_deps(&name, &custom_proxies)
-                        .cross_profile_ids
-                        .contains(&profile_id)
-                });
-            }
-            reachable_ids.iter().any(|&cid| {
-                let name = custom_proxy_mihomo_name(cid);
-                analyze_custom_proxy_chain_external_deps(&name, &custom_proxies)
-                    .cross_profile_ids
-                    .contains(&profile_id)
-            })
-        };
-
-        if let Some(target) = sys_upd
-            .target_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if parse_cross_profile_node_mihomo_name(target)
-                .is_some_and(|(pid, _)| pid == profile_id)
-            {
-                return true;
-            }
-            if parse_custom_proxy_mihomo_name(target).is_some()
-                && analyze_custom_proxy_chain_external_deps(target, &custom_proxies)
-                    .cross_profile_ids
-                    .contains(&profile_id)
-            {
-                return true;
-            }
-            // Also check transitive reachability via active profile (e.g. Group -> custom-A -> xp-n-*).
-            let (all_protected, reachable_ids) =
-                self.collect_system_updater_reachable_custom_proxy_ids(&sys_upd);
-            return any_custom_reaches_profile(all_protected, &reachable_ids);
-        }
-
-        // Automatic routing (no target_override): align strictly with `resolve_system_updater_routing_mode`.
-        let has_profile = self.registry_error.read().unwrap().is_some()
-            || self
-                .read_effective_profile_yaml()
-                .map(|(_, has)| has)
-                .unwrap_or(true);
-        if has_profile {
-            let (all_protected, reachable_ids) =
-                self.collect_system_updater_reachable_custom_proxy_ids(&sys_upd);
-            return any_custom_reaches_profile(all_protected, &reachable_ids);
-        }
-
-        let default_proxy_id = *self.default_proxy_id.read().unwrap();
-        if let Some(fb_id) =
-            resolve_system_updater_fallback_proxy_id(&sys_upd, default_proxy_id, &custom_proxies)
-        {
-            let name = custom_proxy_mihomo_name(fb_id);
-            if analyze_custom_proxy_chain_external_deps(&name, &custom_proxies)
-                .cross_profile_ids
-                .contains(&profile_id)
-            {
-                return true;
-            }
+        if all_protected {
+            return self.is_profile_referenced_by_cross_profile_targets(profile_id);
         }
         false
     }
@@ -27302,39 +27272,47 @@ impl MihomoManager {
         self.collect_system_updater_reachable_custom_proxy_ids(&view)
     }
 
-    pub(crate) fn collect_system_updater_reachable_custom_proxy_ids(
+    fn collect_system_updater_reachable_report(
         &self,
         sys_upd: &SystemUpdaterProxyConfig,
-    ) -> (bool, HashSet<Uuid>) {
+    ) -> (bool, HashSet<Uuid>, HashSet<Uuid>) {
         if !sys_upd.enabled {
-            return (false, HashSet::new());
+            return (false, HashSet::new(), HashSet::new());
         }
         if self.registry_error.read().unwrap().is_some()
             || self.template_registry_error.read().unwrap().is_some()
         {
-            return (true, HashSet::new());
+            return (true, HashSet::new(), HashSet::new());
         }
         let cfg = self.config.read().unwrap().clone();
         let Ok((effective_yaml, has_profile)) = self.read_effective_profile_yaml() else {
-            return (true, HashSet::new());
+            return (true, HashSet::new(), HashSet::new());
         };
-        if !has_profile {
-            return (false, HashSet::new());
-        }
         let source = effective_yaml
             .as_deref()
             .unwrap_or(minimal_skeleton_yaml());
         let Ok(mut val) = serde_yaml::from_str::<Value>(source) else {
-            return (true, HashSet::new());
+            return (true, HashSet::new(), HashSet::new());
         };
         if apply_yaml_merge_recursive(&mut val).is_err() {
-            return (true, HashSet::new());
+            return (true, HashSet::new(), HashSet::new());
         }
+        let bindings = self.rule_bindings.read().unwrap().clone();
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
-        let cross_profile_proxies =
-            self.resolve_cross_profile_proxies_for_policy_and_custom(sys_upd, &custom_proxies);
+        let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
+            &bindings,
+            &ks_rules,
+            &custom_listeners,
+            &wsl_proxy,
+            sys_upd,
+            &custom_proxies,
+            None,
+        );
         let Some(root) = val.as_mapping_mut() else {
-            return (true, HashSet::new());
+            return (true, HashSet::new(), HashSet::new());
         };
         inject_cross_profile_proxies(root, &cross_profile_proxies);
         let _ = inject_custom_proxies(root, &custom_proxies);
@@ -27350,8 +27328,18 @@ impl MihomoManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            vec![target.to_string()]
-        } else {
+            let mut s = vec![target.to_string()];
+            if parse_custom_proxy_mihomo_name(target).is_some() {
+                for ext in analyze_custom_proxy_chain_external_deps(target, &custom_proxies)
+                    .external_targets
+                {
+                    if !s.contains(&ext) {
+                        s.push(ext);
+                    }
+                }
+            }
+            s
+        } else if has_profile {
             let mut seeds = Vec::new();
             let mut visited_subrules = HashSet::new();
             if !cfg.custom_rules.is_empty() {
@@ -27375,14 +27363,37 @@ impl MihomoManager {
                 seeds.push("GLOBAL".to_string());
             }
             seeds
+        } else {
+            let default_proxy_id = *self.default_proxy_id.read().unwrap();
+            let Some(fb_id) = resolve_system_updater_fallback_proxy_id(
+                sys_upd,
+                default_proxy_id,
+                &custom_proxies,
+            ) else {
+                return (false, HashSet::new(), HashSet::new());
+            };
+            let fb_name = custom_proxy_mihomo_name(fb_id);
+            let mut s = vec![fb_name.clone()];
+            for ext in
+                analyze_custom_proxy_chain_external_deps(&fb_name, &custom_proxies).external_targets
+            {
+                if !s.contains(&ext) {
+                    s.push(ext);
+                }
+            }
+            s
         };
 
         let report = collect_reachable_proxy_groups_ci(root, &seeds, using_custom_binary, None);
         let mut protected_ids = report.protected_custom_proxy_ids;
+        let mut protected_xp_ids = report.protected_cross_profile_ids;
         // Also close transitively over raw `custom_proxies` `dialer_proxy` edges in case an
-        // upstream custom node was omitted from `root` (e.g. cross-profile hop not injected here).
+        // upstream custom node was omitted from `root` (e.g. broken or uninjected hop).
         let mut queue: VecDeque<Uuid> = protected_ids.iter().copied().collect();
         while let Some(cid) = queue.pop_front() {
+            let cname = custom_proxy_mihomo_name(cid);
+            let deps = analyze_custom_proxy_chain_external_deps(&cname, &custom_proxies);
+            protected_xp_ids.extend(deps.cross_profile_ids);
             if let Some(dp_id) = custom_proxies
                 .iter()
                 .find(|p| p.id == cid)
@@ -27394,7 +27405,20 @@ impl MihomoManager {
                 }
             }
         }
-        (report.all_custom_proxies_protected, protected_ids)
+        (
+            report.all_custom_proxies_protected,
+            protected_ids,
+            protected_xp_ids,
+        )
+    }
+
+    pub(crate) fn collect_system_updater_reachable_custom_proxy_ids(
+        &self,
+        sys_upd: &SystemUpdaterProxyConfig,
+    ) -> (bool, HashSet<Uuid>) {
+        let (all_protected, custom_ids, _xp_ids) =
+            self.collect_system_updater_reachable_report(sys_upd);
+        (all_protected, custom_ids)
     }
 }
 
@@ -84042,5 +84066,97 @@ rules:
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&tmp_no_prof);
+    }
+
+    #[tokio::test]
+    async fn round3_direct_xp_group_member_and_include_all_excludes_unrelated_internal_proxies() {
+        // --- 1. Group -> antlane-xp-n-<profB>-NodeX (direct cross-profile member) ---
+        let tmp = std::env::temp_dir().join(format!("antlane-r3-xp-{}", Uuid::new_v4()));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let prof_b_yaml = "proxies:\n  - name: NodeX\n    type: ss\n    server: 198.51.100.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,NodeX\n";
+        let prof_b = mgr
+            .import_local_yaml("ProfB".into(), prof_b_yaml.to_string(), true)
+            .await
+            .unwrap();
+        let xp_name = cross_profile_node_mihomo_name(prof_b.id, "NodeX").unwrap();
+
+        let prof_a_yaml = format!(
+            "proxies:\n  - name: Normal\n    type: ss\n    server: 198.51.100.10\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: UpdateGroup\n    type: select\n    proxies: [\"{xp_name}\"]\n  - name: GroupAll\n    type: select\n    include-all: true\nrules:\n  - MATCH,Normal\n"
+        );
+        let _prof_a = mgr
+            .import_local_yaml("ProfA".into(), prof_a_yaml, true)
+            .await
+            .unwrap();
+        let upd_group = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("UpdateGroup".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        *mgr.system_updater.write().unwrap() = upd_group;
+        assert!(
+            mgr.system_updater_pins_cross_profile(prof_b.id),
+            "Group -> xp-n-<profB> must lock profB"
+        );
+        assert!(mgr.delete_profile_for_caller(prof_b.id, true, false).await.is_err());
+
+        // --- 2. GroupAll (include-all: true) with built-in binary and clean exclude-filter
+        //        must NOT falsely pull in unrelated custom-A -> custom-B -> xp-n-<profB> ---
+        let custom_b = p1_test_socks_proxy(Uuid::new_v4(), "CustomB", 1081, Some(&xp_name));
+        let custom_b_name = custom_proxy_mihomo_name(custom_b.id);
+        let custom_a = p1_test_socks_proxy(Uuid::new_v4(), "CustomA", 1080, Some(&custom_b_name));
+        let custom_a_name = custom_proxy_mihomo_name(custom_a.id);
+        *mgr.custom_proxies.write().unwrap() = vec![custom_a.clone(), custom_b.clone()];
+        let upd_all = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("GroupAll".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        *mgr.system_updater.write().unwrap() = upd_all.clone();
+        let (all_prot, custom_ids) =
+            mgr.collect_system_updater_reachable_custom_proxy_ids(&upd_all);
+        assert!(!all_prot);
+        assert!(!custom_ids.contains(&custom_a.id));
+        assert!(!custom_ids.contains(&custom_b.id));
+        assert!(
+            !mgr.system_updater_pins_cross_profile(prof_b.id),
+            "include-all group with clean exclude-filter must NOT lock unrelated profB"
+        );
+
+        // When using_custom_binary is true, include-all fails closed and protects everything
+        mgr.config.write().unwrap().custom_binary_path = Some(r"C:\custom\mihomo.exe".into());
+        let (all_prot_custom, _) =
+            mgr.collect_system_updater_reachable_custom_proxy_ids(&upd_all);
+        assert!(all_prot_custom);
+        assert!(mgr.system_updater_pins_cross_profile(prof_b.id));
+        mgr.config.write().unwrap().custom_binary_path = None;
+
+        // When Normal itself has dialer-proxy -> custom-A, built-in binary STILL protects custom-A/B and profB
+        let prof_normal_dp = format!(
+            "proxies:\n  - name: Normal\n    type: ss\n    server: 198.51.100.10\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\n    dialer-proxy: \"{custom_a_name}\"\nproxy-groups:\n  - name: GroupAll\n    type: select\n    include-all: true\nrules:\n  - MATCH,Normal\n"
+        );
+        let _prof_c = mgr
+            .import_local_yaml("ProfC".into(), prof_normal_dp, true)
+            .await
+            .unwrap();
+        let (_, custom_ids_dp) =
+            mgr.collect_system_updater_reachable_custom_proxy_ids(&upd_all);
+        assert!(custom_ids_dp.contains(&custom_a.id));
+        assert!(custom_ids_dp.contains(&custom_b.id));
+        assert!(mgr.system_updater_pins_cross_profile(prof_b.id));
+        assert!(mgr.delete_profile_for_caller(prof_b.id, true, false).await.is_err());
+
+        // Switching back to ProfA (GroupAll without Normal -> custom-A) allows standard user to delete profB
+        // even while unrelated custom-A -> custom-B -> xp-n-<profB> remains configured.
+        mgr.activate_profile(_prof_a.id, true).await.unwrap();
+        let _ = mgr.delete_profile_for_caller(_prof_c.id, true, true).await.unwrap();
+        assert!(!mgr.system_updater_pins_cross_profile(prof_b.id));
+        assert!(
+            mgr.delete_profile_for_caller(prof_b.id, true, false).await.is_ok(),
+            "standard user must be able to delete profB when only unrelated custom proxies reference it"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
