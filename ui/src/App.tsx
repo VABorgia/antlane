@@ -8,7 +8,13 @@ import {
   type NavPage,
 } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
-import { Badge, Banner, Button, GlobalTooltip } from "./components/ui";
+import {
+  Badge,
+  Banner,
+  Button,
+  GlobalTooltip,
+  requestGlobalTooltipReposition,
+} from "./components/ui";
 import { UpdateModal } from "./components/UpdateModal";
 import { useI18n } from "./i18n";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
@@ -490,13 +496,20 @@ export default function App() {
     readStoredWorkspaceWidth(),
   );
   const handleSetWorkspaceWidth = useCallback((next: WorkspaceWidthMode) => {
-    setWorkspaceWidth(next);
+    applyWorkspaceWidth(next);
     writeStoredWorkspaceWidth(next);
+    setWorkspaceWidth(next);
+    requestGlobalTooltipReposition();
   }, []);
 
   useLayoutEffect(() => {
     applyWorkspaceWidth(workspaceWidth);
+    requestGlobalTooltipReposition();
   }, [workspaceWidth]);
+
+  useLayoutEffect(() => {
+    requestGlobalTooltipReposition();
+  }, [sidebarCollapsed]);
   const toggleSidebarCollapsed = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;

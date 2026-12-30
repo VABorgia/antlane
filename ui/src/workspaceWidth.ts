@@ -3,20 +3,10 @@ export type WorkspaceWidthMode = "narrow" | "medium" | "wide";
 export const WORKSPACE_WIDTH_STORAGE_KEY = "antlane.workspace_width";
 export const DEFAULT_WORKSPACE_WIDTH_MODE: WorkspaceWidthMode = "medium";
 
-export const WORKSPACE_MAX_WIDTH_MAP: Record<WorkspaceWidthMode, string> = {
-  narrow: "1000px",
-  medium: "1200px",
-  wide: "100%",
-};
-
 export function isWorkspaceWidthMode(
   value: unknown,
 ): value is WorkspaceWidthMode {
   return value === "narrow" || value === "medium" || value === "wide";
-}
-
-export function resolveWorkspaceMaxWidth(mode: WorkspaceWidthMode): string {
-  return WORKSPACE_MAX_WIDTH_MAP[mode];
 }
 
 export function readStoredWorkspaceWidth(

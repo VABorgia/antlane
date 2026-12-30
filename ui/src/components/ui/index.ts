@@ -10,7 +10,12 @@ export { Badge, type BadgeProps, type BadgeTone } from "./Badge";
 export { Banner, type BannerProps, type BannerTone } from "./Banner";
 export { Button, type ButtonProps, type ButtonSize, type ButtonVariant } from "./Button";
 export { EmptyState, type EmptyStateProps } from "./EmptyState";
-export { GlobalTooltip, type TooltipPlacement } from "./GlobalTooltip";
+export {
+  GLOBAL_TOOLTIP_REPOSITION_EVENT,
+  GlobalTooltip,
+  requestGlobalTooltipReposition,
+  type TooltipPlacement,
+} from "./GlobalTooltip";
 export { HelpTooltip, type HelpTooltipProps } from "./HelpTooltip";
 export { Modal, type ModalProps } from "./Modal";
 export { PageHeader, type PageHeaderProps } from "./PageHeader";

@@ -40,15 +40,16 @@ before(async () => {
         } from "./src/sidebarState.ts";
         export {
           DEFAULT_WORKSPACE_WIDTH_MODE,
-          WORKSPACE_MAX_WIDTH_MAP,
           WORKSPACE_WIDTH_STORAGE_KEY,
           applyWorkspaceWidth,
           isWorkspaceWidthMode,
           readStoredWorkspaceWidth,
-          resolveWorkspaceMaxWidth,
           writeStoredWorkspaceWidth,
         } from "./src/workspaceWidth.ts";
-        export { Sidebar } from "./src/components/Sidebar.tsx";
+        export {
+          Sidebar,
+          shouldRepositionTooltipOnSidebarTransition,
+        } from "./src/components/Sidebar.tsx";
         export { TitleBar } from "./src/components/TitleBar.tsx";
         export { translate } from "./src/i18n.ts";
       `,
@@ -328,6 +329,43 @@ describe("Collapsible Sidebar & TitleBar rendering", () => {
     assert.doesNotMatch(html, /data-tooltip-placement="right"/);
   });
 
+  it("repositions tooltips only on the sidebar element's width transitionend", () => {
+    const aside = {};
+    const child = {};
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: aside,
+        currentTarget: aside,
+        propertyName: "width",
+      }),
+      true,
+    );
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: child,
+        currentTarget: aside,
+        propertyName: "width",
+      }),
+      false,
+    );
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: aside,
+        currentTarget: aside,
+        propertyName: "padding-left",
+      }),
+      false,
+    );
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: aside,
+        currentTarget: aside,
+        propertyName: "background-color",
+      }),
+      false,
+    );
+  });
+
   it("renders TitleBar toggle button with aria-expanded reflecting collapsed state", () => {
     const expandedHtml = renderToStaticMarkup(
       React.createElement(mod.TitleBar, {
@@ -379,10 +417,6 @@ describe("workspaceWidth helpers and i18n", () => {
       assert.equal(data.get(mod.WORKSPACE_WIDTH_STORAGE_KEY), mode);
       assert.equal(mod.readStoredWorkspaceWidth(storage), mode);
     }
-
-    assert.equal(mod.resolveWorkspaceMaxWidth("narrow"), "1000px");
-    assert.equal(mod.resolveWorkspaceMaxWidth("medium"), "1200px");
-    assert.equal(mod.resolveWorkspaceMaxWidth("wide"), "100%");
 
     const fakeRoot = { dataset: {} };
     mod.applyWorkspaceWidth("wide", fakeRoot);

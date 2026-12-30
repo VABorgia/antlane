@@ -1,4 +1,6 @@
+import type { TransitionEvent } from "react";
 import type { TranslationKey } from "../i18n";
+import { requestGlobalTooltipReposition } from "./ui/GlobalTooltip";
 import type { ProtectState } from "../protectState";
 import {
   hasEnabledWifiRule,
@@ -114,6 +116,17 @@ export function resolveSidebarAutomationState(
   return "active";
 }
 
+export function shouldRepositionTooltipOnSidebarTransition(event: {
+  target: EventTarget | null;
+  currentTarget: EventTarget | null;
+  propertyName: string;
+}): boolean {
+  return (
+    event.target === event.currentTarget &&
+    event.propertyName === "width"
+  );
+}
+
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
@@ -204,7 +217,14 @@ export function Sidebar({
       : null;
 
   return (
-    <aside className={`sidebar${collapsed ? " is-collapsed" : ""}`}>
+    <aside
+      className={`sidebar${collapsed ? " is-collapsed" : ""}`}
+      onTransitionEnd={(e: TransitionEvent<HTMLElement>) => {
+        if (shouldRepositionTooltipOnSidebarTransition(e)) {
+          requestGlobalTooltipReposition();
+        }
+      }}
+    >
       <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
         <div>
           <div className="nav-list">
