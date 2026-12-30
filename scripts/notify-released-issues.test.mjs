@@ -652,3 +652,93 @@ test("buildReleaseComment matches bilingual layout", () => {
   assert.ok(body.includes("\n---\n"));
   assert.ok(body.includes("**[Antlane v1.8.0](https://github.com/lprensoft/antlane/releases/tag/v1.8.0)**"));
 });
+
+test("autoClose=false posts bilingual comments without closing or fetching events", async () => {
+  const marker = releaseNotifyMarker("v1.8.1");
+  const botComment = {
+    user: BOT_USER,
+    body: `${marker}\nnotified`,
+    created_at: "2026-12-30T10:00:00Z",
+  };
+
+  assert.deepEqual(
+    decideIssueAction({
+      issue: { state: "open" },
+      comments: [],
+      tag: "v1.8.1",
+      isPrerelease: false,
+      autoClose: false,
+    }),
+    { action: "comment_only", willClose: false },
+  );
+
+  assert.deepEqual(
+    decideIssueAction({
+      issue: { state: "open" },
+      comments: [botComment],
+      tag: "v1.8.1",
+      isPrerelease: false,
+      autoClose: false,
+    }),
+    { action: "skip", reason: "already_notified" },
+  );
+
+  const stableComment = buildReleaseComment({
+    tag: "v1.8.1",
+    releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.8.1",
+    isPrerelease: false,
+    willClose: false,
+    autoClose: false,
+  });
+  assert.ok(stableComment.startsWith(`${marker}\n`));
+  assert.ok(stableComment.includes("\n---\n"));
+  assert.ok(!stableComment.includes("自动关闭"));
+  assert.ok(!stableComment.includes("重新打开"));
+  assert.ok(!stableComment.includes("closed automatically"));
+  assert.ok(!stableComment.includes("reopen"));
+
+  const preComment = buildReleaseComment({
+    tag: "v1.8.1-beta.1",
+    releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.8.1-beta.1",
+    isPrerelease: true,
+    willClose: false,
+    autoClose: false,
+  });
+  assert.ok(!preComment.includes("自动关闭"));
+  assert.ok(!preComment.includes("closed automatically"));
+
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    calls.push({ method, url, body: init.body ? JSON.parse(init.body) : null });
+    if (method === "GET" && url.endsWith("/issues/12")) {
+      return jsonResponse({ state: "open" });
+    }
+    if (method === "GET" && url.includes("/issues/12/comments")) {
+      return jsonResponse([]);
+    }
+    if (method === "POST" && url.endsWith("/issues/12/comments")) {
+      return jsonResponse({ id: 1 }, { status: 201 });
+    }
+    throw new Error(`Unexpected call: ${method} ${url}`);
+  };
+
+  const results = await processIssues({
+    repo: "lprensoft/antlane",
+    token: "test-token",
+    tag: "v1.8.1",
+    releaseUrl: "https://github.com/lprensoft/antlane/releases/tag/v1.8.1",
+    isPrerelease: false,
+    autoClose: false,
+    issueNumbers: [12],
+    fetchImpl,
+    logger: { log() {}, error() {} },
+  });
+
+  assert.deepEqual(results, [{ issue: 12, action: "comment_only", willClose: false }]);
+  assert.ok(!calls.some((c) => c.method === "PATCH"), "must not PATCH close when autoClose=false");
+  assert.ok(!calls.some((c) => c.url.includes("/events")), "must not fetch /events when autoClose=false");
+  const postCalls = calls.filter((c) => c.method === "POST");
+  assert.equal(postCalls.length, 1);
+  assert.equal(postCalls[0].body.body, stableComment);
+});

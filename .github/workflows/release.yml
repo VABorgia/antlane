@@ -376,7 +376,7 @@ jobs:
           }
 
   notify-released-issues:
-    name: Notify & Close Released Issues
+    name: Notify Released Issues
     if: github.event_name == 'release' && !github.event.release.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -395,7 +395,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Comment on and close released issues
+      - name: Comment on released issues
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -404,4 +404,7 @@ jobs:
           RELEASE_BODY: ${{ github.event.release.body }}
           RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at }}
           IS_PRERELEASE: ${{ github.event.release.prerelease }}
+          # Temporarily disable automatic issue closing (comment-only mode).
+          # Flip to "true" to re-enable auto-closing released open issues.
+          AUTO_CLOSE_ISSUES: "false"
         run: node scripts/notify-released-issues.mjs

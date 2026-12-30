@@ -16,7 +16,7 @@ When a commit addresses one or more public GitHub Issues:
 
 - **Subject**: Append `(issue #<N>)` (or `(issue #<N>, #<M>)` for multiple issues) at the end of the Conventional Commits subject line — e.g., `fix(interceptor): exclude DHCP broadcast UDP in WinDivert filter (issue #12)`. This keeps issue numbers visible in `git log --oneline` without colliding with GitHub PR squash-merge suffixes (`(#<PR>)`).
 - **Footer**: Add a `Refs #<N>` (or `Refs #<N>, #<M>`) trailer line in the commit body instead of `Fixes`/`Closes`. Pushing to `main` records the timeline reference without closing the issue prematurely before release binaries are available.
-- **Release Automation**: When a GitHub Release is published, `.github/workflows/release.yml` (`notify-released-issues` → `scripts/notify-released-issues.mjs`) uses explicit repository issue URLs in the published Release Notes as the authoritative source to post a bilingual release notice and close referenced open issues as `completed` (pre-releases post a notice only and keep issues open until the stable release). Commit `(issue #<N>)` subjects and `Refs #<N>` trailers guide `CHANGELOG.md` authoring and feed a post-release consistency warning (skipping reverted commits) without auto-closing reverted or unfinished work.
+- **Release Automation**: When a GitHub Release is published, `.github/workflows/release.yml` (`notify-released-issues` → `scripts/notify-released-issues.mjs`) uses explicit repository issue URLs in the published Release Notes as the authoritative source to post a bilingual release notice and (when `AUTO_CLOSE_ISSUES` is enabled) close referenced open issues as `completed` (pre-releases post a notice only). Currently `AUTO_CLOSE_ISSUES` is temporarily set to `"false"` in `.github/workflows/release.yml` so releases only post comments while auto-close logic remains retained for future re-enablement. Commit `(issue #<N>)` subjects and `Refs #<N>` trailers guide `CHANGELOG.md` authoring and feed a post-release consistency warning (skipping reverted commits) without auto-closing reverted or unfinished work.
 
 ## Changelog Convention (`CHANGELOG.md`)
 
@@ -34,7 +34,7 @@ All updates to `CHANGELOG.md` MUST strictly follow [Keep a Changelog 1.1.0](http
 
 - `.github/workflows/release.yml` extracts release notes starting at `^## [<version>]` and stopping at the next `^## [` line.
 - **Never** use `## [` headings inside a version section body (use `###` and `####` only).
-- On `release: [published]`, `.github/workflows/release.yml` treats explicit repository issue URLs (`https://github.com/lprensoft/antlane/issues/<N>`) from the published release notes as the authoritative source for notifying and closing resolved issues, and compares non-reverted commit `(issue #<N>)` subjects and `Refs #<N>` trailers since the previous published release only to emit consistency warnings.
+- On `release: [published]`, `.github/workflows/release.yml` treats explicit repository issue URLs (`https://github.com/lprensoft/antlane/issues/<N>`) from the published release notes as the authoritative source for notifying (and, when `AUTO_CLOSE_ISSUES` is not `"false"`, closing) resolved issues, and compares non-reverted commit `(issue #<N>)` subjects and `Refs #<N>` trailers since the previous published release only to emit consistency warnings. Currently `AUTO_CLOSE_ISSUES` is set to `"false"` (comment-only mode; auto-close code retained).
 
 ### 3. Bilingual Layout
 

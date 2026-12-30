@@ -255,11 +255,27 @@ export function hasReleaseNotifyMarker(
   return findReleaseNotifyComment(comments, tag, allowedBotLogins) !== null;
 }
 
-export function buildReleaseComment({ tag, releaseUrl, isPrerelease, willClose }) {
+export function buildReleaseComment({
+  tag,
+  releaseUrl,
+  isPrerelease,
+  willClose,
+  autoClose = true,
+}) {
   const marker = releaseNotifyMarker(tag);
   const link = `**[Antlane ${tag}](${releaseUrl})**`;
 
   if (isPrerelease) {
+    if (!autoClose) {
+      return [
+        marker,
+        `该问题相关的改动已包含在预发布版本 ${link} 中。欢迎先行下载验证；此 Issue 将保持开启状态，欢迎留言反馈验证结果。`,
+        "",
+        "---",
+        "",
+        `Changes related to this issue are now included in pre-release ${link}. Feel free to test it early; this issue will remain open for your verification feedback.`,
+      ].join("\n");
+    }
     return [
       marker,
       `该问题相关的改动已包含在预发布版本 ${link} 中。欢迎先行下载验证；此 Issue 将保持开启状态，待正式版发布后再自动关闭。`,
@@ -278,6 +294,17 @@ export function buildReleaseComment({ tag, releaseUrl, isPrerelease, willClose }
       "---",
       "",
       `This issue has been included in ${link} and is now closed automatically. Please upgrade to the latest release to verify, and feel free to comment or reopen if the problem persists.`,
+    ].join("\n");
+  }
+
+  if (!autoClose) {
+    return [
+      marker,
+      `该问题相关的改动已在 ${link} 中发布。请升级至最新版本验证，欢迎留言反馈验证结果或问题状态。`,
+      "",
+      "---",
+      "",
+      `Changes related to this issue have been published in ${link}. Please upgrade to the latest release to verify, and feel free to share your feedback.`,
     ].join("\n");
   }
 
@@ -361,6 +388,7 @@ export function decideIssueAction({
   events = [],
   tag,
   isPrerelease,
+  autoClose = true,
   releasePublishedAt = "",
   allowedBotLogins = DEFAULT_BOT_LOGINS,
 }) {
@@ -373,7 +401,7 @@ export function decideIssueAction({
 
   const botComment = findReleaseNotifyComment(comments, tag, allowedBotLogins);
   if (botComment) {
-    if (issue?.state === "open" && !isPrerelease) {
+    if (issue?.state === "open" && !isPrerelease && autoClose) {
       if (
         wasReopenedAfterComment(events, botComment) ||
         wasClosedByBotAndReopenedSince(events, releasePublishedAt, allowedBotLogins)
@@ -386,7 +414,7 @@ export function decideIssueAction({
   }
 
   if (issue?.state === "open") {
-    if (isPrerelease) {
+    if (isPrerelease || !autoClose) {
       return { action: "comment_only", willClose: false };
     }
     if (wasClosedByBotAndReopenedSince(events, releasePublishedAt, allowedBotLogins)) {
@@ -571,6 +599,7 @@ export async function processIssues({
   tag,
   releaseUrl,
   isPrerelease,
+  autoClose = true,
   releasePublishedAt = "",
   issueNumbers,
   dryRun = false,
@@ -607,7 +636,8 @@ export async function processIssues({
             label: `comments for #${num}`,
           });
 
-      const needsEvents = !issue.pull_request && issue.state === "open" && !isPrerelease;
+      const needsEvents =
+        !issue.pull_request && issue.state === "open" && !isPrerelease && autoClose;
       const events = needsEvents
         ? await fetchPaginatedJson({
             url: `https://api.github.com/repos/${repo}/issues/${num}/events?per_page=100`,
@@ -623,6 +653,7 @@ export async function processIssues({
         events,
         tag,
         isPrerelease,
+        autoClose,
         releasePublishedAt,
         allowedBotLogins,
       });
@@ -662,6 +693,7 @@ export async function processIssues({
           releaseUrl,
           isPrerelease,
           willClose: decision.willClose,
+          autoClose,
         });
         const commentRes = await fetchImpl(
           `https://api.github.com/repos/${repo}/issues/${num}/comments`,
@@ -709,6 +741,7 @@ async function main() {
   const releaseBody = process.env.RELEASE_BODY ?? "";
   const releasePublishedAt = (process.env.RELEASE_PUBLISHED_AT ?? "").trim();
   const isPrerelease = (process.env.IS_PRERELEASE ?? "").trim().toLowerCase() === "true";
+  const autoClose = (process.env.AUTO_CLOSE_ISSUES ?? "true").trim().toLowerCase() !== "false";
 
   if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
     throw new Error(`Invalid GITHUB_REPOSITORY: '${repo}'`);
@@ -774,12 +807,17 @@ async function main() {
     return;
   }
 
+  if (!autoClose) {
+    console.log("AUTO_CLOSE_ISSUES=false; commenting only without closing issues.");
+  }
+
   await processIssues({
     repo,
     token,
     tag,
     releaseUrl,
     isPrerelease,
+    autoClose,
     releasePublishedAt,
     issueNumbers: releaseIssueNumbers,
     dryRun,
