@@ -540,3 +540,16 @@ export function PanelLeftIcon({ width = 15, height = 15, ...rest }: IconProps) {
     </IconBase>
   );
 }
+
+/** Icon representing horizontal workspace content width bounds. */
+export function ContentWidthIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <line x1="3" y1="5" x2="3" y2="19" />
+      <line x1="21" y1="5" x2="21" y2="19" />
+      <path d="M7 12h10" />
+      <path d="M10 9l-3 3 3 3" />
+      <path d="M14 9l3 3-3 3" />
+    </IconBase>
+  );
+}

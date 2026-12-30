@@ -26,8 +26,10 @@ before(async () => {
         export * as React from "react";
         export { renderToStaticMarkup } from "react-dom/server";
         export {
+          GLOBAL_TOOLTIP_REPOSITION_EVENT,
           GlobalTooltip,
           createGlobalTooltipController,
+          requestGlobalTooltipReposition,
           DEFAULT_TOOLTIP_DELAY_MS,
           WARM_TOOLTIP_DELAY_MS,
           WARM_TOOLTIP_WINDOW_MS,
@@ -138,6 +140,10 @@ function createEventTarget() {
           fn(event);
         }
       }
+    },
+    dispatchEvent(event) {
+      this.dispatch(event.type, event);
+      return true;
     },
   };
 }
@@ -915,6 +921,150 @@ describe("GlobalTooltip DOM interactions", () => {
     // IntersectionObserver was attached during the upgrade
     h.dom.setIntersection(btn, false, 0);
     assert.equal(h.getActive()?.occluded, true);
+
+    h.controller.destroy();
+  });
+
+  it("updates active tooltip placement when data-tooltip-placement mutates", () => {
+    const h = createHarness("tip-1");
+    const btn = h.dom.createElement({
+      title: "应用规则 (5)",
+    });
+
+    h.dom.doc.dispatch("pointerover", { target: btn, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.placement, "bottom");
+
+    btn.setAttribute("data-tooltip-placement", "right");
+    h.dom.flushMutations();
+    assert.equal(h.getActive()?.placement, "right");
+    assert.equal(h.getActive()?.text, "应用规则 (5)");
+
+    btn.removeAttribute("data-tooltip-placement");
+    h.dom.flushMutations();
+    assert.equal(h.getActive()?.placement, "bottom");
+
+    h.controller.destroy();
+  });
+
+  it("repositions focused sidebar tooltip after collapse transition finishes", () => {
+    const h = createHarness("tip-1");
+    const btn = h.dom.createElement(
+      {
+        title: "标准模式",
+      },
+      { focusVisible: true },
+    );
+
+    h.dom.doc.dispatch("focusin", { target: btn });
+    assert.equal(h.getActive()?.placement, "bottom");
+
+    btn.setAttribute("data-tooltip-placement", "right");
+    h.dom.flushMutations();
+    assert.equal(h.getActive()?.placement, "right");
+
+    const collapsedRect = {
+      top: 600,
+      left: 9,
+      right: 49,
+      bottom: 634,
+      width: 40,
+      height: 34,
+    };
+    const tipSize = { width: 80, height: 28 };
+    const viewport = { width: 1280, height: 720 };
+
+    mod.requestGlobalTooltipReposition(h.dom.win);
+    h.clock.advanceBy(16);
+    assert.equal(h.getRepositionCount(), 1);
+
+    const pos = mod.computeTooltipPosition(
+      collapsedRect,
+      tipSize,
+      viewport,
+      h.getActive().placement,
+    );
+    assert.equal(pos.placement, "right");
+    assert.equal(pos.left, 55);
+
+    h.controller.destroy();
+  });
+
+  it("repositions focused tooltip after workspace width switch", () => {
+    const h = createHarness("tip-1");
+    const radio = h.dom.createElement(
+      {
+        title: "最大宽度 1000px",
+      },
+      { focusVisible: true },
+    );
+
+    h.dom.doc.dispatch("focusin", { target: radio });
+    assert.equal(h.getActive()?.text, "最大宽度 1000px");
+
+    const narrowRect = {
+      top: 320,
+      left: 1200,
+      right: 1244,
+      bottom: 350,
+      width: 44,
+      height: 30,
+    };
+    const tipSize = { width: 100, height: 28 };
+    const viewport = { width: 1920, height: 1080 };
+
+    mod.requestGlobalTooltipReposition(h.dom.win);
+    h.clock.advanceBy(16);
+    assert.equal(h.getRepositionCount(), 1);
+
+    const pos = mod.computeTooltipPosition(
+      narrowRect,
+      tipSize,
+      viewport,
+      h.getActive().placement,
+    );
+    const tipCenter = pos.left + tipSize.width / 2;
+    const radioCenter = narrowRect.left + narrowRect.width / 2;
+    assert.equal(tipCenter, radioCenter);
+
+    h.controller.destroy();
+  });
+
+  it("hides pointer or disconnected tooltips on reposition request", () => {
+    let hitTarget = null;
+    const h = createHarness("tip-1", {
+      elementFromPoint: () => hitTarget,
+    });
+    const btn = h.dom.createElement({ title: "按钮" });
+    const other = h.dom.createElement({});
+    hitTarget = btn;
+
+    h.dom.doc.dispatch("pointerover", { target: btn, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    h.dom.doc.dispatch("pointermove", {
+      clientX: 20,
+      clientY: 20,
+      pointerType: "mouse",
+    });
+    h.clock.advanceBy(16);
+    assert.equal(h.getActive()?.text, "按钮");
+
+    // Layout shift moved btn away from stationary cursor
+    hitTarget = other;
+    mod.requestGlobalTooltipReposition(h.dom.win);
+    assert.equal(h.getActive(), null);
+    assert.equal(h.getRepositionCount(), 0);
+
+    // Disconnected focused element hides cleanly on reposition request
+    const focused = h.dom.createElement(
+      { title: "已移除" },
+      { focusVisible: true },
+    );
+    h.dom.doc.dispatch("focusin", { target: focused });
+    assert.equal(h.getActive()?.text, "已移除");
+    focused.isConnected = false;
+    mod.requestGlobalTooltipReposition(h.dom.win);
+    assert.equal(h.getActive(), null);
 
     h.controller.destroy();
   });

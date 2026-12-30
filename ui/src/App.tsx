@@ -8,7 +8,13 @@ import {
   type NavPage,
 } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
-import { Badge, Banner, Button, GlobalTooltip } from "./components/ui";
+import {
+  Badge,
+  Banner,
+  Button,
+  GlobalTooltip,
+  requestGlobalTooltipReposition,
+} from "./components/ui";
 import { UpdateModal } from "./components/UpdateModal";
 import { useI18n } from "./i18n";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
@@ -101,6 +107,12 @@ import {
   shouldHandleSidebarToggleShortcut,
   writeStoredSidebarCollapsed,
 } from "./sidebarState";
+import {
+  applyWorkspaceWidth,
+  readStoredWorkspaceWidth,
+  writeStoredWorkspaceWidth,
+  type WorkspaceWidthMode,
+} from "./workspaceWidth";
 import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
   hasBuiltinCoreKillSwitchProtection,
@@ -480,6 +492,24 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     readStoredSidebarCollapsed(),
   );
+  const [workspaceWidth, setWorkspaceWidth] = useState<WorkspaceWidthMode>(() =>
+    readStoredWorkspaceWidth(),
+  );
+  const handleSetWorkspaceWidth = useCallback((next: WorkspaceWidthMode) => {
+    applyWorkspaceWidth(next);
+    writeStoredWorkspaceWidth(next);
+    setWorkspaceWidth(next);
+    requestGlobalTooltipReposition();
+  }, []);
+
+  useLayoutEffect(() => {
+    applyWorkspaceWidth(workspaceWidth);
+    requestGlobalTooltipReposition();
+  }, [workspaceWidth]);
+
+  useLayoutEffect(() => {
+    requestGlobalTooltipReposition();
+  }, [sidebarCollapsed]);
   const toggleSidebarCollapsed = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
@@ -4242,6 +4272,8 @@ export default function App() {
               setLocale={setLocale}
               themeMode={themeMode}
               setThemeMode={setThemeMode}
+              workspaceWidth={workspaceWidth}
+              onSetWorkspaceWidth={handleSetWorkspaceWidth}
               mihomoPending={mihomoPending}
               setMihomoPending={setMihomoPending}
               autoCheckUpdate={autoCheckUpdate}

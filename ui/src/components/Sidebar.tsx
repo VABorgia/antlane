@@ -1,4 +1,6 @@
+import type { TransitionEvent } from "react";
 import type { TranslationKey } from "../i18n";
+import { requestGlobalTooltipReposition } from "./ui/GlobalTooltip";
 import type { ProtectState } from "../protectState";
 import {
   hasEnabledWifiRule,
@@ -114,6 +116,17 @@ export function resolveSidebarAutomationState(
   return "active";
 }
 
+export function shouldRepositionTooltipOnSidebarTransition(event: {
+  target: EventTarget | null;
+  currentTarget: EventTarget | null;
+  propertyName: string;
+}): boolean {
+  return (
+    event.target === event.currentTarget &&
+    event.propertyName === "width"
+  );
+}
+
 interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
@@ -185,6 +198,7 @@ export function Sidebar({
   const privTooltip = isElevated
     ? t("sidebar.privTooltipAdmin")
     : t("sidebar.privTooltipStandard");
+  const tooltipPlacement = collapsed ? "right" : undefined;
   const navTip = (label: string, count?: string | number | null) => {
     if (!collapsed) return undefined;
     return count !== undefined && count !== null && count !== ""
@@ -203,7 +217,14 @@ export function Sidebar({
       : null;
 
   return (
-    <aside className={`sidebar${collapsed ? " is-collapsed" : ""}`}>
+    <aside
+      className={`sidebar${collapsed ? " is-collapsed" : ""}`}
+      onTransitionEnd={(e: TransitionEvent<HTMLElement>) => {
+        if (shouldRepositionTooltipOnSidebarTransition(e)) {
+          requestGlobalTooltipReposition();
+        }
+      }}
+    >
       <nav className="sidebar-nav" aria-label={t("sidebar.navAria")}>
         <div>
           <div className="nav-list">
@@ -211,6 +232,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "dashboard" ? "active" : ""}`}
               title={navTip(t("sidebar.navDashboard"))}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={collapsed ? t("sidebar.navDashboard") : undefined}
               onClick={() => onSelectPage("dashboard")}
             >
@@ -229,6 +251,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "proxies" ? "active" : ""}`}
               title={navTip(t("sidebar.navProxies"), proxiesCountValue)}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={
                 collapsed ? navTip(t("sidebar.navProxies"), proxiesCountValue) : undefined
               }
@@ -246,6 +269,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "rules" ? "active" : ""}`}
               title={navTip(t("sidebar.navRules"), rulesCount)}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={
                 collapsed ? navTip(t("sidebar.navRules"), rulesCount) : undefined
               }
@@ -261,6 +285,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "routing" ? "active" : ""}`}
               title={navTip(t("sidebar.navRouting"), routingCountValue)}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={
                 collapsed ? navTip(t("sidebar.navRouting"), routingCountValue) : undefined
               }
@@ -278,6 +303,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "profiles" ? "active" : ""}`}
               title={navTip(t("sidebar.navProfiles"), profilesCount)}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={
                 collapsed ? navTip(t("sidebar.navProfiles"), profilesCount) : undefined
               }
@@ -293,6 +319,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "presets" ? "active" : ""}`}
               title={navTip(t("sidebar.navPresets"), presetsCount)}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={
                 collapsed ? navTip(t("sidebar.navPresets"), presetsCount) : undefined
               }
@@ -308,6 +335,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "automation" ? "active" : ""}`}
               onClick={() => onSelectPage("automation")}
+              data-tooltip-placement={tooltipPlacement}
               title={
                 automationTooltip
                   ? collapsed
@@ -346,6 +374,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "connections" ? "active" : ""}`}
               title={navTip(t("sidebar.navConnections"))}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={collapsed ? t("sidebar.navConnections") : undefined}
               onClick={() => onSelectPage("connections")}
             >
@@ -358,6 +387,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "traffic" ? "active" : ""}`}
               title={navTip(t("sidebar.navTraffic"))}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={collapsed ? t("sidebar.navTraffic") : undefined}
               onClick={() => onSelectPage("traffic")}
             >
@@ -370,6 +400,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "logs" ? "active" : ""}`}
               title={navTip(t("sidebar.navSystemLogs"))}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={collapsed ? t("sidebar.navSystemLogs") : undefined}
               onClick={() => onSelectPage("logs")}
             >
@@ -388,6 +419,7 @@ export function Sidebar({
               type="button"
               className={`nav-item ${page === "settings" ? "active" : ""}`}
               title={navTip(t("sidebar.navSettings"))}
+              data-tooltip-placement={tooltipPlacement}
               aria-label={collapsed ? t("sidebar.navSettings") : undefined}
               onClick={() => onSelectPage("settings")}
             >
@@ -411,6 +443,7 @@ export function Sidebar({
           }`}
           onClick={() => onSelectPage("dashboard")}
           title={stateTooltip}
+          data-tooltip-placement={tooltipPlacement}
           aria-label={stateLabel}
         >
           <span className="sidebar-protect-dot-wrap" aria-hidden="true">
@@ -432,6 +465,7 @@ export function Sidebar({
             disabled={privPending}
             onClick={isElevated ? onRelaunchAsStandardUser : onRelaunchAsAdmin}
             title={privTooltip}
+            data-tooltip-placement={tooltipPlacement}
             aria-label={`${modeLabel} - ${actionLabel}`}
           >
             <span className="sidebar-priv-badge" aria-hidden="true">

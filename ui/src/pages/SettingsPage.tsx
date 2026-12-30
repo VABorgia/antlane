@@ -37,11 +37,13 @@ import {
   type UpdateCheckResult,
   type WindowsServiceState,
 } from "../types";
+import type { WorkspaceWidthMode } from "../workspaceWidth";
 import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
 import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
 import {
   AlertIcon,
   CheckCircleIcon,
+  ContentWidthIcon,
   CpuIcon,
   DownloadIcon,
   EditIcon,
@@ -290,6 +292,8 @@ interface SettingsPageProps {
   setLocale: (loc: Locale) => void;
   themeMode: ThemeMode;
   setThemeMode: (mode: ThemeMode) => void;
+  workspaceWidth: WorkspaceWidthMode;
+  onSetWorkspaceWidth: (mode: WorkspaceWidthMode) => void;
   mihomoPending: boolean;
   setMihomoPending: (next: boolean) => void;
   autoCheckUpdate: boolean;
@@ -354,6 +358,8 @@ export function SettingsPage({
   setLocale,
   themeMode,
   setThemeMode,
+  workspaceWidth,
+  onSetWorkspaceWidth,
   mihomoPending,
   setMihomoPending,
   autoCheckUpdate,
@@ -1246,6 +1252,37 @@ export function SettingsPage({
                   label: <MoonIcon width={15} height={15} />,
                   title: t("theme.darkMode"),
                   ariaLabel: t("theme.darkMode"),
+                },
+              ]}
+            />
+          }
+        />
+        <SettingRow
+          icon={<ContentWidthIcon />}
+          iconTone="accent"
+          title={t("settings.workspaceWidthTitle")}
+          description={t("settings.workspaceWidthDesc")}
+          control={
+            <SegmentedControl<WorkspaceWidthMode>
+              role="radiogroup"
+              ariaLabel={t("settings.workspaceWidthAria")}
+              value={workspaceWidth}
+              onChange={onSetWorkspaceWidth}
+              options={[
+                {
+                  value: "narrow",
+                  label: t("settings.workspaceWidthNarrow"),
+                  title: t("settings.workspaceWidthNarrowTip"),
+                },
+                {
+                  value: "medium",
+                  label: t("settings.workspaceWidthMedium"),
+                  title: t("settings.workspaceWidthMediumTip"),
+                },
+                {
+                  value: "wide",
+                  label: t("settings.workspaceWidthWide"),
+                  title: t("settings.workspaceWidthWideTip"),
                 },
               ]}
             />

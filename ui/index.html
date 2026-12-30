@@ -21,6 +21,14 @@
                 : "light";
           document.documentElement.dataset.theme = resolved;
           document.documentElement.style.colorScheme = resolved;
+          var savedWidth = localStorage.getItem("antlane.workspace_width");
+          if (
+            savedWidth === "narrow" ||
+            savedWidth === "medium" ||
+            savedWidth === "wide"
+          ) {
+            document.documentElement.dataset.workspaceWidth = savedWidth;
+          }
           if (window.__ANTLANE_MICA__ === true) {
             document.documentElement.dataset.mica = "on";
           }

@@ -38,7 +38,18 @@ before(async () => {
           writeStoredSidebarCollapsed,
           shouldHandleSidebarToggleShortcut,
         } from "./src/sidebarState.ts";
-        export { Sidebar } from "./src/components/Sidebar.tsx";
+        export {
+          DEFAULT_WORKSPACE_WIDTH_MODE,
+          WORKSPACE_WIDTH_STORAGE_KEY,
+          applyWorkspaceWidth,
+          isWorkspaceWidthMode,
+          readStoredWorkspaceWidth,
+          writeStoredWorkspaceWidth,
+        } from "./src/workspaceWidth.ts";
+        export {
+          Sidebar,
+          shouldRepositionTooltipOnSidebarTransition,
+        } from "./src/components/Sidebar.tsx";
         export { TitleBar } from "./src/components/TitleBar.tsx";
         export { translate } from "./src/i18n.ts";
       `,
@@ -286,6 +297,73 @@ describe("Collapsible Sidebar & TitleBar rendering", () => {
     assert.match(html, /class="sidebar-protect-status is-ok/);
     assert.match(html, /class="sidebar-priv-trigger/);
     assert.match(html, /aria-label="普通用户模式 - /);
+
+    const rightPlacementCount = (html.match(/data-tooltip-placement="right"/g) ?? []).length;
+    assert.equal(rightPlacementCount, 13);
+  });
+
+  it("omits right tooltip placement when Sidebar is expanded", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        page: "dashboard",
+        onSelectPage: () => {},
+        collapsed: false,
+        protectState: "ok",
+        isElevated: false,
+        proxiesCount: 8,
+        rulesCount: 5,
+        routingRulesCount: 120,
+        customRulesCount: 2,
+        profilesCount: 1,
+        presetsCount: 3,
+        mihomoProxiesSnap: null,
+        hasUpdate: false,
+        relaunchingAdmin: false,
+        relaunchingStandard: false,
+        onRelaunchAsAdmin: () => {},
+        onRelaunchAsStandardUser: () => {},
+        t,
+      }),
+    );
+
+    assert.doesNotMatch(html, /data-tooltip-placement="right"/);
+  });
+
+  it("repositions tooltips only on the sidebar element's width transitionend", () => {
+    const aside = {};
+    const child = {};
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: aside,
+        currentTarget: aside,
+        propertyName: "width",
+      }),
+      true,
+    );
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: child,
+        currentTarget: aside,
+        propertyName: "width",
+      }),
+      false,
+    );
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: aside,
+        currentTarget: aside,
+        propertyName: "padding-left",
+      }),
+      false,
+    );
+    assert.equal(
+      mod.shouldRepositionTooltipOnSidebarTransition({
+        target: aside,
+        currentTarget: aside,
+        propertyName: "background-color",
+      }),
+      false,
+    );
   });
 
   it("renders TitleBar toggle button with aria-expanded reflecting collapsed state", () => {
@@ -322,6 +400,45 @@ describe("Collapsible Sidebar & TitleBar rendering", () => {
   });
 });
 
+describe("workspaceWidth helpers and i18n", () => {
+  it("defaults to medium on missing or invalid storage values and round-trips valid modes", () => {
+    const data = new Map();
+    const storage = {
+      getItem: (k) => (data.has(k) ? data.get(k) : null),
+      setItem: (k, v) => data.set(k, v),
+    };
+
+    assert.equal(mod.readStoredWorkspaceWidth(storage), "medium");
+    data.set(mod.WORKSPACE_WIDTH_STORAGE_KEY, "invalid-value");
+    assert.equal(mod.readStoredWorkspaceWidth(storage), "medium");
+
+    for (const mode of ["narrow", "medium", "wide"]) {
+      mod.writeStoredWorkspaceWidth(mode, storage);
+      assert.equal(data.get(mod.WORKSPACE_WIDTH_STORAGE_KEY), mode);
+      assert.equal(mod.readStoredWorkspaceWidth(storage), mode);
+    }
+
+    const fakeRoot = { dataset: {} };
+    mod.applyWorkspaceWidth("wide", fakeRoot);
+    assert.equal(fakeRoot.dataset.workspaceWidth, "wide");
+  });
+
+  it("provides workspace width translations across all four locales", () => {
+    for (const locale of ["zh-CN", "zh-TW", "en", "ru"]) {
+      for (const key of [
+        "settings.workspaceWidthTitle",
+        "settings.workspaceWidthNarrow",
+        "settings.workspaceWidthMedium",
+        "settings.workspaceWidthWide",
+      ]) {
+        const value = mod.translate(locale, key);
+        assert.equal(typeof value, "string");
+        assert.ok(value.trim().length > 0 && value !== key, `${locale}: ${key}`);
+      }
+    }
+  });
+});
+
 describe("styles.css regression checks for dated logs, collapsed sidebar, and UAC geometry", () => {
   it("defines uniform 98px dated columns, 58px collapsed rail, and rounded-rect toggle button", () => {
     const css = fs.readFileSync(path.join(uiRoot, "src", "styles.css"), "utf8");
@@ -332,6 +449,20 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
     assert.match(
       css,
       /\.syslog-viewport\.has-dated-rows\s+\.syslog-time\s*\{[^}]*min-width:\s*98px;/,
+    );
+    assert.match(css, /\.syslog-row\s*\{[^}]*min-height:\s*36px;/);
+    assert.match(css, /\.syslog-row\s*\{[^}]*line-height:\s*18px;/);
+    assert.match(
+      css,
+      /:root\[data-workspace-width="narrow"\]\s*\{[^}]*--workspace-max-width:\s*1000px;/,
+    );
+    assert.match(
+      css,
+      /:root\[data-workspace-width="medium"\]\s*\{[^}]*--workspace-max-width:\s*1200px;/,
+    );
+    assert.match(
+      css,
+      /:root\[data-workspace-width="wide"\]\s*\{[^}]*--workspace-max-width:\s*100%;/,
     );
     assert.match(css, /\.sidebar\.is-collapsed\s*\{[^}]*width:\s*58px;/);
     const toggleMatch = css.match(/\.titlebar-sidebar-toggle\s*\{([^}]*)\}/);

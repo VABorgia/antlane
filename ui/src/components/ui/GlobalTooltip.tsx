@@ -37,6 +37,22 @@ export const WARM_TOOLTIP_WINDOW_MS = 260;
 export const DEFAULT_TOOLTIP_GAP = 6;
 export const DEFAULT_TOOLTIP_MARGIN = 8;
 export const INTERSECTION_VISIBLE_THRESHOLD = 0.000001;
+export const GLOBAL_TOOLTIP_REPOSITION_EVENT = "antlane:tooltip-reposition";
+
+export function requestGlobalTooltipReposition(
+  win?: Pick<Window, "dispatchEvent"> | null,
+): void {
+  const target =
+    win !== undefined
+      ? win
+      : typeof window !== "undefined"
+        ? window
+        : null;
+  if (!target || typeof target.dispatchEvent !== "function") return;
+  if (typeof Event === "function") {
+    target.dispatchEvent(new Event(GLOBAL_TOOLTIP_REPOSITION_EVENT));
+  }
+}
 
 const VALID_PLACEMENTS: ReadonlySet<TooltipPlacement> = new Set([
   "bottom",
@@ -494,6 +510,9 @@ export function createGlobalTooltipController(
       const dataTooltipMutated = records.some(
         (r) => r.attributeName === "data-tooltip",
       );
+      const placementMutated = records.some(
+        (r) => r.attributeName === "data-tooltip-placement",
+      );
 
       if (titleMutated) {
         if (!el.hasAttribute("title")) {
@@ -517,17 +536,21 @@ export function createGlobalTooltipController(
         }
       }
 
-      if (titleMutated || dataTooltipMutated) {
+      if (titleMutated || dataTooltipMutated || placementMutated) {
         const latestText = readTooltipText(el);
+        const latestPlacement = parseTooltipPlacement(
+          el.getAttribute("data-tooltip-placement"),
+        );
         if (latestText === null) {
           hideImmediate(false);
-        } else if (active?.el === el && active.text !== latestText) {
+        } else if (
+          active?.el === el &&
+          (active.text !== latestText || active.placement !== latestPlacement)
+        ) {
           const nextActive: ActiveTooltipState = {
             el,
             text: latestText,
-            placement: parseTooltipPlacement(
-              el.getAttribute("data-tooltip-placement"),
-            ),
+            placement: latestPlacement,
             seq: ++seq,
             occluded: active.occluded,
           };
@@ -538,7 +561,7 @@ export function createGlobalTooltipController(
     });
     nextObserver.observe(el, {
       attributes: true,
-      attributeFilter: ["title", "data-tooltip"],
+      attributeFilter: ["title", "data-tooltip", "data-tooltip-placement"],
     });
     observer = nextObserver;
   };
@@ -720,6 +743,22 @@ export function createGlobalTooltipController(
     hideImmediate(true);
   };
 
+  const onRepositionRequest = () => {
+    if (active === null) return;
+    if (!active.el.isConnected) {
+      hideImmediate(true, { resetWarm: true });
+      return;
+    }
+    if (activeSource === "pointer" && lastPointer) {
+      const hit = elementFromPoint(lastPointer.x, lastPointer.y);
+      if (hit !== null && findTooltipTarget(hit) !== active.el) {
+        hideImmediate(true);
+        return;
+      }
+    }
+    scheduleReposition();
+  };
+
   const onWindowBlur = () => {
     hideImmediate(true);
   };
@@ -746,6 +785,7 @@ export function createGlobalTooltipController(
   doc.addEventListener("focusout", onFocusOut as EventListener, true);
   win.addEventListener("scroll", onScroll, { capture: true, passive: true });
   win.addEventListener("resize", onResize);
+  win.addEventListener(GLOBAL_TOOLTIP_REPOSITION_EVENT, onRepositionRequest);
   win.addEventListener("blur", onWindowBlur);
   win.addEventListener("keydown", onKeyDown as EventListener, true);
 
@@ -778,6 +818,10 @@ export function createGlobalTooltipController(
       doc.removeEventListener("focusout", onFocusOut as EventListener, true);
       win.removeEventListener("scroll", onScroll, true);
       win.removeEventListener("resize", onResize);
+      win.removeEventListener(
+        GLOBAL_TOOLTIP_REPOSITION_EVENT,
+        onRepositionRequest,
+      );
       win.removeEventListener("blur", onWindowBlur);
       win.removeEventListener("keydown", onKeyDown as EventListener, true);
     },
