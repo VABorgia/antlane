@@ -30,6 +30,9 @@ import {
   isCrossProfileMihomoName,
   parseCrossProfileNodeMihomoName,
   parseCustomProxyMihomoName,
+  type CustomProxyGroupConfig,
+  type CustomProxyGroupRuntimeStatus,
+  type CustomProxyGroupType,
   type EngineStatus,
   type Locale,
   type MihomoConfig,
@@ -45,13 +48,17 @@ import {
 } from "../types";
 import {
   AlertIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
   EditIcon,
+  ExternalLinkIcon,
   InfoIcon,
   LayersIcon,
   PlusIcon,
   RefreshIcon,
   ServerIcon,
   TrashIcon,
+  XIcon,
   ZapIcon,
 } from "../components/Icons";
 import { MihomoProxiesPanel } from "../components/MihomoProxiesPanel";
@@ -65,6 +72,7 @@ import {
   SearchInput,
   SettingGroup,
   SettingRow,
+  SegmentedControl,
   SubTabBar,
   ToggleSwitch,
   type SelectOption,
@@ -186,9 +194,21 @@ export function ProxiesPage({
     Record<string, { latencyMs?: number | null; error?: string | null }>
   >({});
   const [providerSearch, setProviderSearch] = useState("");
+  const [showGroupForm, setShowGroupForm] = useState(false);
+  const [editingGroup, setEditingGroup] = useState(false);
+  const [groupId, setGroupId] = useState<string>(() => crypto.randomUUID());
+  const [groupName, setGroupName] = useState("");
+  const [groupType, setGroupType] = useState<CustomProxyGroupType>("select");
+  const [groupMembers, setGroupMembers] = useState<string[]>([]);
+  const [pendingMember, setPendingMember] = useState("");
+  const [groupInterval, setGroupInterval] = useState("300");
+  const [groupTolerance, setGroupTolerance] = useState("50");
+  const [savingGroup, setSavingGroup] = useState(false);
 
   const proxies = status?.config.proxies ?? [];
+  const customProxyGroups = status?.config.custom_proxy_groups ?? [];
   const proxyEditorOpen = showProxyForm || editingProxy;
+  const groupEditorOpen = showGroupForm || editingGroup;
   const mihomoRunning = Boolean(!serviceOffline && status?.mihomo?.running);
 
   const updatingProviders = proxyProviderQueueState.updatingNames;
@@ -290,6 +310,30 @@ export function ProxiesPage({
     return map;
   }, [status?.mihomo?.broken_custom_proxies]);
 
+  const customGroupStatusById = useMemo(() => {
+    const map = new Map<string, CustomProxyGroupRuntimeStatus>();
+    for (const item of status?.mihomo?.custom_proxy_group_statuses ?? []) {
+      map.set(item.id.toLowerCase(), item);
+    }
+    return map;
+  }, [status?.mihomo?.custom_proxy_group_statuses]);
+
+  const privilegedCustomGroupIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const id of status?.privileged_custom_proxy_group_ids ?? []) {
+      set.add(id.toLowerCase());
+    }
+    return set;
+  }, [status?.privileged_custom_proxy_group_ids]);
+
+  const liveGroupByName = useMemo(() => {
+    const map = new Map<string, { now: string; group_type: string }>();
+    for (const g of mihomoProxiesSnap?.groups ?? []) {
+      map.set(g.name, { now: g.now, group_type: g.group_type });
+    }
+    return map;
+  }, [mihomoProxiesSnap]);
+
   const resolveDialerProxyLabel = useCallback(
     (target: string): string => {
       const cid = parseCustomProxyMihomoName(target);
@@ -309,6 +353,23 @@ export function ProxiesPage({
     const options: SelectOption<string>[] = [
       { value: "", label: t("proxies.dialerProxyNone") },
     ];
+    const addedGroupNames = new Set<string>();
+    for (const g of customProxyGroups) {
+      if (addedGroupNames.has(g.name)) continue;
+      addedGroupNames.add(g.name);
+      const live = liveGroupByName.get(g.name);
+      const typeLabel =
+        g.group_type === "fallback"
+          ? t("customGroups.typeFallback")
+          : g.group_type === "url_test"
+            ? t("customGroups.typeUrlTest")
+            : t("customGroups.typeSelect");
+      options.push({
+        value: g.name,
+        group: t("proxies.dialerProxyCustomGroupsGroup"),
+        label: live?.now ? `${g.name} (${typeLabel} · ${live.now})` : `${g.name} (${typeLabel})`,
+      });
+    }
     for (const p of proxies) {
       if (p.id.toLowerCase() === proxyId.toLowerCase()) continue;
       options.push({
@@ -318,7 +379,7 @@ export function ProxiesPage({
       });
     }
     const groups = (mihomoProxiesSnap?.groups ?? []).filter(
-      (g) => !g.hidden && g.name !== "GLOBAL",
+      (g) => !g.hidden && g.name !== "GLOBAL" && !addedGroupNames.has(g.name),
     );
     for (const g of groups) {
       options.push({
@@ -366,6 +427,8 @@ export function ProxiesPage({
     }
     return options;
   }, [
+    customProxyGroups,
+    liveGroupByName,
     proxies,
     proxyId,
     mihomoProxiesSnap,
@@ -375,6 +438,172 @@ export function ProxiesPage({
     resolveDialerProxyLabel,
     t,
   ]);
+
+  const groupMemberOptions = useMemo<SelectOption<string>[]>(() => {
+    const options: SelectOption<string>[] = [
+      { value: "", label: t("customGroups.memberSelectPlaceholder") },
+    ];
+    const selectedSet = new Set(groupMembers);
+    const customGroupNames = new Set(customProxyGroups.map((g) => g.name));
+    for (const p of proxies) {
+      const val = customProxyMihomoName(p.id);
+      if (selectedSet.has(val)) continue;
+      options.push({
+        value: val,
+        group: t("proxies.dialerProxySelfGroup"),
+        label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
+      });
+    }
+    for (const g of customProxyGroups) {
+      if (g.id.toLowerCase() === groupId.toLowerCase()) continue;
+      if (editingGroup && g.name === groupName.trim()) continue;
+      if (selectedSet.has(g.name)) continue;
+      options.push({
+        value: g.name,
+        group: t("proxies.dialerProxyCustomGroupsGroup"),
+        label: g.name,
+      });
+    }
+    const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+      (g) => !g.hidden && g.name !== "GLOBAL" && !customGroupNames.has(g.name),
+    );
+    for (const g of groups) {
+      if (selectedSet.has(g.name)) continue;
+      options.push({
+        value: g.name,
+        group: t("rules.mihomoGroupOptGroup"),
+        label: `${g.name} (${g.now || g.group_type})`,
+      });
+    }
+    const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
+      (n) => !parseCustomProxyMihomoName(n) && !isCrossProfileMihomoName(n),
+    );
+    for (const nodeName of bindableNodes) {
+      if (selectedSet.has(nodeName)) continue;
+      const node = mihomoProxiesSnap?.nodes[nodeName];
+      options.push({
+        value: nodeName,
+        group: t("rules.mihomoNodeOptGroup"),
+        label: node ? `${nodeName} (${node.proxy_type})` : nodeName,
+      });
+    }
+    const activeProfileId = status?.mihomo?.active_profile_id?.toLowerCase();
+    for (const entry of profileBindableNodes) {
+      if (activeProfileId && entry.profile_id.toLowerCase() === activeProfileId) {
+        continue;
+      }
+      for (const node of entry.nodes) {
+        const xpName = crossProfileNodeMihomoName(entry.profile_id, node.name);
+        if (!xpName || selectedSet.has(xpName)) continue;
+        options.push({
+          value: xpName,
+          group: `${entry.profile_name}`,
+          label: `${entry.profile_name} / ${node.name}${node.proxy_type ? ` (${node.proxy_type})` : ""}`,
+        });
+      }
+    }
+    return options;
+  }, [
+    proxies,
+    customProxyGroups,
+    groupId,
+    editingGroup,
+    groupName,
+    groupMembers,
+    mihomoProxiesSnap,
+    profileBindableNodes,
+    status?.mihomo?.active_profile_id,
+    t,
+  ]);
+
+  const resetGroupForm = () => {
+    setGroupId(crypto.randomUUID());
+    setEditingGroup(false);
+    setGroupName("");
+    setGroupType("select");
+    setGroupMembers([]);
+    setPendingMember("");
+    setGroupInterval("300");
+    setGroupTolerance("50");
+  };
+
+  const handleEditGroup = (g: CustomProxyGroupConfig) => {
+    setGroupId(g.id);
+    setEditingGroup(true);
+    setShowGroupForm(true);
+    setGroupName(g.name);
+    setGroupType(g.group_type);
+    setGroupMembers([...g.members]);
+    setPendingMember("");
+    setGroupInterval(String(g.interval_secs ?? 300));
+    setGroupTolerance(String(g.tolerance_ms ?? 50));
+    onError(null);
+  };
+
+  const handleSaveGroup = async (e: FormEvent) => {
+    e.preventDefault();
+    onError(null);
+    const trimmedName = groupName.trim();
+    if (!trimmedName) {
+      onError(t("customGroups.nameRequiredErr"));
+      return;
+    }
+    if (groupMembers.length === 0) {
+      onError(t("customGroups.membersRequiredErr"));
+      return;
+    }
+    let intervalSecs: number | null = null;
+    let toleranceMs: number | null = null;
+    if (groupType === "fallback" || groupType === "url_test") {
+      const iv = Number(groupInterval.trim());
+      if (!Number.isInteger(iv) || iv < 60 || iv > 3600) {
+        onError(t("customGroups.intervalRangeErr"));
+        return;
+      }
+      intervalSecs = iv;
+    }
+    if (groupType === "url_test") {
+      const tol = Number(groupTolerance.trim());
+      if (!Number.isInteger(tol) || tol < 0 || tol > 1000) {
+        onError(t("customGroups.toleranceRangeErr"));
+        return;
+      }
+      toleranceMs = tol;
+    }
+    setSavingGroup(true);
+    try {
+      await api.saveCustomProxyGroup({
+        id: groupId,
+        name: trimmedName,
+        group_type: groupType,
+        members: groupMembers,
+        interval_secs: intervalSecs,
+        tolerance_ms: toleranceMs,
+      });
+      onProxyMutated?.();
+      resetGroupForm();
+      setShowGroupForm(false);
+      await onRefreshStatus(true);
+      if (status?.mihomo?.running) {
+        await onRefreshMihomoProxies(true);
+      }
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setSavingGroup(false);
+    }
+  };
+
+  const handleMoveGroupMember = (idx: number, delta: -1 | 1) => {
+    setGroupMembers((prev) => {
+      const target = idx + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(idx, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+  };
 
   const resetProxyForm = () => {
     setProxyId(crypto.randomUUID());
@@ -709,6 +938,7 @@ export function ProxiesPage({
           presetToken={getStatusPresetToken(status)}
           snapshot={mihomoProxiesSnap}
           customProxies={proxies}
+          customProxyGroups={customProxyGroups}
           loading={mihomoProxiesLoading}
           serviceOffline={serviceOffline}
           adminUnavailable={adminUnavailable}
@@ -1457,6 +1687,343 @@ export function ProxiesPage({
                               if (editingProxy && proxyId === p.id) {
                                 resetProxyForm();
                                 setShowProxyForm(false);
+                              }
+                              await onRefreshStatus(true);
+                              if (status?.mihomo?.running) {
+                                await onRefreshMihomoProxies(true);
+                              }
+                            } catch (err) {
+                              onError(String(err));
+                            }
+                          }}
+                        >
+                          <TrashIcon width={15} height={15} />
+                        </Button>
+                      </>
+                    }
+                  />
+                );
+              })
+            )}
+          </SettingGroup>
+
+          <SettingGroup
+            title={t("customGroups.title")}
+            action={
+              !groupEditorOpen ? (
+                <Button
+                  size="sm"
+                  disabled={serviceOffline}
+                  onClick={() => {
+                    resetGroupForm();
+                    setShowGroupForm(true);
+                  }}
+                >
+                  <PlusIcon />
+                  <span>{t("customGroups.addBtn")}</span>
+                </Button>
+              ) : undefined
+            }
+          >
+            <div className="custom-group-subtitle">{t("customGroups.subtitle")}</div>
+            {groupEditorOpen && (
+              <form className="custom-group-form" onSubmit={handleSaveGroup}>
+                <div className="custom-group-form-header">
+                  <strong>
+                    {editingGroup ? t("customGroups.editTitle") : t("customGroups.createTitle")}
+                  </strong>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      resetGroupForm();
+                      setShowGroupForm(false);
+                    }}
+                  >
+                    {t("customGroups.cancelBtn")}
+                  </Button>
+                </div>
+                <div className="custom-group-form-grid">
+                  <div className="field">
+                    <label htmlFor="custom-group-name">{t("customGroups.nameLabel")}</label>
+                    <input
+                      id="custom-group-name"
+                      type="text"
+                      value={groupName}
+                      onChange={(e) => setGroupName(e.target.value)}
+                      placeholder={t("customGroups.namePlaceholder")}
+                      maxLength={120}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>{t("customGroups.typeLabel")}</label>
+                    <SegmentedControl<CustomProxyGroupType>
+                      size="sm"
+                      value={groupType}
+                      onChange={setGroupType}
+                      options={[
+                        { value: "select", label: t("customGroups.typeSelect") },
+                        { value: "fallback", label: t("customGroups.typeFallback") },
+                        { value: "url_test", label: t("customGroups.typeUrlTest") },
+                      ]}
+                    />
+                  </div>
+                </div>
+                <div className="field">
+                  <label>{t("customGroups.membersLabel")}</label>
+                  <div className="custom-group-member-picker">
+                    <CustomSelect<string>
+                      value={pendingMember}
+                      options={groupMemberOptions}
+                      onChange={setPendingMember}
+                    />
+                    <Button
+                      size="sm"
+                      disabled={!pendingMember}
+                      onClick={() => {
+                        if (!pendingMember || groupMembers.includes(pendingMember)) return;
+                        setGroupMembers((prev) => [...prev, pendingMember]);
+                        setPendingMember("");
+                      }}
+                    >
+                      <PlusIcon />
+                      <span>{t("customGroups.addMemberBtn")}</span>
+                    </Button>
+                  </div>
+                  {groupMembers.length === 0 ? (
+                    <div className="custom-group-empty-members">
+                      {t("customGroups.emptyMembers")}
+                    </div>
+                  ) : (
+                    <div className="custom-group-member-list">
+                      {groupMembers.map((member, idx) => (
+                        <div key={member} className="custom-group-member-row">
+                          <span className="custom-group-member-index">{idx + 1}</span>
+                          <span className="custom-group-member-label">
+                            {resolveDialerProxyLabel(member)}
+                          </span>
+                          <div className="custom-group-member-actions">
+                            <button
+                              type="button"
+                              className="rule-icon-btn"
+                              disabled={idx === 0}
+                              title={t("customGroups.moveUp")}
+                              aria-label={t("customGroups.moveUp")}
+                              onClick={() => handleMoveGroupMember(idx, -1)}
+                            >
+                              <ArrowUpIcon width={14} height={14} />
+                            </button>
+                            <button
+                              type="button"
+                              className="rule-icon-btn"
+                              disabled={idx === groupMembers.length - 1}
+                              title={t("customGroups.moveDown")}
+                              aria-label={t("customGroups.moveDown")}
+                              onClick={() => handleMoveGroupMember(idx, 1)}
+                            >
+                              <ArrowDownIcon width={14} height={14} />
+                            </button>
+                            <button
+                              type="button"
+                              className="rule-icon-btn is-danger"
+                              title={t("customGroups.removeMember")}
+                              aria-label={t("customGroups.removeMember")}
+                              onClick={() =>
+                                setGroupMembers((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                            >
+                              <XIcon width={14} height={14} />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                {(groupType === "fallback" || groupType === "url_test") && (
+                  <div className="custom-group-form-grid">
+                    <div className="field">
+                      <label htmlFor="custom-group-interval">
+                        {t("customGroups.intervalLabel")}
+                      </label>
+                      <input
+                        id="custom-group-interval"
+                        type="number"
+                        min={60}
+                        max={3600}
+                        value={groupInterval}
+                        onChange={(e) => setGroupInterval(e.target.value)}
+                      />
+                      <span className="field-hint">{t("customGroups.intervalDesc")}</span>
+                    </div>
+                    {groupType === "url_test" && (
+                      <div className="field">
+                        <label htmlFor="custom-group-tolerance">
+                          {t("customGroups.toleranceLabel")}
+                        </label>
+                        <input
+                          id="custom-group-tolerance"
+                          type="number"
+                          min={0}
+                          max={1000}
+                          value={groupTolerance}
+                          onChange={(e) => setGroupTolerance(e.target.value)}
+                        />
+                        <span className="field-hint">{t("customGroups.toleranceDesc")}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="custom-group-form-actions">
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      resetGroupForm();
+                      setShowGroupForm(false);
+                    }}
+                  >
+                    {t("customGroups.cancelBtn")}
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={savingGroup || serviceOffline}
+                  >
+                    {t("customGroups.saveBtn")}
+                  </Button>
+                </div>
+              </form>
+            )}
+            {customProxyGroups.length === 0 ? (
+              <EmptyState
+                title={t("customGroups.emptyTitle")}
+                description={t("customGroups.emptyDesc")}
+              />
+            ) : (
+              customProxyGroups.map((g) => {
+                const rt = customGroupStatusById.get(g.id.toLowerCase());
+                const live = liveGroupByName.get(g.name);
+                const isPriv = privilegedCustomGroupIds.has(g.id.toLowerCase());
+                const mutateUac = adminUac && isPriv;
+                const mutateLocked =
+                  serviceOffline ||
+                  (isPriv
+                    ? mutateUac
+                      ? relaunchingAdmin
+                      : adminUnavailable
+                    : false);
+                const mutateTip =
+                  adminLocked && isPriv ? t("customGroups.privilegedTip") : undefined;
+                const modeLabel =
+                  g.group_type === "fallback"
+                    ? t("customGroups.typeFallback")
+                    : g.group_type === "url_test"
+                      ? t("customGroups.typeUrlTest")
+                      : t("customGroups.typeSelect");
+                const degradedTip =
+                  rt?.state === "degraded" && rt.missing_members.length > 0
+                    ? t("customGroups.degradedTip", {
+                        members: rt.missing_members
+                          .map((m) => resolveDialerProxyLabel(m))
+                          .join(", "),
+                      })
+                    : undefined;
+                const iconTone =
+                  rt?.state === "broken"
+                    ? "danger"
+                    : rt?.state === "degraded"
+                      ? "warn"
+                      : mihomoRunning
+                        ? "accent"
+                        : "neutral";
+                return (
+                  <SettingRow
+                    key={g.id}
+                    icon={<LayersIcon />}
+                    iconTone={iconTone}
+                    title={
+                      <>
+                        <span>{g.name}</span>
+                        <Badge tone="info">{modeLabel}</Badge>
+                        {rt?.state === "degraded" && (
+                          <span title={degradedTip}>
+                            <Badge tone="warn">{t("customGroups.degradedBadge")}</Badge>
+                          </span>
+                        )}
+                        {rt?.state === "broken" && (
+                          <span title={rt.reason ?? undefined}>
+                            <Badge tone="danger">{t("customGroups.brokenBadge")}</Badge>
+                          </span>
+                        )}
+                        {isPriv && (
+                          <span title={t("customGroups.privilegedTip")}>
+                            <Badge tone="warn">{t("customGroups.privilegedBadge")}</Badge>
+                          </span>
+                        )}
+                      </>
+                    }
+                    description={
+                      <span>
+                        {t("customGroups.memberCount", { count: g.members.length })}
+                        {live?.now
+                          ? ` · ${t("customGroups.activeNow", {
+                              name: resolveDialerProxyLabel(live.now),
+                            })}`
+                          : ""}
+                        {g.group_type !== "select"
+                          ? ` · ${g.interval_secs ?? 300}s`
+                          : ""}
+                        {g.group_type === "url_test"
+                          ? ` / ${g.tolerance_ms ?? 50}ms`
+                          : ""}
+                      </span>
+                    }
+                    control={
+                      <>
+                        {mihomoRunning && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title={t("customGroups.openLiveBtn")}
+                            onClick={() => onSubTabChange("mihomo")}
+                          >
+                            <ExternalLinkIcon width={14} height={14} />
+                            <span>{t("customGroups.openLiveBtn")}</span>
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          iconOnly
+                          className="rule-icon-btn"
+                          disabled={mutateLocked}
+                          uacLocked={mutateUac}
+                          onUacElevate={onRelaunchAsAdmin}
+                          title={mutateTip ?? t("customGroups.editBtn")}
+                          aria-label={t("customGroups.editBtn")}
+                          onClick={() => handleEditGroup(g)}
+                        >
+                          <EditIcon width={15} height={15} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          iconOnly
+                          className="rule-icon-btn is-danger"
+                          disabled={mutateLocked}
+                          uacLocked={mutateUac}
+                          onUacElevate={onRelaunchAsAdmin}
+                          title={mutateTip ?? t("customGroups.deleteBtn")}
+                          aria-label={t("customGroups.deleteBtn")}
+                          onClick={async () => {
+                            onError(null);
+                            try {
+                              await api.deleteCustomProxyGroup(g.id);
+                              onProxyMutated?.();
+                              if (editingGroup && groupId === g.id) {
+                                resetGroupForm();
+                                setShowGroupForm(false);
                               }
                               await onRefreshStatus(true);
                               if (status?.mihomo?.running) {

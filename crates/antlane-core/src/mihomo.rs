@@ -10,7 +10,8 @@ use crate::mihomo_profiles::{
 };
 use crate::mihomo_templates::{
     builtin_templates, extract_and_validate_routing_template_yaml, find_builtin_template,
-    inspect_subscription_routing_summary, is_builtin_template_id, load_template_registry,
+    inspect_subscription_routing_summary, is_builtin_template_id,
+    is_reserved_builtin_proxy_group_name, load_template_registry,
     merge_profile_with_routing_template, read_template_yaml_by_id,
     redact_routing_template_yaml_for_standard_user, remove_template_yaml_by_id,
     sanitize_template_description, sanitize_template_name, save_template_registry,
@@ -25,7 +26,9 @@ use antlane_common::{
     is_cross_profile_mihomo_name, parse_cross_profile_node_mihomo_name,
     parse_custom_proxy_mihomo_name, BackupWarning, BrokenCustomProxyInfo, ConfigPreset,
     CustomListenerConfig,
-    CustomListenerRuntimeStatus, DirectBlockReason, DnsEnhancedMode, DnsNameserverPolicyEntry,
+    CustomListenerRuntimeStatus, CustomProxyGroupConfig, CustomProxyGroupRuntimeState,
+    CustomProxyGroupRuntimeStatus, CustomProxyGroupType, DirectBlockReason, DnsEnhancedMode,
+    DnsNameserverPolicyEntry,
     DnsProxyScope, GeoAssetInfo,
     GroupSelectionsState, InboundListenScope, InboundListenerProtocol, LanGuardReason,
     MihomoConfig,
@@ -2098,6 +2101,7 @@ pub struct BuiltRuntimeYaml {
     pub yaml: String,
     pub stale_rule_ids: Vec<Uuid>,
     pub broken_custom_proxies: Vec<BrokenCustomProxyInfo>,
+    pub custom_proxy_group_statuses: Vec<CustomProxyGroupRuntimeStatus>,
     pub target_ports: HashMap<String, u16>,
     pub quic_rules_port: Option<u16>,
     pub ks_rules_port: Option<u16>,
@@ -2416,6 +2420,83 @@ fn is_available_rule_target(root: &Mapping, target: &str) -> bool {
         return true;
     }
     is_named_static_group(root, target) || is_named_static_proxy(root, target)
+}
+
+fn is_available_rule_target_with_broken_groups(
+    root: &Mapping,
+    target: &str,
+    broken_custom_group_names_ci: &HashSet<String>,
+) -> bool {
+    if broken_custom_group_names_ci.contains(&target.trim().to_ascii_lowercase()) {
+        return false;
+    }
+    is_available_rule_target(root, target)
+}
+
+fn broken_custom_group_names_ci_from_statuses(
+    statuses: &[CustomProxyGroupRuntimeStatus],
+) -> HashSet<String> {
+    statuses
+        .iter()
+        .filter(|st| st.state == CustomProxyGroupRuntimeState::Broken)
+        .map(|st| st.name.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn locate_custom_rule_target_span(rule: &str) -> Option<(usize, usize)> {
+    let first_comma = rule.find(',')?;
+    let rule_type = rule[..first_comma].trim();
+    if rule_type.eq_ignore_ascii_case("SUB-RULE") {
+        return None;
+    }
+    if rule_type.eq_ignore_ascii_case("MATCH") {
+        let start = first_comma + 1;
+        let end = rule[start..]
+            .find(',')
+            .map(|rel| start + rel)
+            .unwrap_or(rule.len());
+        return Some((start, end));
+    }
+    let rule_type_upper = rule_type.to_ascii_uppercase();
+    if rule_type_upper.ends_with("-REGEX")
+        || matches!(rule_type_upper.as_str(), "AND" | "OR" | "NOT")
+    {
+        let last_comma = rule.rfind(',')?;
+        if last_comma <= first_comma {
+            return None;
+        }
+        return Some((last_comma + 1, rule.len()));
+    }
+    let second_comma_rel = rule[first_comma + 1..].find(',')?;
+    let second_comma = first_comma + 1 + second_comma_rel;
+    let start = second_comma + 1;
+    let end = rule[start..]
+        .find(',')
+        .map(|rel| start + rel)
+        .unwrap_or(rule.len());
+    Some((start, end))
+}
+
+fn rewrite_custom_rule_for_broken_groups(
+    trimmed: &str,
+    broken_custom_group_names_ci: &HashSet<String>,
+) -> String {
+    if broken_custom_group_names_ci.is_empty() {
+        return trimmed.to_string();
+    }
+    let Some((start, end)) = locate_custom_rule_target_span(trimmed) else {
+        return trimmed.to_string();
+    };
+    let target = trimmed[start..end].trim();
+    if target.is_empty() {
+        return trimmed.to_string();
+    }
+    if broken_custom_group_names_ci.contains(&target.to_ascii_lowercase()) {
+        format!("{}REJECT{}", &trimmed[..start], &trimmed[end..])
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub(crate) fn is_safe_relative_provider_path(raw: &str) -> bool {
@@ -2779,19 +2860,46 @@ fn build_custom_proxy_mapping(proxy: &ProxyServerConfig) -> Result<Mapping> {
     Ok(m)
 }
 
-fn validate_custom_dialer_chain_hops(
+const DEFAULT_DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+pub(crate) fn effective_delay_test_url(cfg: &MihomoConfig) -> &str {
+    let trimmed = cfg.delay_test_url.trim();
+    if trimmed.is_empty() {
+        DEFAULT_DELAY_TEST_URL
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn is_valid_custom_proxy_group_name_syntax(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && name.chars().count() <= 120
+        && !name.chars().any(|c| c.is_control())
+        && is_valid_rule_target_input(name)
+        && !is_reserved_builtin_proxy_group_name(name)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_joint_dialer_or_group_chain_hops(
     target: &str,
     root: &Mapping,
     candidates: &HashMap<Uuid, Mapping>,
     desired_dialers: &HashMap<Uuid, Option<String>>,
     broken_reasons: &HashMap<Uuid, String>,
+    declared_group_names_ci: &HashSet<String>,
+    group_name_to_id: &HashMap<String, Uuid>,
+    group_effective_members: &HashMap<Uuid, Vec<String>>,
+    broken_groups: &HashMap<Uuid, String>,
     depth: usize,
+    crossed_custom_group: bool,
     visiting: &mut HashSet<String>,
     memo_ok: &mut HashMap<String, usize>,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<usize, (String, bool)> {
     if depth > MAX_CROSS_PROFILE_DIALER_DEPTH {
-        return Err(format!(
-            "前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"
+        return Err((
+            format!("前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"),
+            crossed_custom_group,
         ));
     }
     if let Some(&remaining) = memo_ok.get(target) {
@@ -2801,31 +2909,43 @@ fn validate_custom_dialer_chain_hops(
         {
             Ok(remaining)
         } else {
-            Err(format!(
-                "前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"
+            Err((
+                format!("前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"),
+                crossed_custom_group,
             ))
         };
     }
     if !visiting.insert(target.to_string()) {
-        return Err(format!("检测到前置中转循环依赖: {target}"));
+        return Err((
+            format!("检测到前置中转循环依赖: {target}"),
+            crossed_custom_group,
+        ));
     }
 
-    let result: std::result::Result<usize, String> = (|| {
+    let result: std::result::Result<usize, (String, bool)> = (|| {
         if let Some(cid) = parse_custom_proxy_mihomo_name(target) {
             if let Some(reason) = broken_reasons.get(&cid) {
-                return Err(format!("前置中转独立代理不可用 ({reason})"));
+                return Err((
+                    format!("前置中转独立代理不可用 ({reason})"),
+                    crossed_custom_group,
+                ));
             }
             if !candidates.contains_key(&cid) {
-                return Err("前置中转独立代理不存在".to_string());
+                return Err(("前置中转独立代理不存在".to_string(), crossed_custom_group));
             }
             return if let Some(Some(dp)) = desired_dialers.get(&cid) {
-                let child_hops = validate_custom_dialer_chain_hops(
+                let child_hops = validate_joint_dialer_or_group_chain_hops(
                     dp,
                     root,
                     candidates,
                     desired_dialers,
                     broken_reasons,
+                    declared_group_names_ci,
+                    group_name_to_id,
+                    group_effective_members,
+                    broken_groups,
                     depth + 1,
+                    crossed_custom_group,
                     visiting,
                     memo_ok,
                 )?;
@@ -2835,17 +2955,76 @@ fn validate_custom_dialer_chain_hops(
             };
         }
 
+        if let Some(&gid) = group_name_to_id.get(target) {
+            if let Some(reason) = broken_groups.get(&gid) {
+                return Err((
+                    format!("前置中转自定义代理组不可用 ({reason})"),
+                    crossed_custom_group,
+                ));
+            }
+            let Some(members) = group_effective_members.get(&gid) else {
+                return Err((
+                    format!("前置中转自定义代理组「{target}」无可用成员"),
+                    crossed_custom_group,
+                ));
+            };
+            let mut max_child_hops = 0usize;
+            for mname in members {
+                if mname.trim().is_empty()
+                    || is_direct_like_outbound(mname)
+                    || is_reject_outbound(mname)
+                {
+                    continue;
+                }
+                let h = validate_joint_dialer_or_group_chain_hops(
+                    mname,
+                    root,
+                    candidates,
+                    desired_dialers,
+                    broken_reasons,
+                    declared_group_names_ci,
+                    group_name_to_id,
+                    group_effective_members,
+                    broken_groups,
+                    depth + 1,
+                    true,
+                    visiting,
+                    memo_ok,
+                )?;
+                max_child_hops = max_child_hops.max(h);
+            }
+            return Ok(max_child_hops);
+        }
+
+        // Fail-closed ownership: never allow a target matching ANY declared custom group
+        // (including colliding/duplicate/broken ones) to fall through to a subscription group/proxy.
+        if declared_group_names_ci.contains(&target.trim().to_ascii_lowercase()) {
+            return Err((
+                format!("前置中转自定义代理组「{target}」已失效或与订阅名称冲突"),
+                crossed_custom_group,
+            ));
+        }
+
         if let Some(pmap) = find_static_proxy_mapping(root, target) {
-            let dp = checked_yaml_dialer_proxy(pmap)
-                .map_err(|_| format!("前置中转节点「{target}」的 dialer-proxy 配置异常"))?;
+            let dp = checked_yaml_dialer_proxy(pmap).map_err(|_| {
+                (
+                    format!("前置中转节点「{target}」的 dialer-proxy 配置异常"),
+                    crossed_custom_group,
+                )
+            })?;
             return if let Some(next_dp) = dp {
-                let child_hops = validate_custom_dialer_chain_hops(
+                let child_hops = validate_joint_dialer_or_group_chain_hops(
                     &next_dp,
                     root,
                     candidates,
                     desired_dialers,
                     broken_reasons,
+                    declared_group_names_ci,
+                    group_name_to_id,
+                    group_effective_members,
+                    broken_groups,
                     depth + 1,
+                    crossed_custom_group,
                     visiting,
                     memo_ok,
                 )?;
@@ -2857,16 +3036,24 @@ fn validate_custom_dialer_chain_hops(
 
         if let Some(gmap) = find_group_mapping(root, target) {
             let mut max_child_hops = 0usize;
-            if let Some(group_dp) = checked_yaml_dialer_proxy(gmap)
-                .map_err(|_| format!("前置中转策略组「{target}」的 dialer-proxy 配置异常"))?
-            {
-                let h = validate_custom_dialer_chain_hops(
+            if let Some(group_dp) = checked_yaml_dialer_proxy(gmap).map_err(|_| {
+                (
+                    format!("前置中转策略组「{target}」的 dialer-proxy 配置异常"),
+                    crossed_custom_group,
+                )
+            })? {
+                let h = validate_joint_dialer_or_group_chain_hops(
                     &group_dp,
                     root,
                     candidates,
                     desired_dialers,
                     broken_reasons,
+                    declared_group_names_ci,
+                    group_name_to_id,
+                    group_effective_members,
+                    broken_groups,
                     depth + 1,
+                    crossed_custom_group,
                     visiting,
                     memo_ok,
                 )?;
@@ -2883,20 +3070,24 @@ fn validate_custom_dialer_chain_hops(
                     {
                         continue;
                     }
-                    // Only traverse reachable references to detect cycles through custom proxies
-                    // or deep dialer-proxy chains; missing optional members inside a subscription
-                    // group shouldn't falsely break unrelated custom proxies.
                     if parse_custom_proxy_mihomo_name(&mname).is_some()
+                        || group_name_to_id.contains_key(&mname)
+                        || declared_group_names_ci.contains(&mname.trim().to_ascii_lowercase())
                         || find_static_proxy_mapping(root, &mname).is_some()
                         || find_group_mapping(root, &mname).is_some()
                     {
-                        let h = validate_custom_dialer_chain_hops(
+                        let h = validate_joint_dialer_or_group_chain_hops(
                             &mname,
                             root,
                             candidates,
                             desired_dialers,
                             broken_reasons,
+                            declared_group_names_ci,
+                            group_name_to_id,
+                            group_effective_members,
+                            broken_groups,
                             depth + 1,
+                            crossed_custom_group,
                             visiting,
                             memo_ok,
                         )?;
@@ -2907,7 +3098,10 @@ fn validate_custom_dialer_chain_hops(
             return Ok(max_child_hops);
         }
 
-        Err(format!("前置中转目标「{target}」在当前配置中不存在"))
+        Err((
+            format!("前置中转目标「{target}」在当前配置中不存在"),
+            crossed_custom_group,
+        ))
     })();
 
     visiting.remove(target);
@@ -2915,6 +3109,138 @@ fn validate_custom_dialer_chain_hops(
         memo_ok.insert(target.to_string(), remaining);
     }
     result
+}
+
+fn validate_custom_group_cycle_only(
+    target: &str,
+    root: &Mapping,
+    desired_dialers: &HashMap<Uuid, Option<String>>,
+    broken_reasons: &HashMap<Uuid, String>,
+    candidates: &HashMap<Uuid, Mapping>,
+    group_name_to_id: &HashMap<String, Uuid>,
+    group_effective_members: &HashMap<Uuid, Vec<String>>,
+    broken_groups: &HashMap<Uuid, String>,
+    origin_group_name: &str,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+) -> std::result::Result<(), String> {
+    if depth > MAX_CROSS_PROFILE_DIALER_DEPTH {
+        return Err(format!(
+            "自定义代理组链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"
+        ));
+    }
+    if target == origin_group_name {
+        return Err(format!("检测到自定义代理组循环依赖: {origin_group_name}"));
+    }
+    if !visiting.insert(target.to_string()) {
+        return Ok(());
+    }
+    let res = (|| {
+        if let Some(cid) = parse_custom_proxy_mihomo_name(target) {
+            if !broken_reasons.contains_key(&cid) && candidates.contains_key(&cid) {
+                if let Some(Some(dp)) = desired_dialers.get(&cid) {
+                    validate_custom_group_cycle_only(
+                        dp,
+                        root,
+                        desired_dialers,
+                        broken_reasons,
+                        candidates,
+                        group_name_to_id,
+                        group_effective_members,
+                        broken_groups,
+                        origin_group_name,
+                        depth + 1,
+                        visiting,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(&gid) = group_name_to_id.get(target) {
+            if !broken_groups.contains_key(&gid) {
+                if let Some(members) = group_effective_members.get(&gid) {
+                    for m in members {
+                        validate_custom_group_cycle_only(
+                            m,
+                            root,
+                            desired_dialers,
+                            broken_reasons,
+                            candidates,
+                            group_name_to_id,
+                            group_effective_members,
+                            broken_groups,
+                            origin_group_name,
+                            depth + 1,
+                            visiting,
+                        )?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(pmap) = find_static_proxy_mapping(root, target) {
+            if let Ok(Some(dp)) = checked_yaml_dialer_proxy(pmap) {
+                validate_custom_group_cycle_only(
+                    &dp,
+                    root,
+                    desired_dialers,
+                    broken_reasons,
+                    candidates,
+                    group_name_to_id,
+                    group_effective_members,
+                    broken_groups,
+                    origin_group_name,
+                    depth + 1,
+                    visiting,
+                )?;
+            }
+            return Ok(());
+        }
+        if let Some(gmap) = find_group_mapping(root, target) {
+            if let Ok(Some(dp)) = checked_yaml_dialer_proxy(gmap) {
+                validate_custom_group_cycle_only(
+                    &dp,
+                    root,
+                    desired_dialers,
+                    broken_reasons,
+                    candidates,
+                    group_name_to_id,
+                    group_effective_members,
+                    broken_groups,
+                    origin_group_name,
+                    depth + 1,
+                    visiting,
+                )?;
+            }
+            if let Some(members) = mapping_get_ci(gmap, "proxies").and_then(Value::as_sequence) {
+                for member in members {
+                    if let Some(mname) = yaml_mihomo_string(member) {
+                        if !mname.trim().is_empty()
+                            && !is_direct_like_outbound(&mname)
+                            && !is_reject_outbound(&mname)
+                        {
+                            validate_custom_group_cycle_only(
+                                &mname,
+                                root,
+                                desired_dialers,
+                                broken_reasons,
+                                candidates,
+                                group_name_to_id,
+                                group_effective_members,
+                                broken_groups,
+                                origin_group_name,
+                                depth + 1,
+                                visiting,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    visiting.remove(target);
+    res
 }
 
 fn strip_reserved_custom_proxies_from_root(root: &mut Mapping) {
@@ -2939,16 +3265,45 @@ fn strip_reserved_custom_proxies_from_root(root: &mut Mapping) {
     }
 }
 
-/// Validates, sanitizes, and injects standalone custom proxies into `root["proxies"]`.
-/// Any corrupt, cyclic, too-deep, or dangling-`dialer-proxy` custom proxy (and anything
-/// chained through it) is omitted fail-closed and returned in `Vec<BrokenCustomProxyInfo>`.
-/// Callers MUST call `inject_cross_profile_proxies` BEFORE calling this function so
-/// `dialer_proxy` targets pointing at `antlane-xp-n-*` exist in `root["proxies"]`.
-fn inject_custom_proxies(
+/// Validates, sanitizes, and jointly injects standalone custom proxies (into `root["proxies"]`)
+/// and lightweight custom proxy groups (prepended to `root["proxy-groups"]`).
+/// Runs a fixed-point convergence loop handling mutual references such as:
+/// `US-Res-1 (custom proxy) -> RelayGroup (custom group) -> Self-HK (custom proxy)`.
+/// Callers MUST call `inject_cross_profile_proxies` BEFORE calling this function.
+fn inject_custom_proxies_and_groups(
     root: &mut Mapping,
     custom_proxies: &[ProxyServerConfig],
-) -> Vec<BrokenCustomProxyInfo> {
+    custom_proxy_groups: &[CustomProxyGroupConfig],
+    delay_test_url: &str,
+) -> (Vec<BrokenCustomProxyInfo>, Vec<CustomProxyGroupRuntimeStatus>) {
     strip_reserved_custom_proxies_from_root(root);
+
+    let root_group_names_ci: HashSet<String> = mapping_get_ci(root, "proxy-groups")
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| {
+                    item.as_mapping()
+                        .and_then(|m| mapping_get_ci(m, "name"))
+                        .and_then(yaml_mihomo_string)
+                        .map(|n| n.trim().to_ascii_lowercase())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let root_proxy_names_ci: HashSet<String> = mapping_get_ci(root, "proxies")
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| {
+                    item.as_mapping()
+                        .and_then(|m| mapping_get_ci(m, "name"))
+                        .and_then(yaml_mihomo_string)
+                        .map(|n| n.trim().to_ascii_lowercase())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut broken_reasons: HashMap<Uuid, String> = HashMap::new();
     let mut order: Vec<Uuid> = Vec::new();
@@ -3012,59 +3367,221 @@ fn inject_custom_proxies(
         desired_dialers.insert(proxy.id, dialer_opt);
     }
 
-    // Validate dialer-proxy chains (including cycles through root groups/proxies & depth <= 8)
-    let mut memo_ok: HashMap<String, usize> = HashMap::new();
-    for &id in &order {
-        if broken_reasons.contains_key(&id) {
+    let mut group_order: Vec<Uuid> = Vec::new();
+    let mut group_candidates: HashMap<Uuid, CustomProxyGroupConfig> = HashMap::new();
+    let mut group_name_to_id: HashMap<String, Uuid> = HashMap::new();
+    let mut declared_group_names_ci: HashSet<String> = HashSet::new();
+    let mut seen_group_names_ci: HashSet<String> = HashSet::new();
+    let mut broken_groups: HashMap<Uuid, String> = HashMap::new();
+    let mut group_missing: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut group_effective_members: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut group_meta_names: HashMap<Uuid, String> = HashMap::new();
+
+    for group in custom_proxy_groups {
+        if !group_order.contains(&group.id) {
+            group_order.push(group.id);
+        }
+        group_meta_names.insert(group.id, group.name.clone());
+        let name_lower = group.name.trim().to_ascii_lowercase();
+        if !is_valid_custom_proxy_group_name_syntax(&group.name) {
+            broken_groups.insert(
+                group.id,
+                format!("自定义代理组名称不合法或为保留名称: {}", group.name.trim()),
+            );
             continue;
         }
-        let Some(Some(dp)) = desired_dialers.get(&id).cloned() else {
+        // Record ownership of every valid-syntax declared custom group name BEFORE
+        // duplicate/collision rejection so downstream proxies/groups cannot fall through
+        // to a colliding subscription group or proxy in `root`.
+        declared_group_names_ci.insert(name_lower.clone());
+        if !seen_group_names_ci.insert(name_lower.clone()) {
+            broken_groups.insert(
+                group.id,
+                format!("自定义代理组名称重复: {}", group.name.trim()),
+            );
             continue;
-        };
-        let self_name = custom_proxy_mihomo_name(id);
-        let mut visiting = HashSet::new();
-        visiting.insert(self_name);
-        if let Err(reason) = validate_custom_dialer_chain_hops(
-            &dp,
-            root,
-            &candidates,
-            &desired_dialers,
-            &broken_reasons,
-            1,
-            &mut visiting,
-            &mut memo_ok,
-        ) {
-            broken_reasons.insert(id, reason);
         }
+        if root_group_names_ci.contains(&name_lower) || root_proxy_names_ci.contains(&name_lower) {
+            broken_groups.insert(
+                group.id,
+                format!(
+                    "自定义代理组名称与当前订阅或模板中的节点/策略组冲突: {}",
+                    group.name.trim()
+                ),
+            );
+            continue;
+        }
+        group_name_to_id.insert(group.name.clone(), group.id);
+        group_candidates.insert(group.id, group.clone());
     }
 
-    // Propagate broken status transitively so no surviving node keeps a broken dialer-proxy
+    // Joint fixed-point convergence loop across custom proxies and custom proxy groups.
     loop {
-        let mut newly_broken: Vec<(Uuid, String)> = Vec::new();
-        for &id in &order {
-            if broken_reasons.contains_key(&id) {
-                continue;
+        let mut changed = false;
+
+        // Pass A: Inner convergence loop so nested custom groups stabilize completely
+        // (e.g. Outer -> [A, Mid] -> Inner -> [Missing]) regardless of declaration order.
+        loop {
+            let mut pass_a_changed = false;
+            let cur_group_ids: Vec<Uuid> = group_order
+                .iter()
+                .copied()
+                .filter(|id| group_candidates.contains_key(id) && !broken_groups.contains_key(id))
+                .collect();
+            for gid in cur_group_ids {
+                let group = &group_candidates[&gid];
+                let mut valid_members: Vec<String> = Vec::new();
+                let mut missing: Vec<String> = Vec::new();
+                let mut seen_valid: HashSet<String> = HashSet::new();
+                let mut seen_missing: HashSet<String> = HashSet::new();
+                for raw_member in &group.members {
+                    if raw_member.trim().is_empty() {
+                        continue;
+                    }
+                    let member_lower = raw_member.trim().to_ascii_lowercase();
+                    let is_forbidden = is_forbidden_dialer_proxy_target(raw_member);
+                    let is_self = raw_member == &group.name;
+                    let resolvable = if is_forbidden || is_self {
+                        false
+                    } else if let Some(cid) = parse_custom_proxy_mihomo_name(raw_member) {
+                        candidates.contains_key(&cid) && !broken_reasons.contains_key(&cid)
+                    } else if let Some(&other_gid) = group_name_to_id.get(raw_member) {
+                        group_candidates.contains_key(&other_gid)
+                            && !broken_groups.contains_key(&other_gid)
+                    } else if declared_group_names_ci.contains(&member_lower) {
+                        // Never fall through to a colliding subscription group/proxy in `root`.
+                        false
+                    } else {
+                        find_static_proxy_mapping(root, raw_member).is_some()
+                            || find_group_mapping(root, raw_member).is_some()
+                    };
+                    if resolvable {
+                        if seen_valid.insert(raw_member.clone()) {
+                            valid_members.push(raw_member.clone());
+                        }
+                    } else if seen_missing.insert(raw_member.clone()) {
+                        missing.push(raw_member.clone());
+                    }
+                }
+                group_missing.insert(gid, missing);
+                if valid_members.is_empty() {
+                    broken_groups.insert(gid, "没有可用的有效成员".to_string());
+                    group_effective_members.remove(&gid);
+                    pass_a_changed = true;
+                    changed = true;
+                } else {
+                    group_effective_members.insert(gid, valid_members);
+                }
             }
-            if let Some(Some(dp)) = desired_dialers.get(&id) {
-                if let Some(target_cid) = parse_custom_proxy_mihomo_name(dp) {
-                    if let Some(target_reason) = broken_reasons.get(&target_cid) {
-                        newly_broken.push((
-                            id,
-                            format!("前置中转独立代理不可用 ({target_reason})"),
-                        ));
+            if !pass_a_changed {
+                break;
+            }
+        }
+
+        // Pass B: Detect cycles across surviving custom groups (e.g., G1 <-> G2).
+        // Note: a cycle involving a custom proxy P pointing to G (`P -> G -> P`) is broken on P
+        // in Pass C below so G can degrade cleanly if it has other valid members.
+        let active_group_ids: Vec<Uuid> = group_order
+            .iter()
+            .copied()
+            .filter(|id| group_candidates.contains_key(id) && !broken_groups.contains_key(id))
+            .collect();
+        let mut newly_broken_groups: Vec<(Uuid, String)> = Vec::new();
+        for gid in active_group_ids {
+            let gname = &group_candidates[&gid].name;
+            if let Some(members) = group_effective_members.get(&gid) {
+                for m in members {
+                    if parse_custom_proxy_mihomo_name(m).is_some() {
+                        // Defer proxy-mediated cycles to Pass C so the cyclic proxy is removed
+                        // first, allowing the group to degrade if other valid members exist.
+                        continue;
+                    }
+                    let mut visiting = HashSet::new();
+                    if let Err(reason) = validate_custom_group_cycle_only(
+                        m,
+                        root,
+                        &desired_dialers,
+                        &broken_reasons,
+                        &candidates,
+                        &group_name_to_id,
+                        &group_effective_members,
+                        &broken_groups,
+                        gname,
+                        1,
+                        &mut visiting,
+                    ) {
+                        newly_broken_groups.push((gid, reason));
+                        break;
                     }
                 }
             }
         }
-        if newly_broken.is_empty() {
-            break;
+        if !newly_broken_groups.is_empty() {
+            for (gid, reason) in newly_broken_groups {
+                broken_groups.insert(gid, reason);
+                group_effective_members.remove(&gid);
+            }
+            // Re-run Pass A immediately so outer groups referencing newly broken cyclic groups
+            // degrade cleanly before Pass C evaluates downstream proxies.
+            continue;
         }
-        for (id, reason) in newly_broken {
-            broken_reasons.insert(id, reason);
+
+        // Pass C: Two-tier validation for surviving custom proxies' dialer_proxy chains.
+        // Direct failures (before entering any custom proxy group) are evicted first so Pass A
+        // can degrade affected custom groups before downstream proxies are judged.
+        let mut memo_ok: HashMap<String, usize> = HashMap::new();
+        let mut direct_failures: Vec<(Uuid, String)> = Vec::new();
+        let mut group_mediated_failures: Vec<(Uuid, String)> = Vec::new();
+        for &id in &order {
+            if broken_reasons.contains_key(&id) || !candidates.contains_key(&id) {
+                continue;
+            }
+            let Some(Some(dp)) = desired_dialers.get(&id).cloned() else {
+                continue;
+            };
+            let self_name = custom_proxy_mihomo_name(id);
+            let mut visiting = HashSet::new();
+            visiting.insert(self_name);
+            if let Err((reason, crossed_custom_group)) = validate_joint_dialer_or_group_chain_hops(
+                &dp,
+                root,
+                &candidates,
+                &desired_dialers,
+                &broken_reasons,
+                &declared_group_names_ci,
+                &group_name_to_id,
+                &group_effective_members,
+                &broken_groups,
+                1,
+                false,
+                &mut visiting,
+                &mut memo_ok,
+            ) {
+                if crossed_custom_group {
+                    group_mediated_failures.push((id, reason));
+                } else {
+                    direct_failures.push((id, reason));
+                }
+            }
+        }
+        if !direct_failures.is_empty() {
+            for (id, reason) in direct_failures {
+                broken_reasons.insert(id, reason);
+            }
+            changed = true;
+        } else if !group_mediated_failures.is_empty() {
+            for (id, reason) in group_mediated_failures {
+                broken_reasons.insert(id, reason);
+            }
+            changed = true;
+        }
+
+        if !changed {
+            break;
         }
     }
 
-    let mut injected: Vec<Value> = Vec::new();
+    let mut injected_proxies: Vec<Value> = Vec::new();
     let mut broken_list: Vec<BrokenCustomProxyInfo> = Vec::new();
     for id in order {
         if let Some(reason) = broken_reasons.remove(&id) {
@@ -3075,22 +3592,141 @@ fn inject_custom_proxies(
             if let Some(Some(dp)) = desired_dialers.remove(&id) {
                 m.insert(Value::String("dialer-proxy".into()), Value::String(dp));
             }
-            injected.push(Value::Mapping(m));
+            injected_proxies.push(Value::Mapping(m));
         }
     }
 
     if let Some(key) = mapping_find_key_ci(root, "proxies") {
         if let Some(Value::Sequence(seq)) = root.get_mut(&key) {
-            seq.append(&mut injected);
-            return broken_list;
+            seq.append(&mut injected_proxies);
+        } else {
+            root.remove(&key);
+            if !injected_proxies.is_empty() {
+                root.insert(
+                    Value::String("proxies".into()),
+                    Value::Sequence(injected_proxies),
+                );
+            }
         }
-        root.remove(&key);
+    } else if !injected_proxies.is_empty() {
+        root.insert(
+            Value::String("proxies".into()),
+            Value::Sequence(injected_proxies),
+        );
     }
 
-    if !injected.is_empty() {
-        root.insert(Value::String("proxies".into()), Value::Sequence(injected));
+    let effective_url = {
+        let trimmed = delay_test_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_DELAY_TEST_URL
+        } else {
+            trimmed
+        }
+    };
+    let mut injected_groups: Vec<Value> = Vec::new();
+    let mut group_statuses: Vec<CustomProxyGroupRuntimeStatus> = Vec::new();
+    for gid in group_order {
+        let name = group_meta_names.remove(&gid).unwrap_or_default();
+        let missing_members = group_missing.remove(&gid).unwrap_or_default();
+        if let Some(reason) = broken_groups.remove(&gid) {
+            group_statuses.push(CustomProxyGroupRuntimeStatus {
+                id: gid,
+                name,
+                state: CustomProxyGroupRuntimeState::Broken,
+                missing_members,
+                reason: Some(reason),
+            });
+            continue;
+        }
+        let Some(group) = group_candidates.remove(&gid) else {
+            continue;
+        };
+        let Some(members) = group_effective_members.remove(&gid) else {
+            continue;
+        };
+        let mut gmap = Mapping::new();
+        gmap.insert(Value::String("name".into()), Value::String(group.name.clone()));
+        let type_str = match group.group_type {
+            CustomProxyGroupType::Select => "select",
+            CustomProxyGroupType::Fallback => "fallback",
+            CustomProxyGroupType::UrlTest => "url-test",
+        };
+        gmap.insert(
+            Value::String("type".into()),
+            Value::String(type_str.into()),
+        );
+        gmap.insert(
+            Value::String("proxies".into()),
+            Value::Sequence(members.into_iter().map(Value::String).collect()),
+        );
+        gmap.insert(
+            Value::String("empty-fallback".into()),
+            Value::String("REJECT".into()),
+        );
+        if matches!(
+            group.group_type,
+            CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+        ) {
+            gmap.insert(
+                Value::String("url".into()),
+                Value::String(effective_url.to_string()),
+            );
+            gmap.insert(
+                Value::String("interval".into()),
+                Value::Number(u64::from(group.interval_secs.unwrap_or(300).clamp(60, 3600)).into()),
+            );
+            gmap.insert(Value::String("lazy".into()), Value::Bool(true));
+        }
+        if group.group_type == CustomProxyGroupType::UrlTest {
+            gmap.insert(
+                Value::String("tolerance".into()),
+                Value::Number(u64::from(group.tolerance_ms.unwrap_or(50).min(1000)).into()),
+            );
+        }
+        injected_groups.push(Value::Mapping(gmap));
+        let state = if missing_members.is_empty() {
+            CustomProxyGroupRuntimeState::Healthy
+        } else {
+            CustomProxyGroupRuntimeState::Degraded
+        };
+        group_statuses.push(CustomProxyGroupRuntimeStatus {
+            id: gid,
+            name: group.name,
+            state,
+            missing_members,
+            reason: None,
+        });
     }
-    broken_list
+
+    if !injected_groups.is_empty() {
+        if let Some(key) = mapping_find_key_ci(root, "proxy-groups") {
+            if let Some(Value::Sequence(seq)) = root.get_mut(&key) {
+                injected_groups.append(seq);
+                *seq = injected_groups;
+            } else {
+                root.remove(&key);
+                root.insert(
+                    Value::String("proxy-groups".into()),
+                    Value::Sequence(injected_groups),
+                );
+            }
+        } else {
+            root.insert(
+                Value::String("proxy-groups".into()),
+                Value::Sequence(injected_groups),
+            );
+        }
+    }
+
+    (broken_list, group_statuses)
+}
+
+#[cfg(test)]
+fn inject_custom_proxies(
+    root: &mut Mapping,
+    custom_proxies: &[ProxyServerConfig],
+) -> Vec<BrokenCustomProxyInfo> {
+    inject_custom_proxies_and_groups(root, custom_proxies, &[], DEFAULT_DELAY_TEST_URL).0
 }
 
 const MAX_CROSS_PROFILE_DIALER_DEPTH: usize = 8;
@@ -3238,8 +3874,16 @@ fn collect_cross_profile_targets(
     wsl_proxy: &WslProxyConfig,
     system_updater: &SystemUpdaterProxyConfig,
     custom_proxies: &[ProxyServerConfig],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
 ) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
+    for g in custom_proxy_groups {
+        for m in &g.members {
+            if parse_cross_profile_node_mihomo_name(m).is_some() {
+                targets.insert(m.trim().to_string());
+            }
+        }
+    }
     for p in custom_proxies {
         if let Some(t) = p.dialer_proxy.as_deref() {
             if parse_cross_profile_node_mihomo_name(t).is_some() {
@@ -4110,22 +4754,8 @@ fn config_changes_only_unified_delay(
 }
 
 pub(crate) fn extract_custom_rule_target(rule: &str) -> Option<&str> {
-    let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let target = if parts[0].eq_ignore_ascii_case("MATCH") {
-        parts[1]
-    } else {
-        let mut end = parts.len();
-        while end >= 4
-            && (parts[end - 1].eq_ignore_ascii_case("no-resolve")
-                || parts[end - 1].eq_ignore_ascii_case("src"))
-        {
-            end -= 1;
-        }
-        parts[end - 1]
-    };
+    let (start, end) = locate_custom_rule_target_span(rule)?;
+    let target = rule[start..end].trim();
     if target.is_empty() {
         None
     } else {
@@ -4669,6 +5299,7 @@ fn is_effective_proxy_outbound_inner(
     false
 }
 
+#[cfg(test)]
 fn determine_dns_outbound_strategy(
     root: &Mapping,
     cfg: &MihomoConfig,
@@ -4676,6 +5307,28 @@ fn determine_dns_outbound_strategy(
     custom_proxies: &[ProxyServerConfig],
     live: &LiveProxySelections,
 ) -> DnsOutboundStrategy {
+    determine_dns_outbound_strategy_with_broken_groups(
+        root,
+        cfg,
+        rule_bindings,
+        custom_proxies,
+        live,
+        &HashSet::new(),
+    )
+}
+
+fn determine_dns_outbound_strategy_with_broken_groups(
+    root: &Mapping,
+    cfg: &MihomoConfig,
+    rule_bindings: &[RuleTargetBinding],
+    custom_proxies: &[ProxyServerConfig],
+    live: &LiveProxySelections,
+    broken_custom_group_names_ci: &HashSet<String>,
+) -> DnsOutboundStrategy {
+    let is_effective_non_broken = |target: &str| -> bool {
+        !broken_custom_group_names_ci.contains(&target.trim().to_ascii_lowercase())
+            && is_effective_proxy_outbound(root, target, live)
+    };
     if cfg.mode == MihomoMode::Direct {
         return DnsOutboundStrategy::DirectOnly;
     }
@@ -4705,9 +5358,7 @@ fn determine_dns_outbound_strategy(
             if is_builtin_non_proxy(selected) {
                 return DnsOutboundStrategy::DirectOnly;
             }
-            if is_named_static_group(root, selected)
-                && !is_effective_proxy_outbound(root, selected, live)
-            {
+            if is_named_static_group(root, selected) && !is_effective_non_broken(selected) {
                 return DnsOutboundStrategy::DirectOnly;
             }
         }
@@ -4725,7 +5376,7 @@ fn determine_dns_outbound_strategy(
             let mut parts = rule_str.split(',').map(str::trim);
             if parts.next().is_some_and(|k| k.eq_ignore_ascii_case("MATCH")) {
                 if let Some(target) = parts.next() {
-                    if is_effective_proxy_outbound(root, target, live) {
+                    if is_effective_non_broken(target) {
                         return DnsOutboundStrategy::PinnedProxy(target.to_string());
                     }
                 }
@@ -4736,7 +5387,7 @@ fn determine_dns_outbound_strategy(
     // Priority B: First per-app rule binding pointing to an effective proxy outbound.
     for binding in rule_bindings {
         let target = binding.target.as_str();
-        if !target.trim().is_empty() && is_effective_proxy_outbound(root, target, live) {
+        if !target.trim().is_empty() && is_effective_non_broken(target) {
             return DnsOutboundStrategy::PinnedProxy(target.to_string());
         }
     }
@@ -4753,7 +5404,7 @@ fn determine_dns_outbound_strategy(
                 continue;
             }
             if let Some(target) = extract_custom_rule_target(trimmed) {
-                if is_effective_proxy_outbound(root, target, live) {
+                if is_effective_non_broken(target) {
                     return DnsOutboundStrategy::PinnedProxy(target.to_string());
                 }
             }
@@ -4763,7 +5414,7 @@ fn determine_dns_outbound_strategy(
     // Priority D: First dedicated custom proxy server.
     if let Some(first_custom) = custom_proxies.first() {
         let name = custom_proxy_mihomo_name(first_custom.id);
-        if is_available_rule_target(root, &name) {
+        if is_available_rule_target_with_broken_groups(root, &name, broken_custom_group_names_ci) {
             return DnsOutboundStrategy::PinnedProxy(name);
         }
     }
@@ -4776,7 +5427,7 @@ fn determine_dns_outbound_strategy(
                 .and_then(|m| mapping_get_ci(m, "name"))
                 .and_then(|v| v.as_str())
             {
-                if is_effective_proxy_outbound(root, name, live) {
+                if is_effective_non_broken(name) {
                     return DnsOutboundStrategy::PinnedProxy(name.trim().to_string());
                 }
             }
@@ -6041,6 +6692,7 @@ fn resolve_system_updater_routing_mode(
     system_updater: &SystemUpdaterProxyConfig,
     default_proxy_id: Option<Uuid>,
     custom_proxies: &[ProxyServerConfig],
+    broken_custom_group_names_ci: &HashSet<String>,
 ) -> (SystemUpdaterRoutingMode, bool) {
     if !system_updater.enabled || cfg.mode == MihomoMode::Direct {
         return (SystemUpdaterRoutingMode::Disabled, false);
@@ -6057,12 +6709,16 @@ fn resolve_system_updater_routing_mode(
             && !target.eq_ignore_ascii_case(SYSTEM_UPDATER_LISTENER_NAME)
             && !target.eq_ignore_ascii_case(SPLIT_DIRECT_LISTENER_NAME)
             && is_valid_rule_target_input(target)
-            && is_available_rule_target(root, target);
+            && is_available_rule_target_with_broken_groups(
+                root,
+                target,
+                broken_custom_group_names_ci,
+            );
         if allowed_target {
             return (SystemUpdaterRoutingMode::PinnedTarget(target.to_string()), false);
         }
         warn!(
-            "System updater target_override '{}' is invalid or missing in current runtime; disabling updater listener",
+            "System updater target_override '{}' is invalid, missing, or shadowed by a broken custom proxy group in current runtime; disabling updater listener",
             target
         );
         return (SystemUpdaterRoutingMode::Disabled, true);
@@ -6074,7 +6730,7 @@ fn resolve_system_updater_routing_mode(
         resolve_system_updater_fallback_proxy_id(system_updater, default_proxy_id, custom_proxies)
     {
         let name = custom_proxy_mihomo_name(chosen_id);
-        if is_available_rule_target(root, &name) {
+        if is_available_rule_target_with_broken_groups(root, &name, broken_custom_group_names_ci) {
             return (SystemUpdaterRoutingMode::PinnedTarget(name), false);
         }
     }
@@ -8241,6 +8897,7 @@ fn ensure_sanitized_sub_rule(
     sub_name: &str,
     live: &LiveProxySelections,
     registry: &mut SanitizationRegistry,
+    broken_custom_group_names_ci: &HashSet<String>,
     strip_quic_reject: bool,
 ) -> Option<SanitizedSubRuleEntry> {
     let cache_key = (sub_name.to_string(), strip_quic_reject);
@@ -8264,6 +8921,7 @@ fn ensure_sanitized_sub_rule(
             &raw_lines,
             live,
             registry,
+            broken_custom_group_names_ci,
             false,
             strip_quic_reject,
         );
@@ -8294,6 +8952,7 @@ fn rewrite_rule_sequence_strict(
     raw_lines: &[String],
     live: &LiveProxySelections,
     registry: &mut SanitizationRegistry,
+    broken_custom_group_names_ci: &HashSet<String>,
     append_fallback_reject: bool,
     strip_quic_reject: bool,
 ) -> RewrittenSubRuleBlock {
@@ -8333,7 +8992,11 @@ fn rewrite_rule_sequence_strict(
             let replacement = if is_direct_like_outbound(&orig_target)
                 || is_direct_like_static_proxy(root, &orig_target)
                 || is_reject_outbound(&orig_target)
-                || !is_available_rule_target(root, &orig_target)
+                || !is_available_rule_target_with_broken_groups(
+                    root,
+                    &orig_target,
+                    broken_custom_group_names_ci,
+                )
             {
                 "REJECT".to_string()
             } else {
@@ -8362,9 +9025,14 @@ fn rewrite_rule_sequence_strict(
 
         if parts[0].eq_ignore_ascii_case("SUB-RULE") && parts.len() >= 3 {
             let sub_name = parts.last().map(|s| s.trim().to_string()).unwrap_or_default();
-            if let Some(entry) =
-                ensure_sanitized_sub_rule(root, &sub_name, live, registry, strip_quic_reject)
-            {
+            if let Some(entry) = ensure_sanitized_sub_rule(
+                root,
+                &sub_name,
+                live,
+                registry,
+                broken_custom_group_names_ci,
+                strip_quic_reject,
+            ) {
                 if entry.any_proxy_reachable {
                     any_proxy_reachable = true;
                 }
@@ -8388,7 +9056,11 @@ fn rewrite_rule_sequence_strict(
         let replacement = if is_direct_like_outbound(&orig_target)
             || is_direct_like_static_proxy(root, &orig_target)
             || is_reject_outbound(&orig_target)
-            || !is_available_rule_target(root, &orig_target)
+            || !is_available_rule_target_with_broken_groups(
+                root,
+                &orig_target,
+                broken_custom_group_names_ci,
+            )
         {
             "REJECT".to_string()
         } else {
@@ -8581,6 +9253,7 @@ fn build_runtime_yaml_inner(
         None,
         &crate::nrpt::NrptSnapshot::default(),
         &[],
+        &[],
         false,
         used_ports,
         alloc_port,
@@ -8624,12 +9297,20 @@ fn build_runtime_yaml_inner_with_nrpt(
     existing_split_direct_port: Option<u16>,
     nrpt_snapshot: &crate::nrpt::NrptSnapshot,
     cross_profile_proxies: &[Mapping],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
     lan_inbound_suppressed: bool,
     used_ports: &mut HashSet<u16>,
     mut alloc_port: impl FnMut(&HashSet<u16>) -> Result<u16>,
 ) -> Result<BuiltRuntimeYaml> {
     inject_cross_profile_proxies(root, cross_profile_proxies);
-    let broken_custom_proxies = inject_custom_proxies(root, custom_proxies);
+    let (broken_custom_proxies, custom_proxy_group_statuses) = inject_custom_proxies_and_groups(
+        root,
+        custom_proxies,
+        custom_proxy_groups,
+        effective_delay_test_url(cfg),
+    );
+    let broken_custom_group_names_ci =
+        broken_custom_group_names_ci_from_statuses(&custom_proxy_group_statuses);
 
     if reserved_wsl_mixed_port_for(wsl_proxy).is_some()
         || (wsl_mixed_port_enabled && wsl_proxy.enabled && wsl_proxy.port > 0)
@@ -8646,12 +9327,13 @@ fn build_runtime_yaml_inner_with_nrpt(
 
     let (dns_strategy, effective_nrpt_policies) =
         if let Some(dns_port) = internal_dns_port.filter(|_| cfg.dns.scope != DnsProxyScope::Off) {
-        let strategy = determine_dns_outbound_strategy(
+        let strategy = determine_dns_outbound_strategy_with_broken_groups(
             root,
             cfg,
             rule_bindings,
             custom_proxies,
             live_selections,
+            &broken_custom_group_names_ci,
         );
         let hardened = build_hardened_dns_mapping(
             cfg,
@@ -8682,7 +9364,13 @@ fn build_runtime_yaml_inner_with_nrpt(
 
     for binding in rule_bindings {
         let target = binding.target.as_str();
-        if !is_valid_rule_target_input(target) || !is_available_rule_target(root, target) {
+        if !is_valid_rule_target_input(target)
+            || !is_available_rule_target_with_broken_groups(
+                root,
+                target,
+                &broken_custom_group_names_ci,
+            )
+        {
             stale_rule_ids.push(binding.rule_id);
             continue;
         }
@@ -8734,7 +9422,13 @@ fn build_runtime_yaml_inner_with_nrpt(
             continue;
         };
 
-        if !is_valid_rule_target_input(target) || !is_available_rule_target(root, target) {
+        if !is_valid_rule_target_input(target)
+            || !is_available_rule_target_with_broken_groups(
+                root,
+                target,
+                &broken_custom_group_names_ci,
+            )
+        {
             if !stale_rule_ids.contains(&ks_rule.rule_id) {
                 stale_rule_ids.push(ks_rule.rule_id);
             }
@@ -9000,6 +9694,7 @@ fn build_runtime_yaml_inner_with_nrpt(
                         &raw_rule_lines,
                         live_selections,
                         &mut registry,
+                        &broken_custom_group_names_ci,
                         true,
                         false,
                     );
@@ -9065,6 +9760,7 @@ fn build_runtime_yaml_inner_with_nrpt(
                         &raw_rule_lines,
                         live_selections,
                         &mut registry,
+                        &broken_custom_group_names_ci,
                         true,
                         true,
                     );
@@ -9290,6 +9986,7 @@ fn build_runtime_yaml_inner_with_nrpt(
         system_updater,
         default_proxy_id,
         custom_proxies,
+        &broken_custom_group_names_ci,
     );
     let mut system_updater_port: Option<u16> = None;
     if updater_routing != SystemUpdaterRoutingMode::Disabled {
@@ -9383,6 +10080,7 @@ fn build_runtime_yaml_inner_with_nrpt(
                 &wsl_as_updater,
                 default_proxy_id,
                 custom_proxies,
+                &broken_custom_group_names_ci,
             )
         };
         wsl_routing = resolved_routing;
@@ -9611,7 +10309,11 @@ fn build_runtime_yaml_inner_with_nrpt(
                 Some(target) => {
                     let ok = !target.eq_ignore_ascii_case(&listener_name)
                         && is_valid_rule_target_input(target)
-                        && is_available_rule_target(root, target);
+                        && is_available_rule_target_with_broken_groups(
+                            root,
+                            target,
+                            &broken_custom_group_names_ci,
+                        );
                     if ok {
                         (Some(target), false)
                     } else {
@@ -9723,7 +10425,10 @@ fn build_runtime_yaml_inner_with_nrpt(
     for custom_rule in &cfg.custom_rules {
         let trimmed = custom_rule.trim();
         if !trimmed.is_empty() {
-            prepended_rules.push(trimmed.to_string());
+            prepended_rules.push(rewrite_custom_rule_for_broken_groups(
+                trimmed,
+                &broken_custom_group_names_ci,
+            ));
         }
     }
 
@@ -9755,6 +10460,7 @@ fn build_runtime_yaml_inner_with_nrpt(
         yaml,
         stale_rule_ids,
         broken_custom_proxies,
+        custom_proxy_group_statuses,
         target_ports,
         quic_rules_port,
         ks_rules_port,
@@ -13359,49 +14065,129 @@ struct CustomProxyExternalDeps {
     uses_active_profile: bool,
     cross_profile_ids: HashSet<Uuid>,
     external_targets: Vec<String>,
+    custom_group_names: Vec<String>,
 }
 
 fn analyze_custom_proxy_chain_external_deps(
     target: &str,
     custom_proxies: &[ProxyServerConfig],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
 ) -> CustomProxyExternalDeps {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum WorkItem {
+        Proxy(Uuid),
+        Group(Uuid),
+    }
+
     let mut deps = CustomProxyExternalDeps::default();
-    let Some(start_id) = parse_custom_proxy_mihomo_name(target) else {
+    let mut queue = VecDeque::new();
+    if let Some(start_id) = parse_custom_proxy_mihomo_name(target) {
+        queue.push_back(WorkItem::Proxy(start_id));
+    } else if let Some(g) = custom_proxy_groups.iter().find(|g| g.name == target) {
+        queue.push_back(WorkItem::Group(g.id));
+    } else {
         return deps;
-    };
+    }
+
     let mut visited = HashSet::new();
     let mut seen_external = HashSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(start_id);
-    while let Some(cid) = queue.pop_front() {
-        if !visited.insert(cid) {
+    let mut seen_groups = HashSet::new();
+    while let Some(item) = queue.pop_front() {
+        if !visited.insert(item) {
             continue;
         }
-        let Some(proxy) = custom_proxies.iter().find(|p| p.id == cid) else {
-            continue;
-        };
-        let Some(raw_dp) = proxy
-            .dialer_proxy
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
-        if let Some(next_cid) = parse_custom_proxy_mihomo_name(raw_dp) {
-            queue.push_back(next_cid);
-        } else if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(raw_dp) {
-            deps.cross_profile_ids.insert(pid);
-            if seen_external.insert(raw_dp.to_string()) {
-                deps.external_targets.push(raw_dp.to_string());
+        match item {
+            WorkItem::Proxy(cid) => {
+                let Some(proxy) = custom_proxies.iter().find(|p| p.id == cid) else {
+                    continue;
+                };
+                let Some(raw_dp) = proxy
+                    .dialer_proxy
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                if let Some(next_cid) = parse_custom_proxy_mihomo_name(raw_dp) {
+                    queue.push_back(WorkItem::Proxy(next_cid));
+                } else if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(raw_dp) {
+                    deps.cross_profile_ids.insert(pid);
+                    if seen_external.insert(raw_dp.to_string()) {
+                        deps.external_targets.push(raw_dp.to_string());
+                    }
+                } else if let Some(g) = custom_proxy_groups.iter().find(|g| g.name == raw_dp) {
+                    queue.push_back(WorkItem::Group(g.id));
+                } else {
+                    deps.uses_active_profile = true;
+                    if seen_external.insert(raw_dp.to_string()) {
+                        deps.external_targets.push(raw_dp.to_string());
+                    }
+                }
             }
-        } else {
-            deps.uses_active_profile = true;
-            if seen_external.insert(raw_dp.to_string()) {
-                deps.external_targets.push(raw_dp.to_string());
+            WorkItem::Group(gid) => {
+                let Some(group) = custom_proxy_groups.iter().find(|g| g.id == gid) else {
+                    continue;
+                };
+                if seen_groups.insert(group.name.clone()) {
+                    deps.custom_group_names.push(group.name.clone());
+                }
+                for raw_m in &group.members {
+                    if raw_m.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(next_cid) = parse_custom_proxy_mihomo_name(raw_m) {
+                        queue.push_back(WorkItem::Proxy(next_cid));
+                    } else if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(raw_m) {
+                        deps.cross_profile_ids.insert(pid);
+                        if seen_external.insert(raw_m.to_string()) {
+                            deps.external_targets.push(raw_m.to_string());
+                        }
+                    } else if let Some(next_g) =
+                        custom_proxy_groups.iter().find(|g| g.name == *raw_m)
+                    {
+                        queue.push_back(WorkItem::Group(next_g.id));
+                    } else {
+                        deps.uses_active_profile = true;
+                        if seen_external.insert(raw_m.to_string()) {
+                            deps.external_targets.push(raw_m.to_string());
+                        }
+                    }
+                }
             }
         }
     }
     deps
+}
+
+fn hash_custom_proxy_group_params(hasher: &mut Sha256, group: &CustomProxyGroupConfig) {
+    hasher.update(group.id.as_bytes());
+    hasher.update((group.name.len() as u64).to_le_bytes());
+    hasher.update(group.name.as_bytes());
+    let ty = match group.group_type {
+        CustomProxyGroupType::Select => 0u8,
+        CustomProxyGroupType::Fallback => 1u8,
+        CustomProxyGroupType::UrlTest => 2u8,
+    };
+    hasher.update([ty]);
+    hasher.update((group.members.len() as u64).to_le_bytes());
+    for m in &group.members {
+        hasher.update((m.len() as u64).to_le_bytes());
+        hasher.update(m.as_bytes());
+    }
+    match group.interval_secs {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    match group.tolerance_ms {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
 }
 
 #[cfg(test)]
@@ -13421,6 +14207,8 @@ fn compute_system_updater_runtime_route(
         custom_rules,
         custom_proxies,
         &[],
+        &[],
+        DEFAULT_DELAY_TEST_URL,
         false,
     )
 }
@@ -13433,7 +14221,9 @@ fn compute_system_updater_runtime_route_with_binary_kind(
     profile_yaml: Option<&str>,
     custom_rules: &[String],
     custom_proxies: &[ProxyServerConfig],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
     cross_profile_proxies: &[Mapping],
+    delay_test_url: &str,
     using_custom_binary: bool,
 ) -> Option<SystemUpdaterRuntimeRoute> {
     let mode_tag = match mode {
@@ -13441,24 +14231,31 @@ fn compute_system_updater_runtime_route_with_binary_kind(
         MihomoMode::Global => 1u8,
         MihomoMode::Direct => 2u8,
     };
-    let parsed_profile_root: Option<Mapping> =
-        if !custom_proxies.is_empty() || !cross_profile_proxies.is_empty() {
-            let mut base = profile_yaml
-                .and_then(|yaml| {
-                    let mut val = serde_yaml::from_str::<Value>(yaml).ok()?;
-                    apply_yaml_merge_recursive(&mut val).ok()?;
-                    match val {
-                        Value::Mapping(m) => Some(m),
-                        _ => None,
-                    }
-                })
-                .unwrap_or_default();
-            inject_cross_profile_proxies(&mut base, cross_profile_proxies);
-            let _ = inject_custom_proxies(&mut base, custom_proxies);
-            Some(base)
-        } else {
-            None
-        };
+    let parsed_profile_root: Option<Mapping> = if !custom_proxies.is_empty()
+        || !custom_proxy_groups.is_empty()
+        || !cross_profile_proxies.is_empty()
+    {
+        let mut base = profile_yaml
+            .and_then(|yaml| {
+                let mut val = serde_yaml::from_str::<Value>(yaml).ok()?;
+                apply_yaml_merge_recursive(&mut val).ok()?;
+                match val {
+                    Value::Mapping(m) => Some(m),
+                    _ => None,
+                }
+            })
+            .unwrap_or_default();
+        inject_cross_profile_proxies(&mut base, cross_profile_proxies);
+        let _ = inject_custom_proxies_and_groups(
+            &mut base,
+            custom_proxies,
+            custom_proxy_groups,
+            delay_test_url,
+        );
+        Some(base)
+    } else {
+        None
+    };
     let hash_bytes = |kind: u8,
                       target: Option<&str>,
                       include_profile: bool,
@@ -13696,6 +14493,104 @@ fn compute_system_updater_runtime_route_with_binary_kind(
         } else {
             hasher.update([0u8]);
         }
+        let reachable_group_ids: Vec<Uuid> = if custom_proxy_groups.is_empty() {
+            Vec::new()
+        } else {
+            let mut gids = HashSet::new();
+            let mut queue: VecDeque<String> = VecDeque::new();
+            if let Some(t) = target {
+                queue.push_back(t.to_string());
+            } else if include_profile {
+                match mode {
+                    MihomoMode::Rule => {
+                        let profile_rules_iter = parsed_profile_root
+                            .as_ref()
+                            .and_then(|r| mapping_get_ci(r, "rules"))
+                            .and_then(Value::as_sequence)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str);
+                        for t in collect_rule_targets(
+                            parsed_profile_root.as_ref(),
+                            custom_rules.iter().map(String::as_str).chain(profile_rules_iter),
+                        ) {
+                            queue.push_back(t.to_string());
+                        }
+                    }
+                    MihomoMode::Global => queue.push_back("GLOBAL".to_string()),
+                    MihomoMode::Direct => {}
+                }
+            }
+            for cid in &reachable_proxy_ids {
+                queue.push_back(custom_proxy_mihomo_name(*cid));
+            }
+            let mut seen = HashSet::new();
+            while let Some(cur) = queue.pop_front() {
+                if !seen.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(g) = custom_proxy_groups.iter().find(|g| g.name == cur) {
+                    if gids.insert(g.id) {
+                        for m in &g.members {
+                            queue.push_back(m.clone());
+                        }
+                    }
+                } else if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
+                    if let Some(dp) = custom_proxies
+                        .iter()
+                        .find(|p| p.id == cid)
+                        .and_then(|p| p.dialer_proxy.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        queue.push_back(dp.to_string());
+                    }
+                } else if let Some(root_map) = parsed_profile_root.as_ref() {
+                    if let Some(gmap) = find_group_mapping(root_map, &cur) {
+                        if let Some(members) =
+                            mapping_get_ci(gmap, "proxies").and_then(Value::as_sequence)
+                        {
+                            for m in members {
+                                if let Some(s) = yaml_mihomo_string(m) {
+                                    queue.push_back(s);
+                                }
+                            }
+                        }
+                        if let Ok(Some(dp)) = checked_yaml_dialer_proxy(gmap) {
+                            queue.push_back(dp);
+                        }
+                    }
+                }
+            }
+            let mut sorted: Vec<Uuid> = gids.into_iter().collect();
+            sorted.sort();
+            sorted
+        };
+        if !reachable_group_ids.is_empty() {
+            hasher.update([1u8]);
+            hasher.update((reachable_group_ids.len() as u64).to_le_bytes());
+            let mut needs_delay_url = false;
+            for gid in &reachable_group_ids {
+                if let Some(group) = custom_proxy_groups.iter().find(|g| g.id == *gid) {
+                    hash_custom_proxy_group_params(&mut hasher, group);
+                    if matches!(
+                        group.group_type,
+                        CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+                    ) {
+                        needs_delay_url = true;
+                    }
+                }
+            }
+            if needs_delay_url {
+                let u = delay_test_url.trim();
+                hasher.update([1u8]);
+                hasher.update((u.len() as u64).to_le_bytes());
+                hasher.update(u.as_bytes());
+            } else {
+                hasher.update([0u8]);
+            }
+        } else {
+            hasher.update([0u8]);
+        }
         let digest = hasher.finalize();
         let mut first8 = [0u8; 8];
         first8.copy_from_slice(&digest[..8]);
@@ -13707,8 +14602,14 @@ fn compute_system_updater_runtime_route_with_binary_kind(
             hash_bytes(1, None, true, mode == MihomoMode::Rule),
         )),
         SystemUpdaterRoutingMode::PinnedTarget(target) => {
-            if antlane_common::parse_custom_proxy_mihomo_name(target).is_some() {
-                let deps = analyze_custom_proxy_chain_external_deps(target, custom_proxies);
+            if antlane_common::parse_custom_proxy_mihomo_name(target).is_some()
+                || custom_proxy_groups.iter().any(|g| g.name == *target)
+            {
+                let deps = analyze_custom_proxy_chain_external_deps(
+                    target,
+                    custom_proxies,
+                    custom_proxy_groups,
+                );
                 Some(SystemUpdaterRuntimeRoute::PinnedCustomProxy(hash_bytes(
                     2,
                     Some(target),
@@ -13751,6 +14652,7 @@ struct GeneratedRuntimeYaml {
     active_rules_count: usize,
     stale_rule_ids: Vec<Uuid>,
     broken_custom_proxies: Vec<BrokenCustomProxyInfo>,
+    custom_proxy_group_statuses: Vec<CustomProxyGroupRuntimeStatus>,
     lan_suppressed_snapshot: bool,
     lan_guard_reason_snapshot: Option<LanGuardReason>,
 }
@@ -13900,7 +14802,9 @@ pub struct MihomoManager {
     split_direct_enabled: RwLock<bool>,
     stale_rule_bindings: RwLock<Vec<Uuid>>,
     broken_custom_proxies: RwLock<Vec<BrokenCustomProxyInfo>>,
+    custom_proxy_group_statuses: RwLock<Vec<CustomProxyGroupRuntimeStatus>>,
     custom_proxies: RwLock<Vec<ProxyServerConfig>>,
+    custom_proxy_groups: RwLock<Vec<CustomProxyGroupConfig>>,
     system_updater: RwLock<SystemUpdaterProxyConfig>,
     default_proxy_id: RwLock<Option<Uuid>>,
     group_selections: RwLock<LiveProxySelections>,
@@ -13956,6 +14860,8 @@ fn compute_profile_fingerprint_from_yaml_hash(
     profile_id: Option<Uuid>,
     yaml_hash: Option<[u8; 32]>,
     custom_proxies: &[ProxyServerConfig],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
+    delay_test_url: &str,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     match profile_id {
@@ -13979,6 +14885,27 @@ fn compute_profile_fingerprint_from_yaml_hash(
         hasher.update(proxy.id.as_bytes());
         hash_custom_proxy_params(&mut hasher, proxy);
     }
+    let mut sorted_groups: Vec<&CustomProxyGroupConfig> = custom_proxy_groups.iter().collect();
+    sorted_groups.sort_by_key(|g| g.id);
+    hasher.update((sorted_groups.len() as u64).to_le_bytes());
+    let mut has_probe_group = false;
+    for group in sorted_groups {
+        hash_custom_proxy_group_params(&mut hasher, group);
+        if matches!(
+            group.group_type,
+            CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+        ) {
+            has_probe_group = true;
+        }
+    }
+    if has_probe_group {
+        let u = delay_test_url.trim();
+        hasher.update([1u8]);
+        hasher.update((u.len() as u64).to_le_bytes());
+        hasher.update(u.as_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
     hasher.finalize().into()
 }
 
@@ -13992,6 +14919,8 @@ fn compute_profile_fingerprint(
         profile_id,
         profile_yaml.map(hash_profile_yaml_bytes),
         custom_proxies,
+        &[],
+        DEFAULT_DELAY_TEST_URL,
     )
 }
 
@@ -14399,7 +15328,9 @@ impl MihomoManager {
             split_direct_enabled: RwLock::new(false),
             stale_rule_bindings: RwLock::new(Vec::new()),
             broken_custom_proxies: RwLock::new(Vec::new()),
+            custom_proxy_group_statuses: RwLock::new(Vec::new()),
             custom_proxies: RwLock::new(Vec::new()),
+            custom_proxy_groups: RwLock::new(Vec::new()),
             system_updater: RwLock::new(SystemUpdaterProxyConfig::default()),
             default_proxy_id: RwLock::new(None),
             group_selections: RwLock::new(LiveProxySelections::default()),
@@ -14525,10 +15456,13 @@ impl MihomoManager {
             }
         };
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let base_fp = compute_profile_fingerprint_from_yaml_hash(
             cfg.active_profile_id,
             yaml_hash,
             &custom_proxies,
+            &custom_proxy_groups,
+            effective_delay_test_url(&cfg),
         );
         let tpl_id_opt = self.routing_templates.read().unwrap().active_template_id;
         if tpl_id_opt.is_none() && self.template_registry_error.read().unwrap().is_none() {
@@ -17098,7 +18032,12 @@ impl MihomoManager {
 
     fn load_effective_dns_root_mapping(
         &self,
-    ) -> Result<(Mapping, Vec<RuleTargetBinding>, Vec<ProxyServerConfig>)> {
+    ) -> Result<(
+        Mapping,
+        Vec<RuleTargetBinding>,
+        Vec<ProxyServerConfig>,
+        HashSet<String>,
+    )> {
         let (profile_yaml, _) = self.read_effective_profile_yaml()?;
         let source = match profile_yaml.as_deref() {
             Some(raw) => raw,
@@ -17112,6 +18051,7 @@ impl MihomoManager {
             bail!("活动订阅 YAML 根节点不是映射对象");
         };
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let rule_bindings = self.rule_bindings.read().unwrap().clone();
         let ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let custom_listeners = self.custom_listeners.read().unwrap().clone();
@@ -17127,8 +18067,16 @@ impl MihomoManager {
             None,
         );
         inject_cross_profile_proxies(&mut root, &cross_profile_proxies);
-        let _ = inject_custom_proxies(&mut root, &custom_proxies);
-        Ok((root, rule_bindings, custom_proxies))
+        let cfg_delay_url = self.config.read().unwrap().delay_test_url.clone();
+        let (_, group_statuses) = inject_custom_proxies_and_groups(
+            &mut root,
+            &custom_proxies,
+            &custom_proxy_groups,
+            &cfg_delay_url,
+        );
+        let broken_custom_group_names_ci =
+            broken_custom_group_names_ci_from_statuses(&group_statuses);
+        Ok((root, rule_bindings, custom_proxies, broken_custom_group_names_ci))
     }
 
     #[cfg(test)]
@@ -17140,13 +18088,15 @@ impl MihomoManager {
         if cfg.dns.scope == DnsProxyScope::Off {
             return Ok(None);
         }
-        let (root, rule_bindings, custom_proxies) = self.load_effective_dns_root_mapping()?;
-        Ok(Some(determine_dns_outbound_strategy(
+        let (root, rule_bindings, custom_proxies, broken_groups_ci) =
+            self.load_effective_dns_root_mapping()?;
+        Ok(Some(determine_dns_outbound_strategy_with_broken_groups(
             &root,
             cfg,
             &rule_bindings,
             &custom_proxies,
             live_selections,
+            &broken_groups_ci,
         )))
     }
 
@@ -17360,6 +18310,7 @@ impl MihomoManager {
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
         let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
@@ -17421,6 +18372,7 @@ impl MihomoManager {
             None,
             &crate::nrpt::NrptSnapshot::default(),
             &cross_profile_proxies,
+            &custom_proxy_groups,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -17546,6 +18498,7 @@ impl MihomoManager {
             &custom_proxies,
             None,
         );
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let (lan_suppressed_snapshot, lan_guard_reason_snapshot) =
             self.lan_guard_desired_snapshot();
         let built = build_runtime_yaml_inner_with_nrpt(
@@ -17584,6 +18537,7 @@ impl MihomoManager {
             existing_split_direct_port,
             &nrpt_snapshot,
             &cross_profile_proxies,
+            &custom_proxy_groups,
             lan_suppressed_snapshot,
             &mut used_ports,
             allocate_loopback_tcp_udp_port,
@@ -17624,7 +18578,9 @@ impl MihomoManager {
             profile.as_deref(),
             &cfg.custom_rules,
             &custom_proxies,
+            &custom_proxy_groups,
             &cross_profile_proxies,
+            effective_delay_test_url(cfg),
             using_custom_binary,
         );
         let wsl_runtime_route = compute_system_updater_runtime_route_with_binary_kind(
@@ -17634,7 +18590,9 @@ impl MihomoManager {
             profile.as_deref(),
             &cfg.custom_rules,
             &custom_proxies,
+            &custom_proxy_groups,
             &cross_profile_proxies,
+            effective_delay_test_url(cfg),
             using_custom_binary,
         );
         Ok(GeneratedRuntimeYaml {
@@ -17664,6 +18622,7 @@ impl MihomoManager {
             active_rules_count: built.active_rules_count,
             stale_rule_ids: built.stale_rule_ids,
             broken_custom_proxies: built.broken_custom_proxies,
+            custom_proxy_group_statuses: built.custom_proxy_group_statuses,
             lan_suppressed_snapshot,
             lan_guard_reason_snapshot,
         })
@@ -17702,6 +18661,99 @@ impl MihomoManager {
 
     pub fn set_initial_custom_proxies(&self, proxies: Vec<ProxyServerConfig>) {
         *self.custom_proxies.write().unwrap() = proxies;
+    }
+
+    pub fn set_initial_custom_proxy_groups(&self, groups: Vec<CustomProxyGroupConfig>) {
+        *self.custom_proxy_groups.write().unwrap() = groups;
+    }
+
+    pub async fn set_custom_proxy_groups(
+        &self,
+        groups: Vec<CustomProxyGroupConfig>,
+        block_ipv6_on_proxy: bool,
+    ) -> Result<bool> {
+        let _life = self.lifecycle_lock.lock().await;
+        let cfg = self.config.read().unwrap().clone();
+        let next_names: HashSet<String> = groups
+            .iter()
+            .map(|g| g.name.to_ascii_lowercase())
+            .collect();
+        let prev_names: HashSet<String> = self
+            .custom_proxy_groups
+            .read()
+            .unwrap()
+            .iter()
+            .map(|g| g.name.to_ascii_lowercase())
+            .collect();
+        for rule in &cfg.custom_rules {
+            if let Some(target) = extract_custom_rule_target(rule) {
+                let lower = target.to_ascii_lowercase();
+                if prev_names.contains(&lower) && !next_names.contains(&lower) {
+                    bail!(
+                        "无法删除该自定义代理组：自定义分流规则「{rule}」正在引用它，请先在「分流规则」中修改或删除对应规则"
+                    );
+                }
+            }
+        }
+        if let Some(target) = self
+            .system_updater
+            .read()
+            .unwrap()
+            .target_override
+            .as_deref()
+        {
+            let lower = target.trim().to_ascii_lowercase();
+            if prev_names.contains(&lower) && !next_names.contains(&lower) {
+                bail!("无法删除该自定义代理组：「系统应用更新通道」正在引用它，请先在「设置」中更改出站目标");
+            }
+        }
+        let is_empty = groups.is_empty();
+        let prev = {
+            let mut guard = self.custom_proxy_groups.write().unwrap();
+            if *guard == groups {
+                return Ok(false);
+            }
+            let prev = guard.clone();
+            *guard = groups;
+            prev
+        };
+        let is_running = self.is_sidecar_running_locked().await;
+        if cfg.enabled && is_running {
+            if let Err(e) = self
+                .reload_candidate_rollback_on_err(block_ipv6_on_proxy)
+                .await
+            {
+                *self.custom_proxy_groups.write().unwrap() = prev;
+                return Err(e);
+            }
+            return Ok(true);
+        }
+        if !is_empty
+            && self
+                .resolve_binary_path_for_config(&cfg)
+                .is_ok_and(|p| p.is_file())
+        {
+            let (active_profile, has_profile) = match self.read_effective_profile_yaml() {
+                Ok(p) => p,
+                Err(e) => {
+                    *self.custom_proxy_groups.write().unwrap() = prev;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self
+                .validate_candidate_runtime_yaml_opt_with_flag(
+                    &cfg,
+                    active_profile.as_deref(),
+                    has_profile,
+                    block_ipv6_on_proxy,
+                )
+                .await
+            {
+                *self.custom_proxy_groups.write().unwrap() = prev;
+                return Err(e);
+            }
+        }
+        Ok(false)
     }
 
     pub fn set_initial_system_updater(
@@ -17986,6 +19038,7 @@ impl MihomoManager {
         if !enabled {
             self.stale_rule_bindings.write().unwrap().clear();
             self.broken_custom_proxies.write().unwrap().clear();
+            self.custom_proxy_group_statuses.write().unwrap().clear();
         } else {
             let valid_ids: HashSet<Uuid> = bindings.iter().map(|b| b.rule_id).collect();
             self.stale_rule_bindings
@@ -18287,6 +19340,7 @@ impl MihomoManager {
         }
         *self.stale_rule_bindings.write().unwrap() = generated.stale_rule_ids;
         *self.broken_custom_proxies.write().unwrap() = generated.broken_custom_proxies;
+        *self.custom_proxy_group_statuses.write().unwrap() = generated.custom_proxy_group_statuses;
         self.has_auto_selector_groups
             .store(generated.has_auto_selector_groups, Ordering::Release);
         self.has_proxy_providers
@@ -18437,7 +19491,8 @@ impl MihomoManager {
             ..endpoints
         };
 
-        let (root, rule_bindings, custom_proxies) = match self.load_effective_dns_root_mapping() {
+        let (root, rule_bindings, custom_proxies, broken_groups_ci) =
+            match self.load_effective_dns_root_mapping() {
             Ok(loaded) => loaded,
             Err(e) => {
                 warn!(
@@ -18478,12 +19533,13 @@ impl MihomoManager {
 
         *self.group_selections.write().unwrap() = live_selections.clone();
         let live_strategy = if cfg.dns.scope != DnsProxyScope::Off {
-            Some(determine_dns_outbound_strategy(
+            Some(determine_dns_outbound_strategy_with_broken_groups(
                 &root,
                 cfg,
                 &rule_bindings,
                 &custom_proxies,
                 &live_selections,
+                &broken_groups_ci,
             ))
         } else {
             None
@@ -18921,6 +19977,7 @@ impl MihomoManager {
         }
         *self.stale_rule_bindings.write().unwrap() = generated.stale_rule_ids;
         *self.broken_custom_proxies.write().unwrap() = generated.broken_custom_proxies;
+        *self.custom_proxy_group_statuses.write().unwrap() = generated.custom_proxy_group_statuses;
         self.has_auto_selector_groups
             .store(generated.has_auto_selector_groups, Ordering::Release);
         self.has_proxy_providers
@@ -19267,7 +20324,7 @@ impl MihomoManager {
                 if live.provider_enrichment_incomplete {
                     self.dns_alignment_pending.store(true, Ordering::Release);
                 }
-            } else if let Ok((root, rule_bindings, custom_proxies)) =
+            } else if let Ok((root, rule_bindings, custom_proxies, _broken_groups_ci)) =
                 self.load_effective_dns_root_mapping()
             {
                 self.group_selections
@@ -20206,8 +21263,16 @@ impl MihomoManager {
         if new_cfg.delay_test_url != existing_cfg.delay_test_url {
             self.invalidate_proxies_reuse_ttl();
         }
+        let has_probe_custom_groups = self.custom_proxy_groups.read().unwrap().iter().any(|g| {
+            matches!(
+                g.group_type,
+                CustomProxyGroupType::Fallback | CustomProxyGroupType::UrlTest
+            )
+        });
+        let delay_url_affects_runtime =
+            new_cfg.delay_test_url != existing_cfg.delay_test_url && has_probe_custom_groups;
         let only_unified_delay_changed = config_changes_only_unified_delay(&existing_cfg, &new_cfg);
-        if !(remove_staged_after_stop || cleanup_bundled_alias_after_stop) {
+        if !(remove_staged_after_stop || cleanup_bundled_alias_after_stop || delay_url_affects_runtime) {
             if config_changes_only_non_runtime_yaml_fields(&existing_cfg, &new_cfg) {
                 let non_runtime_fields_changed = new_cfg != existing_cfg;
                 let dns_port_mismatch = new_cfg.enabled
@@ -20346,6 +21411,7 @@ impl MihomoManager {
             self.commit_applied_lan_guard_snapshot(cur_sup, cur_reason);
             self.stale_rule_bindings.write().unwrap().clear();
             self.broken_custom_proxies.write().unwrap().clear();
+            self.custom_proxy_group_statuses.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
         if remove_staged_after_stop {
@@ -20429,6 +21495,7 @@ impl MihomoManager {
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
         let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
@@ -20442,6 +21509,7 @@ impl MihomoManager {
             non_ks_allow_quic_auto,
             split_direct_enabled,
             &custom_proxies,
+            &custom_proxy_groups,
             &system_updater,
             default_proxy_id,
             block_ipv6_on_proxy,
@@ -20466,6 +21534,7 @@ impl MihomoManager {
         non_ks_allow_quic_auto: bool,
         split_direct_enabled: bool,
         custom_proxies: &[ProxyServerConfig],
+        custom_proxy_groups: &[CustomProxyGroupConfig],
         system_updater: &SystemUpdaterProxyConfig,
         default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
@@ -20482,6 +21551,7 @@ impl MihomoManager {
             non_ks_allow_quic_auto,
             split_direct_enabled,
             custom_proxies,
+            custom_proxy_groups,
             system_updater,
             default_proxy_id,
             block_ipv6_on_proxy,
@@ -20504,6 +21574,7 @@ impl MihomoManager {
         non_ks_allow_quic_auto: bool,
         split_direct_enabled: bool,
         custom_proxies: &[ProxyServerConfig],
+        custom_proxy_groups: &[CustomProxyGroupConfig],
         system_updater: &SystemUpdaterProxyConfig,
         default_proxy_id: Option<Uuid>,
         block_ipv6_on_proxy: bool,
@@ -20581,6 +21652,7 @@ impl MihomoManager {
             wsl_proxy,
             system_updater,
             custom_proxies,
+            custom_proxy_groups,
             cross_profile_source,
         );
         let candidate_yaml = build_runtime_yaml_inner_with_nrpt(
@@ -20619,6 +21691,7 @@ impl MihomoManager {
             None,
             &nrpt_snapshot,
             &cross_profile_proxies,
+            custom_proxy_groups,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -20885,12 +21958,14 @@ impl MihomoManager {
         prev_block_ipv6_on_proxy: bool,
         incoming_lan_guard_override: Option<(bool, Option<LanGuardReason>)>,
     ) -> Result<Vec<BackupWarning>> {
+        let cur_custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         self.restore_from_backup_with_split_direct_locked(
             _life,
             new_cfg,
             new_profiles,
             new_routing_templates,
             new_custom_proxies,
+            cur_custom_proxy_groups,
             new_rule_bindings,
             new_kill_switch_rules,
             new_non_ks_allow_quic_auto,
@@ -20914,6 +21989,7 @@ impl MihomoManager {
         new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
         new_routing_templates: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
         new_custom_proxies: Vec<ProxyServerConfig>,
+        new_custom_proxy_groups: Vec<CustomProxyGroupConfig>,
         new_rule_bindings: Vec<RuleTargetBinding>,
         new_kill_switch_rules: Vec<KillSwitchRulePolicy>,
         new_non_ks_allow_quic_auto: bool,
@@ -20935,6 +22011,7 @@ impl MihomoManager {
         let existing_tpl_reg = self.routing_templates.read().unwrap().clone();
         let existing_tpl_reg_err = self.template_registry_error.read().unwrap().clone();
         let existing_custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let existing_custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let existing_bindings = self.rule_bindings.read().unwrap().clone();
         let existing_ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let existing_non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
@@ -21064,6 +22141,7 @@ impl MihomoManager {
                 new_non_ks_allow_quic_auto,
                 new_split_direct_enabled,
                 &new_custom_proxies,
+                &new_custom_proxy_groups,
                 &new_system_updater,
                 new_default_proxy_id,
                 block_ipv6_on_proxy,
@@ -21368,6 +22446,7 @@ impl MihomoManager {
         *self.config.write().unwrap() = new_cfg.clone();
         self.config_load_failed.store(false, Ordering::Release);
         *self.custom_proxies.write().unwrap() = new_custom_proxies;
+        *self.custom_proxy_groups.write().unwrap() = new_custom_proxy_groups;
         *self.rule_bindings.write().unwrap() = new_rule_bindings;
         *self.kill_switch_rules.write().unwrap() = new_kill_switch_rules;
         *self.non_ks_allow_quic_auto.write().unwrap() = new_non_ks_allow_quic_auto;
@@ -21434,6 +22513,7 @@ impl MihomoManager {
                             rb
                         };
                         *self.custom_proxies.write().unwrap() = existing_custom_proxies;
+                        *self.custom_proxy_groups.write().unwrap() = existing_custom_proxy_groups;
                         *self.rule_bindings.write().unwrap() = existing_bindings;
                         *self.kill_switch_rules.write().unwrap() = existing_ks_rules;
                         *self.non_ks_allow_quic_auto.write().unwrap() =
@@ -21542,6 +22622,7 @@ impl MihomoManager {
             self.commit_applied_lan_guard_snapshot(cur_sup, cur_reason);
             self.stale_rule_bindings.write().unwrap().clear();
             self.broken_custom_proxies.write().unwrap().clear();
+            self.custom_proxy_group_statuses.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
         lan_guard_override_guard.prev = None;
@@ -21702,6 +22783,7 @@ impl MihomoManager {
             self.commit_applied_lan_guard_snapshot(cur_sup, cur_reason);
             self.stale_rule_bindings.write().unwrap().clear();
             self.broken_custom_proxies.write().unwrap().clear();
+            self.custom_proxy_group_statuses.write().unwrap().clear();
             *self.last_error.write().unwrap() = None;
         }
         Ok(())
@@ -22077,6 +23159,7 @@ impl MihomoManager {
         custom_proxies: &[ProxyServerConfig],
         override_profile_yaml: Option<(Uuid, &str)>,
     ) -> Vec<Mapping> {
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         self.resolve_cross_profile_proxies_with_source(
             rule_bindings,
             kill_switch_rules,
@@ -22084,6 +23167,7 @@ impl MihomoManager {
             wsl_proxy,
             system_updater,
             custom_proxies,
+            &custom_proxy_groups,
             CrossProfileSource::ActiveRegistry {
                 override_yaml: override_profile_yaml,
             },
@@ -22099,6 +23183,7 @@ impl MihomoManager {
         wsl_proxy: &WslProxyConfig,
         system_updater: &SystemUpdaterProxyConfig,
         custom_proxies: &[ProxyServerConfig],
+        custom_proxy_groups: &[CustomProxyGroupConfig],
         source: CrossProfileSource<'_>,
     ) -> Vec<Mapping> {
         let targets = collect_cross_profile_targets(
@@ -22108,6 +23193,7 @@ impl MihomoManager {
             wsl_proxy,
             system_updater,
             custom_proxies,
+            custom_proxy_groups,
         );
         if targets.is_empty() {
             return Vec::new();
@@ -22149,6 +23235,7 @@ impl MihomoManager {
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         collect_cross_profile_targets(
             &bindings,
             &ks_rules,
@@ -22156,6 +23243,7 @@ impl MihomoManager {
             &wsl_proxy,
             &system_updater,
             &custom_proxies,
+            &custom_proxy_groups,
         )
         .iter()
         .any(|t| parse_cross_profile_node_mihomo_name(t).is_some_and(|(pid, _)| pid == profile_id))
@@ -22187,6 +23275,7 @@ impl MihomoManager {
         let non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
         let split_direct_enabled = *self.split_direct_enabled.read().unwrap();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let system_updater = self.system_updater.read().unwrap().clone();
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
@@ -22258,6 +23347,7 @@ impl MihomoManager {
             None,
             &nrpt_snapshot,
             &cross_profile_proxies,
+            &custom_proxy_groups,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -23863,7 +24953,7 @@ impl MihomoManager {
             projected_live
                 .selected
                 .insert(group.to_string(), proxy.to_string());
-            let group_providers = if let Some((ref root, _, _)) = runtime_context {
+            let group_providers = if let Some((ref root, _, _, _)) = runtime_context {
                 if group == "GLOBAL" {
                     all_root_provider_names(root)
                 } else if let Some(group_map) = find_group_mapping(root, group) {
@@ -23874,7 +24964,7 @@ impl MihomoManager {
             } else {
                 Vec::new()
             };
-            if let Some((ref root, _, _)) = runtime_context {
+            if let Some((ref root, _, _, _)) = runtime_context {
                 if !group_providers.is_empty() && !is_builtin_non_proxy(proxy) {
                     {
                         let mut cache = self.provider_node_type_cache.write().unwrap();
@@ -24081,7 +25171,7 @@ impl MihomoManager {
             }
         };
 
-        let Some((root, rule_bindings, custom_proxies)) = runtime_context else {
+        let Some((root, rule_bindings, custom_proxies, broken_groups_ci)) = runtime_context else {
             let mut live = prev_live;
             live.selected.insert(group.to_string(), proxy.to_string());
             *self.group_selections.write().unwrap() = live;
@@ -24142,12 +25232,13 @@ impl MihomoManager {
         }
 
         let next_strategy = if dns_active {
-            Some(determine_dns_outbound_strategy(
+            Some(determine_dns_outbound_strategy_with_broken_groups(
                 &root,
                 &cfg,
                 &rule_bindings,
                 &custom_proxies,
                 &live,
+                &broken_groups_ci,
             ))
         } else {
             None
@@ -26392,6 +27483,7 @@ impl MihomoManager {
 
         let stale_rule_bindings = self.stale_rule_bindings.read().unwrap().clone();
         let broken_custom_proxies = self.broken_custom_proxies.read().unwrap().clone();
+        let custom_proxy_group_statuses = self.custom_proxy_group_statuses.read().unwrap().clone();
         let direct_blocked_rules = self.published_direct_blocked_rules.read().unwrap().clone();
         let system_updater_target_stale =
             self.system_updater_target_stale.load(Ordering::Acquire);
@@ -26432,6 +27524,7 @@ impl MihomoManager {
             last_error,
             stale_rule_bindings,
             broken_custom_proxies,
+            custom_proxy_group_statuses,
             direct_blocked_rules,
             system_updater_target_stale,
             has_custom_binary,
@@ -26572,9 +27665,16 @@ impl MihomoManager {
         {
             return Ok(());
         }
-        if parse_custom_proxy_mihomo_name(target).is_some() {
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
+        if parse_custom_proxy_mihomo_name(target).is_some()
+            || custom_proxy_groups.iter().any(|g| g.name == *target)
+        {
             let custom_proxies = self.custom_proxies.read().unwrap().clone();
-            let deps = analyze_custom_proxy_chain_external_deps(target, &custom_proxies);
+            let deps = analyze_custom_proxy_chain_external_deps(
+                target,
+                &custom_proxies,
+                &custom_proxy_groups,
+            );
             if !deps.uses_active_profile {
                 return Ok(());
             }
@@ -26671,9 +27771,12 @@ impl MihomoManager {
         else {
             return Ok(());
         };
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
+        let is_custom_group_target = custom_proxy_groups.iter().any(|g| g.name == *target);
         if !target.eq_ignore_ascii_case("DIRECT")
             && parse_custom_proxy_mihomo_name(target).is_none()
             && parse_cross_profile_node_mihomo_name(target).is_none()
+            && !is_custom_group_target
         {
             return Ok(());
         }
@@ -26687,42 +27790,75 @@ impl MihomoManager {
                 "管理员已将「系统更新组件代理」固定到 \"{target}\"，目标订阅配置包含同名策略组或节点，已拒绝应用以防劫持系统更新出站路由"
             );
         }
-        if let Some(start_id) = parse_custom_proxy_mihomo_name(target) {
-            // Only check reserved/internal names (`antlane-custom-*` and `antlane-xp-n-*`) along
-            // the dialer_proxy chain; ordinary active-subscription relay groups (e.g. `"Relay"`)
-            // are expected to exist in the refreshed profile and must not be rejected as shadowing.
+        if parse_custom_proxy_mihomo_name(target).is_some() || is_custom_group_target {
+            // Only check reserved/internal names (`antlane-custom-*`, `antlane-xp-n-*`) and
+            // Antlane custom proxy group names along the chain; ordinary active-subscription relay
+            // groups (e.g. `"Relay"`) are expected to exist in the refreshed profile and must not
+            // be rejected as shadowing.
             let custom_proxies = self.custom_proxies.read().unwrap().clone();
-            let mut visited = HashSet::new();
-            let mut queue = VecDeque::new();
-            queue.push_back(start_id);
-            let mut reserved_names: Vec<String> = Vec::new();
-            while let Some(cid) = queue.pop_front() {
-                if !visited.insert(cid) {
-                    continue;
+            let deps = analyze_custom_proxy_chain_external_deps(
+                target,
+                &custom_proxies,
+                &custom_proxy_groups,
+            );
+            let mut protected_names: Vec<String> = Vec::new();
+            let mut seen_names: HashSet<String> = HashSet::new();
+            let mut add_protected = |name: String| {
+                let lower = name.trim().to_ascii_lowercase();
+                if lower != target.trim().to_ascii_lowercase() && seen_names.insert(lower) {
+                    protected_names.push(name);
                 }
-                if cid != start_id {
-                    reserved_names.push(custom_proxy_mihomo_name(cid));
-                }
-                if let Some(raw_dp) = custom_proxies
-                    .iter()
-                    .find(|p| p.id == cid)
-                    .and_then(|p| p.dialer_proxy.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    if let Some(next_cid) = parse_custom_proxy_mihomo_name(raw_dp) {
-                        queue.push_back(next_cid);
-                    } else if parse_cross_profile_node_mihomo_name(raw_dp).is_some() {
-                        reserved_names.push(raw_dp.to_string());
+            };
+            let mut visited_proxies = HashSet::new();
+            let mut visited_groups = HashSet::new();
+            let mut queue: VecDeque<String> = VecDeque::new();
+            queue.push_back(target.to_string());
+            while let Some(cur) = queue.pop_front() {
+                if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
+                    if !visited_proxies.insert(cid) {
+                        continue;
+                    }
+                    add_protected(custom_proxy_mihomo_name(cid));
+                    if let Some(dp) = custom_proxies
+                        .iter()
+                        .find(|p| p.id == cid)
+                        .and_then(|p| p.dialer_proxy.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        if parse_custom_proxy_mihomo_name(dp).is_some()
+                            || custom_proxy_groups.iter().any(|g| g.name == dp)
+                        {
+                            queue.push_back(dp.to_string());
+                        } else if parse_cross_profile_node_mihomo_name(dp).is_some() {
+                            add_protected(dp.to_string());
+                        }
+                    }
+                } else if let Some(g) = custom_proxy_groups.iter().find(|g| g.name == cur) {
+                    if !visited_groups.insert(g.id) {
+                        continue;
+                    }
+                    add_protected(g.name.clone());
+                    for m in &g.members {
+                        if parse_custom_proxy_mihomo_name(m).is_some()
+                            || custom_proxy_groups.iter().any(|og| og.name == *m)
+                        {
+                            queue.push_back(m.clone());
+                        } else if parse_cross_profile_node_mihomo_name(m).is_some() {
+                            add_protected(m.clone());
+                        }
                     }
                 }
             }
-            for reserved in reserved_names {
+            for gname in deps.custom_group_names {
+                add_protected(gname);
+            }
+            for reserved in protected_names {
                 if candidate_effective
                     .as_deref()
                     .is_some_and(|y| Self::yaml_shadows_pinned_system_updater_target(y, &reserved))
                 {
                     bail!(
-                        "管理员已将「系统更新组件代理」固定到 \"{target}\"（经由前置中转依赖内部节点 \"{reserved}\"），目标订阅配置包含同名策略组或节点，已拒绝应用以防劫持系统更新出站路由"
+                        "管理员已将「系统更新组件代理」固定到 \"{target}\"（经由前置中转依赖受保护名称 \"{reserved}\"），目标订阅配置包含同名策略组或节点，已拒绝应用以防劫持系统更新出站路由"
                     );
                 }
             }
@@ -26752,18 +27888,25 @@ impl MihomoManager {
             );
         };
 
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
+        let is_custom_group_target = custom_proxy_groups.iter().any(|g| g.name == *target);
         if !target.eq_ignore_ascii_case("DIRECT")
             && parse_custom_proxy_mihomo_name(target).is_none()
             && parse_cross_profile_node_mihomo_name(target).is_none()
+            && !is_custom_group_target
         {
             bail!(
                 "管理员已将「{policy_label}」绑定到订阅节点或策略组 ({target})，为防止影响受保护出站路由，普通用户无法切换、修改或删除当前生效的订阅配置，请以管理员身份操作"
             );
         }
 
-        if parse_custom_proxy_mihomo_name(target).is_some() {
+        if parse_custom_proxy_mihomo_name(target).is_some() || is_custom_group_target {
             let custom_proxies = self.custom_proxies.read().unwrap().clone();
-            let deps = analyze_custom_proxy_chain_external_deps(target, &custom_proxies);
+            let deps = analyze_custom_proxy_chain_external_deps(
+                target,
+                &custom_proxies,
+                &custom_proxy_groups,
+            );
             if deps.uses_active_profile {
                 bail!(
                     "管理员已将「{policy_label}」绑定到 \"{target}\"，其前置中转（dialer-proxy）依赖当前订阅节点或策略组，为防止影响受保护出站路由，普通用户无法切换、修改或删除当前生效的订阅配置，请以管理员身份操作"
@@ -26906,18 +28049,25 @@ impl MihomoManager {
             );
         };
 
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
+        let is_custom_group_target = custom_proxy_groups.iter().any(|g| g.name == *target);
         if !target.eq_ignore_ascii_case("DIRECT")
             && parse_custom_proxy_mihomo_name(target).is_none()
             && parse_cross_profile_node_mihomo_name(target).is_none()
+            && !is_custom_group_target
         {
             bail!(
                 "管理员已将「系统更新组件代理」绑定到订阅节点或策略组 ({target})，更新 proxy-provider 可能影响系统更新出站路由，普通用户无法操作，请以管理员身份操作"
             );
         }
 
-        if parse_custom_proxy_mihomo_name(target).is_some() {
+        if parse_custom_proxy_mihomo_name(target).is_some() || is_custom_group_target {
             let custom_proxies = self.custom_proxies.read().unwrap().clone();
-            let deps = analyze_custom_proxy_chain_external_deps(target, &custom_proxies);
+            let deps = analyze_custom_proxy_chain_external_deps(
+                target,
+                &custom_proxies,
+                &custom_proxy_groups,
+            );
             if deps.uses_active_profile {
                 bail!(
                     "管理员已将「系统更新组件代理」绑定到 \"{target}\"，其前置中转（dialer-proxy）依赖当前订阅节点或策略组，更新 proxy-provider 可能影响系统更新出站路由，普通用户无法操作，请以管理员身份操作"
@@ -27127,6 +28277,8 @@ impl MihomoManager {
                 target: t.to_string(),
             });
         }
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
+        let delay_test_url = self.config.read().unwrap().delay_test_url.clone();
         let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
             &bindings,
             &ks_rules,
@@ -27137,7 +28289,12 @@ impl MihomoManager {
             None,
         );
         inject_cross_profile_proxies(root, &cross_profile_proxies);
-        let _ = inject_custom_proxies(root, custom_proxies);
+        let _ = inject_custom_proxies_and_groups(
+            root,
+            custom_proxies,
+            &custom_proxy_groups,
+            &delay_test_url,
+        );
 
         let group_trimmed = group.trim();
         let group_lower = group_trimmed.to_ascii_lowercase();
@@ -27152,8 +28309,14 @@ impl MihomoManager {
             .filter(|s| !s.is_empty())
         {
             let mut seeds = vec![target.to_string()];
-            if parse_custom_proxy_mihomo_name(target).is_some() {
-                let deps = analyze_custom_proxy_chain_external_deps(target, custom_proxies);
+            if parse_custom_proxy_mihomo_name(target).is_some()
+                || custom_proxy_groups.iter().any(|g| g.name == target)
+            {
+                let deps = analyze_custom_proxy_chain_external_deps(
+                    target,
+                    custom_proxies,
+                    &custom_proxy_groups,
+                );
                 for ext in deps.external_targets {
                     if !seeds.contains(&ext) {
                         seeds.push(ext);
@@ -27241,7 +28404,11 @@ impl MihomoManager {
         {
             let fb_name = custom_proxy_mihomo_name(fb_id);
             let mut seeds = vec![fb_name.clone()];
-            let deps = analyze_custom_proxy_chain_external_deps(&fb_name, custom_proxies);
+            let deps = analyze_custom_proxy_chain_external_deps(
+                &fb_name,
+                custom_proxies,
+                &custom_proxy_groups,
+            );
             for ext in deps.external_targets {
                 if !seeds.contains(&ext) {
                     seeds.push(ext);
@@ -27319,6 +28486,7 @@ impl MihomoManager {
         let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
             &bindings,
             &ks_rules,
@@ -27332,7 +28500,12 @@ impl MihomoManager {
             return (true, HashSet::new(), HashSet::new());
         };
         inject_cross_profile_proxies(root, &cross_profile_proxies);
-        let _ = inject_custom_proxies(root, &custom_proxies);
+        let _ = inject_custom_proxies_and_groups(
+            root,
+            &custom_proxies,
+            &custom_proxy_groups,
+            effective_delay_test_url(&cfg),
+        );
         let using_custom_binary = cfg
             .custom_binary_path
             .as_deref()
@@ -27346,9 +28519,15 @@ impl MihomoManager {
             .filter(|s| !s.is_empty())
         {
             let mut s = vec![target.to_string()];
-            if parse_custom_proxy_mihomo_name(target).is_some() {
-                for ext in analyze_custom_proxy_chain_external_deps(target, &custom_proxies)
-                    .external_targets
+            if parse_custom_proxy_mihomo_name(target).is_some()
+                || custom_proxy_groups.iter().any(|g| g.name == target)
+            {
+                for ext in analyze_custom_proxy_chain_external_deps(
+                    target,
+                    &custom_proxies,
+                    &custom_proxy_groups,
+                )
+                .external_targets
                 {
                     if !s.contains(&ext) {
                         s.push(ext);
@@ -27391,8 +28570,12 @@ impl MihomoManager {
             };
             let fb_name = custom_proxy_mihomo_name(fb_id);
             let mut s = vec![fb_name.clone()];
-            for ext in
-                analyze_custom_proxy_chain_external_deps(&fb_name, &custom_proxies).external_targets
+            for ext in analyze_custom_proxy_chain_external_deps(
+                &fb_name,
+                &custom_proxies,
+                &custom_proxy_groups,
+            )
+            .external_targets
             {
                 if !s.contains(&ext) {
                     s.push(ext);
@@ -27404,21 +28587,62 @@ impl MihomoManager {
         let report = collect_reachable_proxy_groups_ci(root, &seeds, using_custom_binary, None);
         let mut protected_ids = report.protected_custom_proxy_ids;
         let mut protected_xp_ids = report.protected_cross_profile_ids;
-        // Also close transitively over raw `custom_proxies` `dialer_proxy` edges in case an
-        // upstream custom node was omitted from `root` (e.g. broken or uninjected hop).
-        let mut queue: VecDeque<Uuid> = protected_ids.iter().copied().collect();
-        while let Some(cid) = queue.pop_front() {
-            let cname = custom_proxy_mihomo_name(cid);
-            let deps = analyze_custom_proxy_chain_external_deps(&cname, &custom_proxies);
-            protected_xp_ids.extend(deps.cross_profile_ids);
-            if let Some(dp_id) = custom_proxies
+        // Also close transitively over raw `custom_proxies` `dialer_proxy` edges and
+        // `custom_proxy_groups` memberships in case an upstream hop was omitted from `root`.
+        let mut queue: VecDeque<String> = seeds.clone().into();
+        for &cid in &protected_ids {
+            queue.push_back(custom_proxy_mihomo_name(cid));
+        }
+        let mut visited_raw = HashSet::new();
+        while let Some(cur) = queue.pop_front() {
+            if !visited_raw.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
+                let deps = analyze_custom_proxy_chain_external_deps(
+                    &cur,
+                    &custom_proxies,
+                    &custom_proxy_groups,
+                );
+                protected_xp_ids.extend(deps.cross_profile_ids);
+                if let Some(raw_dp) = custom_proxies
+                    .iter()
+                    .find(|p| p.id == cid)
+                    .and_then(|p| p.dialer_proxy.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(dp_id) = parse_custom_proxy_mihomo_name(raw_dp) {
+                        protected_ids.insert(dp_id);
+                    }
+                    queue.push_back(raw_dp.to_string());
+                }
+            } else if let Some(g) = custom_proxy_groups
                 .iter()
-                .find(|p| p.id == cid)
-                .and_then(|p| p.dialer_proxy.as_deref())
-                .and_then(parse_custom_proxy_mihomo_name)
+                .find(|g| g.name.eq_ignore_ascii_case(cur.trim()))
             {
-                if protected_ids.insert(dp_id) {
-                    queue.push_back(dp_id);
+                let deps = analyze_custom_proxy_chain_external_deps(
+                    &g.name,
+                    &custom_proxies,
+                    &custom_proxy_groups,
+                );
+                protected_xp_ids.extend(deps.cross_profile_ids);
+                for m in &g.members {
+                    if let Some(cid) = parse_custom_proxy_mihomo_name(m) {
+                        protected_ids.insert(cid);
+                    }
+                    queue.push_back(m.clone());
+                }
+            } else if report.protected.contains(&cur.trim().to_ascii_lowercase()) {
+                if let Some(gmap) = find_group_mapping(root, &cur) {
+                    if let Some(members) =
+                        mapping_get_ci(gmap, "proxies").and_then(Value::as_sequence)
+                    {
+                        for m in members {
+                            if let Some(s) = yaml_mihomo_string(m) {
+                                queue.push_back(s);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -27427,6 +28651,149 @@ impl MihomoManager {
             protected_ids,
             protected_xp_ids,
         )
+    }
+
+    pub(crate) fn collect_system_updater_reachable_custom_proxy_group_ids_for(
+        &self,
+        sys_upd: &SystemUpdaterProxyConfig,
+        custom_proxy_groups: &[CustomProxyGroupConfig],
+    ) -> (bool, HashSet<Uuid>) {
+        if !sys_upd.enabled || custom_proxy_groups.is_empty() {
+            return (false, HashSet::new());
+        }
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let cfg = self.config.read().unwrap().clone();
+        if self.registry_error.read().unwrap().is_some()
+            || self.template_registry_error.read().unwrap().is_some()
+        {
+            return (true, HashSet::new());
+        }
+        let Ok((effective_yaml, has_profile)) = self.read_effective_profile_yaml() else {
+            return (true, HashSet::new());
+        };
+        let source = effective_yaml
+            .as_deref()
+            .unwrap_or(minimal_skeleton_yaml());
+        let Ok(mut val) = serde_yaml::from_str::<Value>(source) else {
+            return (true, HashSet::new());
+        };
+        if apply_yaml_merge_recursive(&mut val).is_err() {
+            return (true, HashSet::new());
+        }
+        let Some(root) = val.as_mapping_mut() else {
+            return (true, HashSet::new());
+        };
+        let bindings = self.rule_bindings.read().unwrap().clone();
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
+        let wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
+            &bindings,
+            &ks_rules,
+            &custom_listeners,
+            &wsl_proxy,
+            sys_upd,
+            &custom_proxies,
+            None,
+        );
+        inject_cross_profile_proxies(root, &cross_profile_proxies);
+        let _ = inject_custom_proxies_and_groups(
+            root,
+            &custom_proxies,
+            custom_proxy_groups,
+            effective_delay_test_url(&cfg),
+        );
+        let using_custom_binary = cfg
+            .custom_binary_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let seeds: Vec<String> = if let Some(target) = sys_upd
+            .target_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut s = vec![target.to_string()];
+            if parse_custom_proxy_mihomo_name(target).is_some()
+                || custom_proxy_groups
+                    .iter()
+                    .any(|g| g.name.eq_ignore_ascii_case(target))
+            {
+                for ext in analyze_custom_proxy_chain_external_deps(
+                    target,
+                    &custom_proxies,
+                    custom_proxy_groups,
+                )
+                .external_targets
+                {
+                    if !s.contains(&ext) {
+                        s.push(ext);
+                    }
+                }
+            }
+            s
+        } else if has_profile {
+            let mut seeds = Vec::new();
+            let mut visited_subrules = HashSet::new();
+            if !cfg.custom_rules.is_empty() {
+                collect_rule_targets_from_sequence(
+                    root,
+                    &cfg.custom_rules,
+                    &mut seeds,
+                    &mut visited_subrules,
+                );
+            }
+            if let Some(profile_rules) = mapping_get_ci(root, "rules").and_then(Value::as_sequence)
+            {
+                let lines: Vec<String> = profile_rules
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect();
+                collect_rule_targets_from_sequence(root, &lines, &mut seeds, &mut visited_subrules);
+            }
+            if cfg.mode == MihomoMode::Global {
+                seeds.push("GLOBAL".to_string());
+            }
+            seeds
+        } else {
+            let default_proxy_id = *self.default_proxy_id.read().unwrap();
+            let Some(fb_id) = resolve_system_updater_fallback_proxy_id(
+                sys_upd,
+                default_proxy_id,
+                &custom_proxies,
+            ) else {
+                return (false, HashSet::new());
+            };
+            vec![custom_proxy_mihomo_name(fb_id)]
+        };
+        let report = collect_reachable_proxy_groups_ci(root, &seeds, using_custom_binary, None);
+        let mut gids = HashSet::new();
+        for g in custom_proxy_groups {
+            if report.all_protected
+                || report
+                    .protected
+                    .contains(&g.name.trim().to_ascii_lowercase())
+            {
+                gids.insert(g.id);
+            }
+        }
+        (report.all_protected, gids)
+    }
+
+    pub(crate) fn collect_wsl_reachable_custom_proxy_group_ids_for(
+        &self,
+        wsl: &WslProxyConfig,
+        custom_proxy_groups: &[CustomProxyGroupConfig],
+    ) -> (bool, HashSet<Uuid>) {
+        let view = SystemUpdaterProxyConfig {
+            enabled: wsl.enabled,
+            target_override: wsl.target_override.clone(),
+            fallback_proxy_id: wsl.fallback_proxy_id,
+            bypass_microsoft_update: false,
+        };
+        self.collect_system_updater_reachable_custom_proxy_group_ids_for(&view, custom_proxy_groups)
     }
 
     pub(crate) fn collect_system_updater_reachable_custom_proxy_ids(
@@ -28979,6 +30346,39 @@ impl MihomoManager {
             .iter()
             .map(|p| p.id)
             .collect();
+        let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
+        let mut preview_root = root.clone();
+        let broken_custom_group_names_ci: HashSet<String> =
+            if !custom_proxy_groups.is_empty() || !custom_proxies.is_empty() {
+                let xp_targets = collect_cross_profile_targets(
+                    &[],
+                    &[],
+                    &[],
+                    &WslProxyConfig::default(),
+                    &SystemUpdaterProxyConfig::default(),
+                    &custom_proxies,
+                    &custom_proxy_groups,
+                );
+                if !xp_targets.is_empty() {
+                    let xp_proxies = resolve_cross_profile_proxies_from_targets(&xp_targets, |id| {
+                        registered_ids
+                            .contains(&id)
+                            .then(|| read_profile_yaml_by_id(&self.home_dir, id))
+                            .flatten()
+                    });
+                    inject_cross_profile_proxies(&mut preview_root, &xp_proxies);
+                }
+                let (_, statuses) = inject_custom_proxies_and_groups(
+                    &mut preview_root,
+                    &custom_proxies,
+                    &custom_proxy_groups,
+                    effective_delay_test_url(&self.config.read().unwrap()),
+                );
+                broken_custom_group_names_ci_from_statuses(&statuses)
+            } else {
+                HashSet::new()
+            };
 
         for rule in rules {
             if !rule.enabled {
@@ -28989,6 +30389,13 @@ impl MihomoManager {
             };
             let trimmed = target.trim();
             if trimmed.is_empty() || parse_custom_proxy_mihomo_name(trimmed).is_some() {
+                continue;
+            }
+            if broken_custom_group_names_ci.contains(&trimmed.to_ascii_lowercase()) {
+                warnings.push(format!(
+                    "应用规则「{}」引用的自定义代理组 '{}' 已失效或与目标订阅冲突",
+                    rule.name, trimmed
+                ));
                 continue;
             }
             if let Some((pid, node_name)) = parse_cross_profile_node_mihomo_name(trimmed) {
@@ -29009,7 +30416,13 @@ impl MihomoManager {
                 }
                 continue;
             }
-            if !has_providers && !is_available_rule_target(root, trimmed) {
+            if !has_providers
+                && !is_available_rule_target_with_broken_groups(
+                    &preview_root,
+                    trimmed,
+                    &broken_custom_group_names_ci,
+                )
+            {
                 warnings.push(format!(
                     "应用规则「{}」指向的节点或策略组 '{}' 在目标订阅中不存在",
                     rule.name, trimmed
@@ -29023,7 +30436,12 @@ impl MihomoManager {
         {
             let trimmed = target.trim();
             if !trimmed.is_empty() && parse_custom_proxy_mihomo_name(trimmed).is_none() {
-                if let Some((pid, node_name)) = parse_cross_profile_node_mihomo_name(trimmed) {
+                if broken_custom_group_names_ci.contains(&trimmed.to_ascii_lowercase()) {
+                    warnings.push(format!(
+                        "默认应用策略引用的自定义代理组 '{}' 已失效或与目标订阅冲突",
+                        trimmed
+                    ));
+                } else if let Some((pid, node_name)) = parse_cross_profile_node_mihomo_name(trimmed) {
                     let mut single = BTreeSet::new();
                     single.insert(trimmed.to_string());
                     let resolved = resolve_cross_profile_proxies_from_targets(&single, |id| {
@@ -29038,7 +30456,13 @@ impl MihomoManager {
                             "默认应用策略引用的跨订阅节点 '{p_name} / {node_name}' 不存在或不可用"
                         ));
                     }
-                } else if !has_providers && !is_available_rule_target(root, trimmed) {
+                } else if !has_providers
+                    && !is_available_rule_target_with_broken_groups(
+                        &preview_root,
+                        trimmed,
+                        &broken_custom_group_names_ci,
+                    )
+                {
                     warnings.push(format!(
                         "默认应用策略指向的节点或策略组 '{}' 在目标订阅中不存在",
                         trimmed
@@ -29050,14 +30474,21 @@ impl MihomoManager {
             if group == "GLOBAL" {
                 continue;
             }
-            let Some(gmap) = find_group_mapping(root, group) else {
+            if broken_custom_group_names_ci.contains(&group.trim().to_ascii_lowercase()) {
+                warnings.push(format!(
+                    "已保存的策略组选点 '{}' 对应的自定义代理组已失效或与目标订阅冲突",
+                    group
+                ));
+                continue;
+            }
+            let Some(gmap) = find_group_mapping(&preview_root, group) else {
                 warnings.push(format!(
                     "已保存的策略组选点 '{}' 在目标订阅中已不存在",
                     group
                 ));
                 continue;
             };
-            let (_, _, has_dynamic_prov) = group_has_dynamic_sources(root, gmap);
+            let (_, _, has_dynamic_prov) = group_has_dynamic_sources(&preview_root, gmap);
             let is_include_all = mapping_get_ci(gmap, "include-all")
                 .and_then(yaml_mihomo_bool)
                 .unwrap_or(false)
@@ -29863,20 +31294,30 @@ impl MihomoManager {
             custom_proxies,
             None,
         );
+        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
+        let mut broken_groups_ci = HashSet::new();
         let dns_strategy = if cfg.dns.scope != DnsProxyScope::Off {
             let mut dns_root = root.clone();
             inject_cross_profile_proxies(&mut dns_root, &cross_profile_proxies);
-            let _ = inject_custom_proxies(&mut dns_root, custom_proxies);
-            Some(determine_dns_outbound_strategy(
+            let (_, group_statuses) = inject_custom_proxies_and_groups(
+                &mut dns_root,
+                custom_proxies,
+                &custom_proxy_groups,
+                effective_delay_test_url(cfg),
+            );
+            broken_groups_ci = broken_custom_group_names_ci_from_statuses(&group_statuses);
+            Some(determine_dns_outbound_strategy_with_broken_groups(
                 &dns_root,
                 cfg,
                 rule_bindings,
                 custom_proxies,
                 live,
+                &broken_groups_ci,
             ))
         } else {
             None
         };
+        let _ = broken_groups_ci;
         if ks_rules.is_empty() {
             return Some((dns_strategy, Some(StrictLiveEvaluation::default())));
         }
@@ -29917,6 +31358,7 @@ impl MihomoManager {
             None,
             &crate::nrpt::NrptSnapshot::default(),
             &cross_profile_proxies,
+            &custom_proxy_groups,
             self.is_lan_inbound_desired_suppressed(),
             &mut used_ports,
             |used| {
@@ -78843,6 +80285,7 @@ rules:
             None,
             &crate::nrpt::NrptSnapshot::default(),
             &injected,
+            &[],
             false,
             &mut used_ports,
             |_| {
@@ -79322,6 +80765,7 @@ rules:
             &WslProxyConfig::default(),
             &SystemUpdaterProxyConfig::default(),
             &[],
+            &[],
             CrossProfileSource::ExplicitMap(&empty_map),
         );
         assert!(resolved_explicit.is_empty());
@@ -79655,6 +81099,7 @@ proxies:
                 false,
                 None,
                 &crate::nrpt::NrptSnapshot::default(),
+                &[],
                 &[],
                 suppressed,
                 &mut used_ports,
@@ -80194,6 +81639,7 @@ rules:
             None,
             &crate::nrpt::NrptSnapshot::default(),
             &[],
+            &[],
             false,
             &mut used_off,
             |_| {
@@ -80289,6 +81735,7 @@ rules:
             true,
             None,
             &crate::nrpt::NrptSnapshot::default(),
+            &[],
             &[],
             false,
             &mut used_on,
@@ -80490,6 +81937,7 @@ rules:
             None,
             &crate::nrpt::NrptSnapshot::default(),
             &[xp_proxy],
+            &[],
             false,
             &mut used,
             |_| {
@@ -80601,7 +82049,7 @@ rules:
         }];
         *manager.custom_proxies.write().unwrap() = proxy_v1.clone();
 
-        let (root, _, _) = manager.load_effective_dns_root_mapping().unwrap();
+        let (root, _, _, _) = manager.load_effective_dns_root_mapping().unwrap();
         let grp = mapping_get_ci(&root, "proxy-groups")
             .and_then(Value::as_sequence)
             .unwrap()
@@ -82786,6 +84234,8 @@ rules:
                 &[],
                 &proxies_base,
                 &[],
+                &[],
+                DEFAULT_DELAY_TEST_URL,
                 false,
             ),
             compute_system_updater_runtime_route_with_binary_kind(
@@ -82796,6 +84246,8 @@ rules:
                 &[],
                 &proxies_target_changed,
                 &[],
+                &[],
+                DEFAULT_DELAY_TEST_URL,
                 false,
             )
         );
@@ -82808,6 +84260,8 @@ rules:
                 &[],
                 &proxies_base,
                 &[],
+                &[],
+                DEFAULT_DELAY_TEST_URL,
                 true,
             ),
             compute_system_updater_runtime_route_with_binary_kind(
@@ -82818,6 +84272,8 @@ rules:
                 &[],
                 &proxies_target_changed,
                 &[],
+                &[],
+                DEFAULT_DELAY_TEST_URL,
                 true,
             ),
             "using_custom_binary=true must include custom proxies in route fingerprint for include-all-proxies groups"
@@ -83389,6 +84845,7 @@ rules:
             &WslProxyConfig::default(),
             &SystemUpdaterProxyConfig::default(),
             &proxies,
+            &[],
         );
         assert!(xp_targets.contains(&xp_target));
 
@@ -83469,6 +84926,7 @@ rules:
             false,
             None,
             &crate::nrpt::NrptSnapshot::default(),
+            &[],
             &[],
             false,
             &mut used_ports,
@@ -83606,6 +85064,7 @@ rules:
             false,
             None,
             &crate::nrpt::NrptSnapshot::default(),
+            &[],
             &[],
             false,
             &mut used_ports,
@@ -83824,6 +85283,7 @@ rules:
             None,
             &crate::nrpt::NrptSnapshot::default(),
             &[],
+            &[],
             false,
             &mut used_ports,
             |_| {
@@ -83948,19 +85408,19 @@ rules:
 
         // 1. Custom proxy chaining through subscription NodeB changes fingerprint when NodeB's server changes
         let r_sub_1 = compute_system_updater_runtime_route_with_binary_kind(
-            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_a.clone()], &[], false,
+            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_a.clone()], &[], &[], DEFAULT_DELAY_TEST_URL, false,
         );
         let r_sub_2 = compute_system_updater_runtime_route_with_binary_kind(
-            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v2), &[], &[custom_a], &[], false,
+            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v2), &[], &[custom_a], &[], &[], DEFAULT_DELAY_TEST_URL, false,
         );
         assert_ne!(r_sub_1, r_sub_2);
 
         // 2. Pure standalone custom proxy (no dialer_proxy) stays stable on unrelated profile changes
         let r_plain_1 = compute_system_updater_runtime_route_with_binary_kind(
-            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_plain.clone()], &[], false,
+            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_plain.clone()], &[], &[], DEFAULT_DELAY_TEST_URL, false,
         );
         let r_plain_2 = compute_system_updater_runtime_route_with_binary_kind(
-            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v2), &[], &[custom_plain], &[], false,
+            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v2), &[], &[custom_plain], &[], &[], DEFAULT_DELAY_TEST_URL, false,
         );
         assert_eq!(r_plain_1, r_plain_2);
 
@@ -83974,10 +85434,10 @@ rules:
         xp_map_2.insert(Value::String("server".into()), Value::String("198.51.100.22".into()));
 
         let r_xp_1 = compute_system_updater_runtime_route_with_binary_kind(
-            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_xp.clone()], &[xp_map_1], false,
+            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_xp.clone()], &[], &[xp_map_1], DEFAULT_DELAY_TEST_URL, false,
         );
         let r_xp_2 = compute_system_updater_runtime_route_with_binary_kind(
-            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_xp], &[xp_map_2], false,
+            MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_xp], &[], &[xp_map_2], DEFAULT_DELAY_TEST_URL, false,
         );
         assert_ne!(r_xp_1, r_xp_2);
     }
@@ -84460,5 +85920,1683 @@ rules:
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_custom_proxy_groups_joint_injection_degradation_collision_cycles_and_fingerprint() {
+        let self_hk_id = Uuid::new_v4();
+        let us_res_id = Uuid::new_v4();
+        let self_hk_name = custom_proxy_mihomo_name(self_hk_id);
+        let us_res_name = custom_proxy_mihomo_name(us_res_id);
+        let g_relay_id = Uuid::new_v4();
+        let g_url_id = Uuid::new_v4();
+        let g_sel_id = Uuid::new_v4();
+
+        let self_hk = p1_test_socks_proxy(self_hk_id, "Self-HK", 1081, None);
+        let us_res = p1_test_socks_proxy(us_res_id, "US-Res-1", 1082, Some("中转入口"));
+        let g_relay = CustomProxyGroupConfig {
+            id: g_relay_id,
+            name: "中转入口".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![self_hk_name.clone(), "SubHK".to_string()],
+            interval_secs: Some(180),
+            tolerance_ms: None,
+        };
+        let g_url = CustomProxyGroupConfig {
+            id: g_url_id,
+            name: "测速入口".to_string(),
+            group_type: CustomProxyGroupType::UrlTest,
+            members: vec![self_hk_name.clone(), "SubHK".to_string()],
+            interval_secs: Some(120),
+            tolerance_ms: Some(75),
+        };
+        let g_sel = CustomProxyGroupConfig {
+            id: g_sel_id,
+            name: "手动入口".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![self_hk_name.clone(), "SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+proxy-groups:
+  - name: SubGroup
+    type: select
+    proxies:
+      - SubHK
+rules:
+  - MATCH,SubGroup
+"#;
+        let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root = val.as_mapping_mut().unwrap();
+        let (broken_p, g_statuses) = inject_custom_proxies_and_groups(
+            root,
+            &[self_hk.clone(), us_res.clone()],
+            &[g_relay.clone(), g_url.clone(), g_sel.clone()],
+            "https://cp.cloudflare.com/generate_204",
+        );
+        assert!(broken_p.is_empty(), "unexpected broken proxies: {broken_p:?}");
+        assert_eq!(g_statuses.len(), 3);
+        assert!(g_statuses
+            .iter()
+            .all(|s| s.state == CustomProxyGroupRuntimeState::Healthy));
+
+        let groups = mapping_get_ci(root, "proxy-groups")
+            .unwrap()
+            .as_sequence()
+            .unwrap();
+        // Custom groups must be prepended before subscription SubGroup
+        assert_eq!(
+            mapping_get_ci(groups[0].as_mapping().unwrap(), "name").unwrap().as_str(),
+            Some("中转入口")
+        );
+        assert_eq!(
+            mapping_get_ci(groups[0].as_mapping().unwrap(), "type").unwrap().as_str(),
+            Some("fallback")
+        );
+        assert_eq!(
+            mapping_get_ci(groups[0].as_mapping().unwrap(), "url").unwrap().as_str(),
+            Some("https://cp.cloudflare.com/generate_204")
+        );
+        assert_eq!(
+            mapping_get_ci(groups[0].as_mapping().unwrap(), "interval").unwrap().as_u64(),
+            Some(180)
+        );
+        assert_eq!(
+            mapping_get_ci(groups[0].as_mapping().unwrap(), "lazy").unwrap().as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            mapping_get_ci(groups[0].as_mapping().unwrap(), "empty-fallback").unwrap().as_str(),
+            Some("REJECT")
+        );
+        assert_eq!(
+            mapping_get_ci(groups[1].as_mapping().unwrap(), "tolerance").unwrap().as_u64(),
+            Some(75)
+        );
+        assert_eq!(
+            mapping_get_ci(groups[2].as_mapping().unwrap(), "type").unwrap().as_str(),
+            Some("select")
+        );
+        assert_eq!(
+            mapping_get_ci(groups[3].as_mapping().unwrap(), "name").unwrap().as_str(),
+            Some("SubGroup")
+        );
+
+        // Partial missing degrades cleanly to Degraded and keeps group active
+        let mut g_degraded = g_relay.clone();
+        g_degraded.members = vec![self_hk_name.clone(), "MissingNode".to_string()];
+        let mut val_deg: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root_deg = val_deg.as_mapping_mut().unwrap();
+        let (broken_deg, st_deg) = inject_custom_proxies_and_groups(
+            root_deg,
+            &[self_hk.clone(), us_res.clone()],
+            &[g_degraded],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken_deg.is_empty());
+        assert_eq!(st_deg[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st_deg[0].missing_members, vec!["MissingNode".to_string()]);
+
+        // All missing marks group Broken and omits downstream US-Res-1 Fail-Closed
+        let mut g_empty = g_relay.clone();
+        g_empty.members = vec!["GhostA".to_string(), "GhostB".to_string()];
+        let mut val_all_miss: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root_all_miss = val_all_miss.as_mapping_mut().unwrap();
+        let (broken_miss, st_miss) = inject_custom_proxies_and_groups(
+            root_all_miss,
+            &[self_hk.clone(), us_res.clone()],
+            &[g_empty],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(st_miss[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert!(broken_miss.iter().any(|b| b.id == us_res_id));
+
+        // Collision with existing subscription group is marked Broken without overwriting SubGroup
+        let g_collide = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "subgroup".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![self_hk_name.clone()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val_col: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root_col = val_col.as_mapping_mut().unwrap();
+        let (_, st_col) = inject_custom_proxies_and_groups(
+            root_col,
+            &[self_hk.clone()],
+            &[g_collide],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(st_col[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert!(find_group_mapping(root_col, "SubGroup").is_some());
+
+        // group <-> group cycle marks both groups Broken
+        let ga = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "GA".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["GB".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let gb = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "GB".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["GA".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val_cyc: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (_, st_cyc) = inject_custom_proxies_and_groups(
+            val_cyc.as_mapping_mut().unwrap(),
+            &[],
+            &[ga, gb],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(st_cyc
+            .iter()
+            .all(|s| s.state == CustomProxyGroupRuntimeState::Broken));
+
+        // custom <-> group cycle breaks cyclic proxy while degrading group to surviving SubHK
+        let cyc_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "CycGroup".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![us_res_name.clone(), "SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let cyc_proxy = p1_test_socks_proxy(us_res_id, "CycProxy", 1082, Some("CycGroup"));
+        let mut val_pg: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (broken_pg, st_pg) = inject_custom_proxies_and_groups(
+            val_pg.as_mapping_mut().unwrap(),
+            &[cyc_proxy],
+            &[cyc_group],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken_pg.iter().any(|b| b.id == us_res_id));
+        assert_eq!(st_pg[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st_pg[0].missing_members, vec![us_res_name.clone()]);
+
+        // Route fingerprint changes when custom group type/members/interval/tolerance/url change
+        let routing = SystemUpdaterRoutingMode::PinnedTarget(us_res_name.clone());
+        let base_r = compute_system_updater_runtime_route_with_binary_kind(
+            MihomoMode::Rule,
+            &routing,
+            None,
+            Some(sub_yaml),
+            &[],
+            &[self_hk.clone(), us_res.clone()],
+            &[g_relay.clone()],
+            &[],
+            "https://www.gstatic.com/generate_204",
+            false,
+        );
+        let mut g_iv = g_relay.clone();
+        g_iv.interval_secs = Some(240);
+        let r_iv = compute_system_updater_runtime_route_with_binary_kind(
+            MihomoMode::Rule,
+            &routing,
+            None,
+            Some(sub_yaml),
+            &[],
+            &[self_hk.clone(), us_res.clone()],
+            &[g_iv],
+            &[],
+            "https://www.gstatic.com/generate_204",
+            false,
+        );
+        assert_ne!(base_r, r_iv);
+
+        let r_url = compute_system_updater_runtime_route_with_binary_kind(
+            MihomoMode::Rule,
+            &routing,
+            None,
+            Some(sub_yaml),
+            &[],
+            &[self_hk.clone(), us_res.clone()],
+            &[g_relay.clone()],
+            &[],
+            "https://cp.cloudflare.com/generate_204",
+            false,
+        );
+        assert_ne!(base_r, r_url);
+
+        let mut g_type = g_relay.clone();
+        g_type.group_type = CustomProxyGroupType::UrlTest;
+        g_type.tolerance_ms = Some(50);
+        let r_type = compute_system_updater_runtime_route_with_binary_kind(
+            MihomoMode::Rule,
+            &routing,
+            None,
+            Some(sub_yaml),
+            &[],
+            &[self_hk.clone(), us_res.clone()],
+            &[g_type],
+            &[],
+            "https://www.gstatic.com/generate_204",
+            false,
+        );
+        assert_ne!(base_r, r_type);
+    }
+
+    #[tokio::test]
+    async fn p2_shadowing_guard_protects_custom_group_along_pinned_chain() {
+        let tmp = std::env::temp_dir().join(format!("antlane-p2-shadow-{}", Uuid::new_v4()));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let self_hk_id = Uuid::new_v4();
+        let us_res_id = Uuid::new_v4();
+        let self_hk = p1_test_socks_proxy(self_hk_id, "Self-HK", 1081, None);
+        let us_res = p1_test_socks_proxy(us_res_id, "US-Res-1", 1082, Some("中转入口"));
+        let g_relay = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "中转入口".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(self_hk_id), "Relay".to_string()],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        mgr.set_initial_custom_proxies(vec![self_hk, us_res]);
+        mgr.set_initial_custom_proxy_groups(vec![g_relay]);
+        mgr.set_initial_system_updater(
+            SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some(custom_proxy_mihomo_name(us_res_id)),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: false,
+            },
+            None,
+        );
+
+        let legit = "proxy-groups:\n  - name: Relay\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,Relay\n";
+        assert!(
+            mgr.ensure_candidate_profile_does_not_shadow_pinned_system_updater(legit).is_ok(),
+            "legitimate subscription group 'Relay' must NOT be rejected as shadowing"
+        );
+        let spoof_custom_group = "proxy-groups:\n  - name: 中转入口\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,中转入口\n";
+        assert!(
+            mgr.ensure_candidate_profile_does_not_shadow_pinned_system_updater(spoof_custom_group)
+                .is_err(),
+            "candidate profile shadowing pinned custom proxy group name must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p2_real_mihomo_custom_proxy_groups_and_kill_switch() {
+        let binary_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !binary_path.is_file() {
+            println!("SKIP p2_real_mihomo_custom_proxy_groups_and_kill_switch: no bundled mihomo binary");
+            return;
+        }
+        let work_dir = std::env::temp_dir().join(format!("antlane-p2-real-{}", Uuid::new_v4()));
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let self_hk_id = Uuid::new_v4();
+        let us_res_id = Uuid::new_v4();
+        let self_hk = p1_test_socks_proxy(self_hk_id, "Self-HK", 1081, None);
+        let us_res = p1_test_socks_proxy(us_res_id, "US-Res-1", 1082, Some("中转入口"));
+        let us_res_target = custom_proxy_mihomo_name(us_res_id);
+
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.20
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: AllGroup
+    type: select
+    include-all-proxies: true
+rules:
+  - MATCH,AllGroup
+"#;
+        let cfg = MihomoConfig::default();
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: Uuid::new_v4(),
+            target: Some(us_res_target.clone()),
+            allow_quic: false,
+        }];
+        let bindings = vec![RuleTargetBinding {
+            rule_id: ks_rules[0].rule_id,
+            target: us_res_target.clone(),
+        }];
+
+        for gtype in [
+            CustomProxyGroupType::Select,
+            CustomProxyGroupType::Fallback,
+            CustomProxyGroupType::UrlTest,
+        ] {
+            let group = CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "中转入口".to_string(),
+                group_type: gtype,
+                members: vec![custom_proxy_mihomo_name(self_hk_id), "SubHK".to_string()],
+                interval_secs: (gtype != CustomProxyGroupType::Select).then_some(300),
+                tolerance_ms: (gtype == CustomProxyGroupType::UrlTest).then_some(50),
+            };
+            let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+            let mut used = HashSet::from([39001u16, 39002u16]);
+            let mut next_port = 39100u16;
+            let built = build_runtime_yaml_inner_with_nrpt(
+                val.as_mapping_mut().unwrap(),
+                true,
+                &cfg,
+                true,
+                39001,
+                "pass",
+                39002,
+                "secret",
+                None,
+                false,
+                None,
+                false,
+                &bindings,
+                &ks_rules,
+                false,
+                &[self_hk.clone(), us_res.clone()],
+                &LiveProxySelections::default(),
+                &SystemUpdaterProxyConfig::default(),
+                None,
+                &WslProxyConfig::default(),
+                &[],
+                false,
+                None,
+                None,
+                &[],
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                false,
+                None,
+                &crate::nrpt::NrptSnapshot::default(),
+                &[],
+                &[group],
+                false,
+                &mut used,
+                |_| {
+                    let p = next_port;
+                    next_port += 1;
+                    Ok(p)
+                },
+            )
+            .expect("build_runtime_yaml_inner_with_nrpt should succeed");
+            assert!(built.broken_custom_proxies.is_empty());
+            assert_eq!(
+                built.custom_proxy_group_statuses[0].state,
+                CustomProxyGroupRuntimeState::Healthy
+            );
+            assert!(
+                built.direct_blocked_rules.is_empty(),
+                "custom proxy chained via healthy custom group must not be direct-blocked ({gtype:?})"
+            );
+            assert!(
+                built.yaml.contains("(?i)^antlane-(?:xp|custom|ks)-"),
+                "include-all-proxies group must still exclude internal antlane-* proxies"
+            );
+
+            let yaml_path = work_dir.join(format!("runtime-{gtype:?}.yaml"));
+            validate_yaml_with_binary(&binary_path, &work_dir, &yaml_path, &built.yaml)
+                .await
+                .unwrap_or_else(|e| panic!("real mihomo -t failed for {gtype:?}: {e}"));
+        }
+
+        // Degraded partial-missing group still passes real mihomo -t
+        let degraded_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "中转入口".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(self_hk_id), "GhostNode".to_string()],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val_deg: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let mut used = HashSet::from([39001u16, 39002u16]);
+        let mut next_port = 39200u16;
+        let built_deg = build_runtime_yaml_inner_with_nrpt(
+            val_deg.as_mapping_mut().unwrap(),
+            true,
+            &cfg,
+            true,
+            39001,
+            "pass",
+            39002,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &bindings,
+            &ks_rules,
+            false,
+            &[self_hk.clone(), us_res.clone()],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            &[degraded_group],
+            false,
+            &mut used,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            built_deg.custom_proxy_group_statuses[0].state,
+            CustomProxyGroupRuntimeState::Degraded
+        );
+        validate_yaml_with_binary(
+            &binary_path,
+            &work_dir,
+            &work_dir.join("runtime-degraded.yaml"),
+            &built_deg.yaml,
+        )
+        .await
+        .expect("real mihomo -t should pass with degraded custom proxy group");
+
+        // All-missing group omits both group and downstream US-Res-1 Fail-Closed without crashing mihomo -t
+        let broken_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "中转入口".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec!["GhostA".to_string()],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val_brk: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let mut used = HashSet::from([39001u16, 39002u16]);
+        let mut next_port = 39300u16;
+        let built_brk = build_runtime_yaml_inner_with_nrpt(
+            val_brk.as_mapping_mut().unwrap(),
+            true,
+            &cfg,
+            true,
+            39001,
+            "pass",
+            39002,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &bindings,
+            &ks_rules,
+            false,
+            &[self_hk, us_res],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            &[broken_group],
+            false,
+            &mut used,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            built_brk.custom_proxy_group_statuses[0].state,
+            CustomProxyGroupRuntimeState::Broken
+        );
+        assert!(built_brk.broken_custom_proxies.iter().any(|b| b.id == us_res_id));
+        validate_yaml_with_binary(
+            &binary_path,
+            &work_dir,
+            &work_dir.join("runtime-broken.yaml"),
+            &built_brk.yaml,
+        )
+        .await
+        .expect("real mihomo -t should pass cleanly when all-missing custom group fails closed");
+
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn p1_2_colliding_custom_group_blocks_downstream_proxy_fallthrough() {
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+proxy-groups:
+  - name: Relay
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,Relay
+"#;
+        let hk_id = Uuid::new_v4();
+        let down_id = Uuid::new_v4();
+        let hk = p1_test_socks_proxy(hk_id, "Self-HK", 1081, None);
+        let down = p1_test_socks_proxy(down_id, "US-Res", 1082, Some("Relay"));
+        let colliding_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Relay".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(hk_id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root = val.as_mapping_mut().unwrap();
+        let (broken_p, g_statuses) = inject_custom_proxies_and_groups(
+            root,
+            &[hk, down],
+            &[colliding_group],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(g_statuses[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert!(
+            broken_p.iter().any(|b| b.id == down_id),
+            "downstream proxy referencing colliding custom group MUST fail closed, got {broken_p:?}"
+        );
+        assert!(
+            find_static_proxy_mapping(root, &custom_proxy_mihomo_name(down_id)).is_none(),
+            "downstream proxy must NOT be injected pointing at subscription Relay group"
+        );
+        assert!(
+            find_group_mapping(root, "Relay").is_some(),
+            "existing subscription Relay group must remain intact"
+        );
+
+        // Also verify case-insensitive collision ownership
+        let down_ci_id = Uuid::new_v4();
+        let down_ci = p1_test_socks_proxy(down_ci_id, "US-Res-CI", 1083, Some("relay"));
+        let colliding_ci = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "RELAY".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val_ci: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (broken_ci, st_ci) = inject_custom_proxies_and_groups(
+            val_ci.as_mapping_mut().unwrap(),
+            &[down_ci],
+            &[colliding_ci],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(st_ci[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert!(broken_ci.iter().any(|b| b.id == down_ci_id));
+
+        // And a surviving custom group referencing the colliding custom group name must NOT fall through
+        let outer = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Outer".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["Relay".to_string(), "SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let inner = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Relay".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val_outer: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (_, st_outer) = inject_custom_proxies_and_groups(
+            val_outer.as_mapping_mut().unwrap(),
+            &[],
+            &[inner, outer],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(st_outer[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert_eq!(st_outer[1].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st_outer[1].missing_members, vec!["Relay".to_string()]);
+    }
+
+    #[test]
+    fn p2_3_two_tier_pass_c_degrades_group_without_poisoning_downstream_proxies() {
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+rules:
+  - MATCH,SubHK
+"#;
+        // Case 1: C -> G -> [A (healthy), B (dialer: Missing)]
+        let a_id = Uuid::new_v4();
+        let b_id = Uuid::new_v4();
+        let c_id = Uuid::new_v4();
+        let a = p1_test_socks_proxy(a_id, "A", 1081, None);
+        let b = p1_test_socks_proxy(b_id, "B", 1082, Some("MissingNode"));
+        let c = p1_test_socks_proxy(c_id, "C", 1083, Some("G"));
+        let g = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(a_id), custom_proxy_mihomo_name(b_id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val1: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root1 = val1.as_mapping_mut().unwrap();
+        let (broken1, st1) = inject_custom_proxies_and_groups(
+            root1,
+            &[c.clone(), a.clone(), b.clone()], // intentionally place C BEFORE B
+            &[g.clone()],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken1.iter().any(|x| x.id == b_id));
+        assert!(
+            !broken1.iter().any(|x| x.id == c_id),
+            "downstream proxy C must stay healthy when G degrades cleanly: {broken1:?}"
+        );
+        assert_eq!(st1[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st1[0].missing_members, vec![custom_proxy_mihomo_name(b_id)]);
+        let c_map = find_static_proxy_mapping(root1, &custom_proxy_mihomo_name(c_id)).unwrap();
+        assert_eq!(
+            mapping_get_ci(c_map, "dialer-proxy").and_then(Value::as_str),
+            Some("G")
+        );
+
+        // Case 2: Multi-hop broken member C -> G -> [A (healthy), B1 -> B2 -> Missing]
+        let b1_id = Uuid::new_v4();
+        let b2_id = Uuid::new_v4();
+        let b2 = p1_test_socks_proxy(b2_id, "B2", 1084, Some("MissingNode"));
+        let b1 = p1_test_socks_proxy(b1_id, "B1", 1085, Some(&custom_proxy_mihomo_name(b2_id)));
+        let g2 = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(a_id), custom_proxy_mihomo_name(b1_id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val2: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root2 = val2.as_mapping_mut().unwrap();
+        let (broken2, st2) = inject_custom_proxies_and_groups(
+            root2,
+            &[c.clone(), a.clone(), b1, b2],
+            &[g2],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken2.iter().any(|x| x.id == b1_id));
+        assert!(broken2.iter().any(|x| x.id == b2_id));
+        assert!(!broken2.iter().any(|x| x.id == c_id));
+        assert_eq!(st2[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st2[0].missing_members, vec![custom_proxy_mihomo_name(b1_id)]);
+
+        // Case 3: All members broken C -> G -> [B (dialer: Missing)]
+        let g3 = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(b_id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val3: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (broken3, st3) = inject_custom_proxies_and_groups(
+            val3.as_mapping_mut().unwrap(),
+            &[c.clone(), b],
+            &[g3],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken3.iter().any(|x| x.id == b_id));
+        assert!(broken3.iter().any(|x| x.id == c_id));
+        assert_eq!(st3[0].state, CustomProxyGroupRuntimeState::Broken);
+
+        // Case 4: Cycle C -> G -> [A (healthy), C]
+        let g4 = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(a_id), custom_proxy_mihomo_name(c_id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val4: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (broken4, st4) = inject_custom_proxies_and_groups(
+            val4.as_mapping_mut().unwrap(),
+            &[c, a],
+            &[g4],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken4.iter().any(|x| x.id == c_id));
+        assert_eq!(st4[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st4[0].missing_members, vec![custom_proxy_mihomo_name(c_id)]);
+    }
+
+    #[tokio::test]
+    async fn p2_5_restore_from_backup_rolls_back_custom_proxy_groups_on_reload_failure() {
+        let dir = std::env::temp_dir().join(format!("antlane-p2-5-rb-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("mihomo.json"), Arc::new(AtomicU32::new(0)));
+
+        let prev_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "PrevGroup".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec!["SubHK".to_string()],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let new_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "NewGroup".to_string(),
+            group_type: CustomProxyGroupType::UrlTest,
+            members: vec!["SubJP".to_string()],
+            interval_secs: Some(120),
+            tolerance_ms: Some(50),
+        };
+        mgr.set_initial_custom_proxy_groups(vec![prev_group.clone()]);
+        let mut existing_cfg = MihomoConfig::default();
+        existing_cfg.enabled = true;
+        mgr.set_config_for_test(existing_cfg);
+
+        let mut restored_cfg = MihomoConfig::default();
+        restored_cfg.enabled = true;
+        mgr.inject_next_reload_failure("injected p2-5 backup reload failure");
+        let life = mgr.lifecycle_lock.lock().await;
+        let err = mgr
+            .restore_from_backup_with_split_direct_locked(
+                &life,
+                restored_cfg,
+                None,
+                None,
+                Vec::new(),
+                vec![new_group],
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                WslProxyConfig::default(),
+                Vec::new(),
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        drop(life);
+
+        assert!(
+            err.to_string().contains("injected p2-5 backup reload failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            *mgr.custom_proxy_groups.read().unwrap(),
+            vec![prev_group],
+            "MihomoManager must atomically roll back custom_proxy_groups on restore reload failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p1_1_broken_colliding_custom_group_blocks_all_direct_bindings() {
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+proxy-groups:
+  - name: Relay
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,Relay
+"#;
+        let colliding_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Relay".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let app_rule_id = Uuid::new_v4();
+        let ks_rule_id = Uuid::new_v4();
+        let listener_id = Uuid::new_v4();
+        let bindings = vec![
+            RuleTargetBinding {
+                rule_id: app_rule_id,
+                target: "Relay".to_string(),
+            },
+            RuleTargetBinding {
+                rule_id: ks_rule_id,
+                target: "Relay".to_string(),
+            },
+        ];
+        let ks_rules = vec![KillSwitchRulePolicy {
+            rule_id: ks_rule_id,
+            target: Some("Relay".to_string()),
+            allow_quic: false,
+        }];
+        let sys_upd = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("Relay".to_string()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        let wsl = WslProxyConfig {
+            enabled: true,
+            target_override: Some("Relay".to_string()),
+            fallback_proxy_id: None,
+            ..WslProxyConfig::default()
+        };
+        let listener = CustomListenerConfig {
+            id: listener_id,
+            name: "InRelay".to_string(),
+            enabled: true,
+            protocol: antlane_common::InboundListenerProtocol::Mixed,
+            port: 39450,
+            listen_scope: antlane_common::InboundListenScope::Loopback,
+            udp: true,
+            username: None,
+            password: None,
+            target_override: Some("Relay".to_string()),
+            bypass_lan: false,
+            fail_closed: true,
+        };
+
+        let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let mut used = HashSet::from([39001u16, 39002u16]);
+        let mut next_port = 39100u16;
+        let built = build_runtime_yaml_inner_with_nrpt(
+            val.as_mapping_mut().unwrap(),
+            true,
+            &MihomoConfig::default(),
+            true,
+            39001,
+            "pass",
+            39002,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &bindings,
+            &ks_rules,
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &sys_upd,
+            None,
+            &wsl,
+            &[],
+            false,
+            None,
+            None,
+            &[listener],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            &[colliding_group],
+            false,
+            &mut used,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .expect("build_runtime_yaml_inner_with_nrpt should fail closed without crashing");
+
+        assert_eq!(
+            built.custom_proxy_group_statuses[0].state,
+            CustomProxyGroupRuntimeState::Broken
+        );
+        assert!(
+            !built.target_ports.contains_key("Relay"),
+            "app rule must not bind to colliding subscription Relay group"
+        );
+        assert!(
+            !built.ks_target_ports.contains_key("Relay"),
+            "kill switch rule must not bind to colliding subscription Relay group"
+        );
+        assert!(built.stale_rule_ids.contains(&app_rule_id));
+        assert!(built.stale_rule_ids.contains(&ks_rule_id));
+        assert!(built.system_updater_target_stale);
+        assert!(built.wsl_target_stale);
+        let lr = built
+            .custom_listeners_runtime
+            .iter()
+            .find(|l| l.id == listener_id)
+            .expect("custom listener runtime status missing");
+        assert!(lr.target_stale);
+        assert!(lr.blocked_by_fail_closed);
+
+        // DNS outbound strategy must also skip broken colliding group name
+        let broken_ci = broken_custom_group_names_ci_from_statuses(&built.custom_proxy_group_statuses);
+        let dns_strat = determine_dns_outbound_strategy_with_broken_groups(
+            val.as_mapping().unwrap(),
+            &MihomoConfig::default(),
+            &bindings,
+            &[],
+            &LiveProxySelections::default(),
+            &broken_ci,
+        );
+        assert!(
+            !matches!(dns_strat, DnsOutboundStrategy::PinnedProxy(ref t) if t.eq_ignore_ascii_case("Relay")),
+            "DNS strategy must not pin to broken colliding Relay group: {dns_strat:?}"
+        );
+    }
+
+    #[test]
+    fn r2_p2_1_nested_custom_group_degradation_is_order_independent() {
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+rules:
+  - MATCH,SubHK
+"#;
+        let a_id = Uuid::new_v4();
+        let c_id = Uuid::new_v4();
+        let a = p1_test_socks_proxy(a_id, "A", 1081, None);
+        let c = p1_test_socks_proxy(c_id, "C", 1082, Some("Outer"));
+        let inner = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Inner".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["MissingRelay".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let outer = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Outer".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(a_id), "Inner".to_string()],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+
+        for groups in [
+            vec![inner.clone(), outer.clone()],
+            vec![outer.clone(), inner.clone()],
+        ] {
+            let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+            let root = val.as_mapping_mut().unwrap();
+            let (broken_p, statuses) = inject_custom_proxies_and_groups(
+                root,
+                &[c.clone(), a.clone()],
+                &groups,
+                DEFAULT_DELAY_TEST_URL,
+            );
+            assert!(broken_p.is_empty(), "C must stay healthy for ordering {groups:?}: {broken_p:?}");
+            let st_inner = statuses.iter().find(|s| s.name == "Inner").unwrap();
+            let st_outer = statuses.iter().find(|s| s.name == "Outer").unwrap();
+            assert_eq!(st_inner.state, CustomProxyGroupRuntimeState::Broken);
+            assert_eq!(st_outer.state, CustomProxyGroupRuntimeState::Degraded);
+            assert_eq!(st_outer.missing_members, vec!["Inner".to_string()]);
+            let c_map = find_static_proxy_mapping(root, &custom_proxy_mihomo_name(c_id)).unwrap();
+            assert_eq!(
+                mapping_get_ci(c_map, "dialer-proxy").and_then(Value::as_str),
+                Some("Outer")
+            );
+        }
+
+        // 3-level nesting: [Outer, Mid, Inner] where Inner -> [MissingRelay], Mid -> [Inner], Outer -> [A, Mid]
+        let mid = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Mid".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["Inner".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let outer3 = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Outer".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(a_id), "Mid".to_string()],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val3: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root3 = val3.as_mapping_mut().unwrap();
+        let (broken3, st3) = inject_custom_proxies_and_groups(
+            root3,
+            &[c, a],
+            &[outer3, mid, inner],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken3.is_empty(), "C must stay healthy for 3-level nesting: {broken3:?}");
+        assert_eq!(
+            st3.iter().find(|s| s.name == "Inner").unwrap().state,
+            CustomProxyGroupRuntimeState::Broken
+        );
+        assert_eq!(
+            st3.iter().find(|s| s.name == "Mid").unwrap().state,
+            CustomProxyGroupRuntimeState::Broken
+        );
+        let st_outer3 = st3.iter().find(|s| s.name == "Outer").unwrap();
+        assert_eq!(st_outer3.state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st_outer3.missing_members, vec!["Mid".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn r2_p2_2_restore_from_backup_preflight_validates_new_custom_group_with_cross_profile_node() {
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if !bin.is_file() {
+            println!("SKIP r2_p2_2_restore_from_backup_preflight_validates_new_custom_group_with_cross_profile_node: bundled mihomo.exe not present");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("antlane-r2-p2-2-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("mihomo.json"), Arc::new(AtomicU32::new(0)));
+
+        let prof_a_id = Uuid::new_v4();
+        let prof_b_id = Uuid::new_v4();
+        let prof_a_yaml = r#"
+proxies:
+  - name: NodeA
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+rules:
+  - MATCH,NodeA
+"#;
+        let prof_b_yaml = r#"
+proxies:
+  - name: NodeB
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+rules:
+  - MATCH,NodeB
+"#;
+        let xp_member = cross_profile_node_mihomo_name(prof_b_id, "NodeB").unwrap();
+        let restored_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "RestoredGroup".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![xp_member],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut reg = MihomoProfileRegistry::default();
+        reg.active_profile_id = Some(prof_a_id);
+        reg.profiles.push(MihomoProfile {
+            id: prof_a_id,
+            name: "ProfA".to_string(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 1000,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        });
+        reg.profiles.push(MihomoProfile {
+            id: prof_b_id,
+            name: "ProfB".to_string(),
+            source_type: ProfileSourceType::Local,
+            url: None,
+            user_agent: None,
+            update_interval_minutes: 0,
+            use_proxy_for_update: false,
+            updated_at_ms: 1000,
+            subscription_info: None,
+            home_page: None,
+            last_error: None,
+        });
+        let mut yaml_files = HashMap::new();
+        yaml_files.insert(prof_a_id, prof_a_yaml.to_string());
+        yaml_files.insert(prof_b_id, prof_b_yaml.to_string());
+
+        let bin_canonical = fs::canonicalize(&bin).expect("canonicalize mihomo.exe");
+        let bin_str = bin_canonical.to_string_lossy();
+        let clean_bin = bin_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&bin_str)
+            .to_string();
+        let mut existing_cfg = MihomoConfig::default();
+        existing_cfg.custom_binary_path = Some(clean_bin.clone());
+        mgr.set_config_for_test(existing_cfg);
+
+        let mut restored_cfg = MihomoConfig::default();
+        restored_cfg.enabled = false; // triggers pre-flight validate_candidate_runtime_yaml_with_overrides_flag with real mihomo.exe -t without spawning daemon
+        restored_cfg.custom_binary_path = Some(clean_bin);
+        restored_cfg.active_profile_id = Some(prof_a_id);
+        restored_cfg.active_profile_name = Some("ProfA".to_string());
+        restored_cfg.custom_rules = vec!["DOMAIN,example.com,RestoredGroup".to_string()];
+
+        // Negative control: prove real mihomo.exe -t actually executes and rejects missing target
+        let mut bad_cfg = restored_cfg.clone();
+        bad_cfg.custom_rules = vec!["DOMAIN,example.com,DefinitelyMissingGroup".to_string()];
+        let life = mgr.lifecycle_lock.lock().await;
+        let bad_err = mgr
+            .restore_from_backup_with_split_direct_locked(
+                &life,
+                bad_cfg,
+                Some((reg.clone(), yaml_files.clone())),
+                None,
+                Vec::new(),
+                vec![restored_group.clone()],
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                WslProxyConfig::default(),
+                Vec::new(),
+                true,
+                true,
+                None,
+            )
+            .await
+            .expect_err("negative control with DefinitelyMissingGroup must fail real mihomo -t");
+        assert!(
+            bad_err.to_string().contains("mihomo 配置校验失败 (exit 1)"),
+            "expected real mihomo -t validation failure, got: {bad_err}"
+        );
+
+        let warnings = mgr
+            .restore_from_backup_with_split_direct_locked(
+                &life,
+                restored_cfg,
+                Some((reg, yaml_files)),
+                None,
+                Vec::new(),
+                vec![restored_group.clone()],
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                WslProxyConfig::default(),
+                Vec::new(),
+                true,
+                true,
+                None,
+            )
+            .await
+            .expect("backup restore pre-flight mihomo -t must succeed for new RestoredGroup referencing cross-profile NodeB");
+        drop(life);
+        assert!(warnings.is_empty(), "unexpected restore warnings: {warnings:?}");
+        assert_eq!(*mgr.custom_proxy_groups.read().unwrap(), vec![restored_group]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r3_p1_1_custom_rules_targeting_broken_colliding_group_rewrite_to_reject() {
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+proxy-groups:
+  - name: Healthy
+    type: select
+    proxies:
+      - SubHK
+  - name: Relay
+    type: select
+    proxies:
+      - DIRECT
+  - name: src
+    type: select
+    proxies:
+      - DIRECT
+  - name: no-resolve
+    type: select
+    proxies:
+      - DIRECT
+sub-rules:
+  Relay:
+    - MATCH,DIRECT
+rules:
+  - MATCH,Relay
+"#;
+        let colliding_groups = vec![
+            CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "Relay".to_string(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec!["SubHK".to_string()],
+                interval_secs: None,
+                tolerance_ms: None,
+            },
+            CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "src".to_string(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec!["SubHK".to_string()],
+                interval_secs: None,
+                tolerance_ms: None,
+            },
+            CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "no-resolve".to_string(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec!["SubHK".to_string()],
+                interval_secs: None,
+                tolerance_ms: None,
+            },
+        ];
+        let broken_set = HashSet::from([
+            "relay".to_string(),
+            "src".to_string(),
+            "no-resolve".to_string(),
+        ]);
+        let direct_cases: &[(&str, Option<&str>, &str)] = &[
+            (
+                "DOMAIN,example.com,Relay",
+                Some("Relay"),
+                "DOMAIN,example.com,REJECT",
+            ),
+            (
+                "DOMAIN,example.com,Relay,no-resolve",
+                Some("Relay"),
+                "DOMAIN,example.com,REJECT,no-resolve",
+            ),
+            (
+                "DOMAIN,example.com,Healthy,no-resolve",
+                Some("Healthy"),
+                "DOMAIN,example.com,Healthy,no-resolve",
+            ),
+            (
+                "DOMAIN-SUFFIX,example.com,Relay,no-resolve",
+                Some("Relay"),
+                "DOMAIN-SUFFIX,example.com,REJECT,no-resolve",
+            ),
+            (
+                "PROCESS-NAME,app.exe,Relay,no-resolve",
+                Some("Relay"),
+                "PROCESS-NAME,app.exe,REJECT,no-resolve",
+            ),
+            (
+                "DST-PORT,443,Relay,no-resolve",
+                Some("Relay"),
+                "DST-PORT,443,REJECT,no-resolve",
+            ),
+            (
+                "IP-CIDR,1.1.1.0/24,Relay,src,no-resolve",
+                Some("Relay"),
+                "IP-CIDR,1.1.1.0/24,REJECT,src,no-resolve",
+            ),
+            (
+                "AND,((NETWORK,TCP),(DST-PORT,443)),Relay",
+                Some("Relay"),
+                "AND,((NETWORK,TCP),(DST-PORT,443)),REJECT",
+            ),
+            (
+                "OR,((NETWORK,TCP),(DST-PORT,80)),Relay",
+                Some("Relay"),
+                "OR,((NETWORK,TCP),(DST-PORT,80)),REJECT",
+            ),
+            (
+                "NOT,((DST-PORT,53)),Relay",
+                Some("Relay"),
+                "NOT,((DST-PORT,53)),REJECT",
+            ),
+            (
+                "PROCESS-NAME,App(1.exe,Relay",
+                Some("Relay"),
+                "PROCESS-NAME,App(1.exe,REJECT",
+            ),
+            (
+                r"PROCESS-NAME-REGEX,^App\(.*\.exe$,Relay",
+                Some("Relay"),
+                r"PROCESS-NAME-REGEX,^App\(.*\.exe$,REJECT",
+            ),
+            (
+                r"PROCESS-NAME-REGEX,^App[(].*\.exe$,Relay",
+                Some("Relay"),
+                r"PROCESS-NAME-REGEX,^App[(].*\.exe$,REJECT",
+            ),
+            (
+                r"PROCESS-NAME-REGEX,^App[0-9]{1,3}\.exe$,src",
+                Some("src"),
+                r"PROCESS-NAME-REGEX,^App[0-9]{1,3}\.exe$,REJECT",
+            ),
+            (
+                "DOMAIN-REGEX,^app[0-9]{1,3}$,no-resolve",
+                Some("no-resolve"),
+                "DOMAIN-REGEX,^app[0-9]{1,3}$,REJECT",
+            ),
+            (
+                "IP-CIDR,1.1.1.0/24,src,no-resolve",
+                Some("src"),
+                "IP-CIDR,1.1.1.0/24,REJECT,no-resolve",
+            ),
+            (
+                "MATCH,Relay,no-resolve",
+                Some("Relay"),
+                "MATCH,REJECT,no-resolve",
+            ),
+            ("MATCH,Relay,src", Some("Relay"), "MATCH,REJECT,src"),
+            (
+                "DOMAIN,keep.example.com,SubHK",
+                Some("SubHK"),
+                "DOMAIN,keep.example.com,SubHK",
+            ),
+            (
+                "SUB-RULE,(DOMAIN,a.com),Relay",
+                None,
+                "SUB-RULE,(DOMAIN,a.com),Relay",
+            ),
+            ("MATCH,Relay", Some("Relay"), "MATCH,REJECT"),
+        ];
+        for (rule, expected_target, expected_rewritten) in direct_cases {
+            assert_eq!(
+                extract_custom_rule_target(rule),
+                *expected_target,
+                "extract_custom_rule_target mismatch for {rule}"
+            );
+            assert_eq!(
+                rewrite_custom_rule_for_broken_groups(rule, &broken_set),
+                *expected_rewritten,
+                "rewrite_custom_rule_for_broken_groups mismatch for {rule}"
+            );
+        }
+        assert_eq!(
+            rewrite_custom_rule_for_broken_groups(
+                "DOMAIN,example.com,no-resolve",
+                &HashSet::from(["relay".to_string()]),
+            ),
+            "DOMAIN,example.com,no-resolve"
+        );
+
+        let mut cfg = MihomoConfig::default();
+        cfg.custom_rules = direct_cases
+            .iter()
+            .map(|(rule, _, _)| (*rule).to_string())
+            .collect();
+
+        let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let mut used = HashSet::from([39001u16, 39002u16]);
+        let mut next_port = 39100u16;
+        let built = build_runtime_yaml_inner_with_nrpt(
+            val.as_mapping_mut().unwrap(),
+            true,
+            &cfg,
+            true,
+            39001,
+            "pass",
+            39002,
+            "secret",
+            None,
+            false,
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            &[],
+            &LiveProxySelections::default(),
+            &SystemUpdaterProxyConfig::default(),
+            None,
+            &WslProxyConfig::default(),
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            false,
+            None,
+            &crate::nrpt::NrptSnapshot::default(),
+            &[],
+            &colliding_groups,
+            false,
+            &mut used,
+            |_| {
+                let p = next_port;
+                next_port += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+
+        let parsed: Value = serde_yaml::from_str(&built.yaml).unwrap();
+        let rules: Vec<&str> = mapping_get_ci(parsed.as_mapping().unwrap(), "rules")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for (idx, (_, _, expected_rewritten)) in direct_cases.iter().enumerate() {
+            assert_eq!(rules[idx], *expected_rewritten, "rule[{idx}] mismatch");
+        }
+
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("runtime")
+            .join("mihomo")
+            .join("x64")
+            .join("mihomo.exe");
+        if bin.is_file() {
+            let dir = std::env::temp_dir().join(format!("antlane-r5-p2-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let candidate = dir.join("runtime.r5.candidate.yaml");
+            validate_yaml_with_binary(&bin, &dir, &candidate, &built.yaml)
+                .await
+                .expect("mihomo -t should accept rewritten custom rules");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn r3_p2_1_preview_effective_yaml_warnings_uses_injected_preview_root_consistently() {
+        let dir = std::env::temp_dir().join(format!("antlane-r3-p2-1-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("mihomo.json"), Arc::new(AtomicU32::new(0)));
+
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+proxy-groups:
+  - name: Relay
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,Relay
+"#;
+        let good_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "GoodGroup".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let colliding_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Relay".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        mgr.set_initial_custom_proxy_groups(vec![good_group, colliding_group]);
+
+        let good_rule = antlane_common::AppRule {
+            id: Uuid::new_v4(),
+            name: "GoodRule".to_string(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: "good.exe".to_string(),
+            include_children: false,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("GoodGroup".to_string()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+        let good_default = antlane_common::DefaultAppPolicy::Proxy {
+            mihomo_target: Some("GoodGroup".to_string()),
+            allow_quic: false,
+        };
+        let mut good_sels = HashMap::new();
+        good_sels.insert("GoodGroup".to_string(), "SubHK".to_string());
+        let ok_warnings = mgr.preview_effective_yaml_warnings(
+            Some(sub_yaml),
+            &[good_rule],
+            &good_default,
+            &good_sels,
+        );
+        assert!(
+            ok_warnings.is_empty(),
+            "healthy custom group must produce zero preview warnings, got: {ok_warnings:?}"
+        );
+
+        let bad_rule = antlane_common::AppRule {
+            id: Uuid::new_v4(),
+            name: "BadRule".to_string(),
+            enabled: true,
+            match_mode: antlane_common::MatchMode::ProcessName,
+            pattern: "bad.exe".to_string(),
+            include_children: false,
+            kill_switch: false,
+            action: antlane_common::RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            mihomo_target: Some("Relay".to_string()),
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+        let bad_default = antlane_common::DefaultAppPolicy::Proxy {
+            mihomo_target: Some("Relay".to_string()),
+            allow_quic: false,
+        };
+        let mut bad_sels = HashMap::new();
+        bad_sels.insert("Relay".to_string(), "DIRECT".to_string());
+        let bad_warnings = mgr.preview_effective_yaml_warnings(
+            Some(sub_yaml),
+            &[bad_rule],
+            &bad_default,
+            &bad_sels,
+        );
+        assert_eq!(
+            bad_warnings.len(),
+            3,
+            "expected warnings for rule, default_policy, and group_selections on colliding Relay, got: {bad_warnings:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,7 @@
 use crate::config::{
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeStatus, AutomationRuntimeSummary,
-    CustomListenerConfig, CustomListenerRuntimeStatus, DefaultAppPolicy, DirectBypassConfig,
+    CustomListenerConfig, CustomListenerRuntimeStatus, CustomProxyGroupConfig,
+    CustomProxyGroupType, DefaultAppPolicy, DirectBypassConfig,
     DnsEnhancedMode, DnsNameserverPolicyEntry, DnsProxyScope, GroupSelectionsState,
     InboundListenScope, InboundListenerProtocol, LanGuardReason, MihomoConfig, MihomoDnsConfig,
     MihomoLogLevel, MihomoMode,
@@ -660,6 +661,25 @@ pub struct BrokenCustomProxyInfo {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomProxyGroupRuntimeState {
+    Healthy,
+    Degraded,
+    Broken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProxyGroupRuntimeStatus {
+    pub id: Uuid,
+    pub name: String,
+    pub state: CustomProxyGroupRuntimeState,
+    #[serde(default)]
+    pub missing_members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedCustomProxyPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -726,6 +746,8 @@ pub struct MihomoStatus {
     pub stale_rule_bindings: Vec<Uuid>,
     #[serde(default)]
     pub broken_custom_proxies: Vec<BrokenCustomProxyInfo>,
+    #[serde(default)]
+    pub custom_proxy_group_statuses: Vec<CustomProxyGroupRuntimeStatus>,
     #[serde(default)]
     pub direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     #[serde(default)]
@@ -876,6 +898,8 @@ pub struct EngineStatus {
     #[serde(default)]
     pub privileged_proxy_ids: Vec<Uuid>,
     #[serde(default)]
+    pub privileged_custom_proxy_group_ids: Vec<Uuid>,
+    #[serde(default)]
     pub custom_listener_auth_ids: Vec<Uuid>,
     #[serde(default)]
     pub user_scoped: bool,
@@ -960,6 +984,22 @@ pub struct UserProxyInfo {
     pub privileged_bound: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserCustomProxyGroupInfo {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub group_type: CustomProxyGroupType,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_ms: Option<u32>,
+    #[serde(default)]
+    pub privileged_bound: bool,
+}
+
 /// Scoped built-in core status exposed to standard-user sessions.
 /// Omits process PID, filesystem paths, internal listener ports, stale rule IDs,
 /// and custom DNS upstream / filter lists.
@@ -993,6 +1033,8 @@ pub struct UserMihomoStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub broken_custom_proxies: Vec<BrokenCustomProxyInfo>,
+    #[serde(default)]
+    pub custom_proxy_group_statuses: Vec<CustomProxyGroupRuntimeStatus>,
     #[serde(default)]
     pub telemetry: MihomoTelemetry,
     pub mode: MihomoMode,
@@ -1077,6 +1119,8 @@ pub struct UserEngineStatus {
     #[serde(default)]
     pub proxies: Vec<UserProxyInfo>,
     #[serde(default)]
+    pub custom_proxy_groups: Vec<UserCustomProxyGroupInfo>,
+    #[serde(default)]
     pub custom_listeners: Vec<RedactedCustomListenerInfo>,
     #[serde(default)]
     pub upstream_health: HashMap<Uuid, ProxyHealthStatus>,
@@ -1135,6 +1179,7 @@ impl Default for UserEngineStatus {
             total_blocked: 0,
             default_proxy_id: None,
             proxies: Vec::new(),
+            custom_proxy_groups: Vec::new(),
             custom_listeners: Vec::new(),
             upstream_health: HashMap::new(),
             started_at_ms: 0,
@@ -1197,6 +1242,25 @@ impl EngineStatus {
             })
             .collect();
 
+        let mut privileged_custom_proxy_group_ids = Vec::new();
+        let custom_proxy_groups = u
+            .custom_proxy_groups
+            .into_iter()
+            .map(|g| {
+                if g.privileged_bound {
+                    privileged_custom_proxy_group_ids.push(g.id);
+                }
+                CustomProxyGroupConfig {
+                    id: g.id,
+                    name: g.name,
+                    group_type: g.group_type,
+                    members: g.members,
+                    interval_secs: g.interval_secs,
+                    tolerance_ms: g.tolerance_ms,
+                }
+            })
+            .collect();
+
         let mut custom_listener_auth_ids = Vec::new();
         let custom_listeners = u
             .custom_listeners
@@ -1253,6 +1317,7 @@ impl EngineStatus {
             total_proxied: Some(u.total_proxied),
             total_blocked: Some(u.total_blocked),
             privileged_proxy_ids,
+            privileged_custom_proxy_group_ids,
             custom_listener_auth_ids,
             user_scoped: true,
             detected_default_gateways: Vec::new(),
@@ -1261,6 +1326,7 @@ impl EngineStatus {
                 default_proxy_id: u.default_proxy_id,
                 default_app_policy: u.active_default_policy.clone(),
                 proxies,
+                custom_proxy_groups,
                 rules: Vec::new(),
                 block_ipv6_on_proxy: u.block_ipv6_on_proxy,
                 scan_app_dir_for_kill_switch: true,
@@ -1316,6 +1382,7 @@ impl EngineStatus {
                 internal_dns_ready: mihomo.internal_dns_ready,
                 nrpt_synced_policies: Vec::new(),
                 broken_custom_proxies: mihomo.broken_custom_proxies,
+                custom_proxy_group_statuses: mihomo.custom_proxy_group_statuses,
                 controller_port: None,
                 mixed_port: mihomo.mixed_port,
                 mixed_listen_addr: mihomo.mixed_listen_addr,
@@ -1769,6 +1836,8 @@ pub enum IpcRequest {
     SaveProxyV2 { proxy: ProxyServerConfig },
     SaveProxyV3 { proxy: ProxyServerConfig },
     DeleteProxy { proxy_id: Uuid },
+    SaveCustomProxyGroup { group: CustomProxyGroupConfig },
+    DeleteCustomProxyGroup { group_id: Uuid },
     ParseCustomProxyNode { input: String },
     TestProxy { proxy: ProxyServerConfig },
     TestProxyV2 { proxy: ProxyServerConfig },
@@ -2118,6 +2187,8 @@ impl IpcRequest {
             | Self::SaveProxyV2 { .. }
             | Self::SaveProxyV3 { .. }
             | Self::DeleteProxy { .. }
+            | Self::SaveCustomProxyGroup { .. }
+            | Self::DeleteCustomProxyGroup { .. }
             | Self::TestProxy { .. }
             | Self::TestProxyV2 { .. }
             | Self::TestProxyV3 { .. }

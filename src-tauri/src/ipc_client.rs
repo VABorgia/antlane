@@ -97,6 +97,8 @@ fn timeout_for_request(req: &IpcRequest) -> Duration {
         | IpcRequest::SaveProxyV2 { .. }
         | IpcRequest::SaveProxyV3 { .. }
         | IpcRequest::DeleteProxy { .. }
+        | IpcRequest::SaveCustomProxyGroup { .. }
+        | IpcRequest::DeleteCustomProxyGroup { .. }
         | IpcRequest::SaveSystemUpdaterConfig { .. }
         | IpcRequest::SaveWslProxyConfig { .. }
         | IpcRequest::SaveCustomListeners { .. }
