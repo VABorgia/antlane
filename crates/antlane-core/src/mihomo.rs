@@ -2458,31 +2458,24 @@ fn locate_custom_rule_target_span(rule: &str) -> Option<(usize, usize)> {
             .unwrap_or(rule.len());
         return Some((start, end));
     }
-    let accepts_trailing_modifiers = rule_type.eq_ignore_ascii_case("IP-CIDR")
-        || rule_type.eq_ignore_ascii_case("IP-CIDR6")
-        || rule_type.eq_ignore_ascii_case("IP-SUFFIX")
-        || rule_type.eq_ignore_ascii_case("IP-ASN")
-        || rule_type.eq_ignore_ascii_case("GEOIP")
-        || rule_type.eq_ignore_ascii_case("RULE-SET")
-        || rule_type.eq_ignore_ascii_case("SRC-IP-CIDR")
-        || rule_type.eq_ignore_ascii_case("SRC-IP-SUFFIX")
-        || rule_type.eq_ignore_ascii_case("SRC-IP-ASN")
-        || rule_type.eq_ignore_ascii_case("SRC-GEOIP");
-    if accepts_trailing_modifiers {
-        let second_comma_rel = rule[first_comma + 1..].find(',')?;
-        let second_comma = first_comma + 1 + second_comma_rel;
-        let start = second_comma + 1;
-        let end = rule[start..]
-            .find(',')
-            .map(|rel| start + rel)
-            .unwrap_or(rule.len());
-        return Some((start, end));
+    let rule_type_upper = rule_type.to_ascii_uppercase();
+    if rule_type_upper.ends_with("-REGEX")
+        || matches!(rule_type_upper.as_str(), "AND" | "OR" | "NOT")
+    {
+        let last_comma = rule.rfind(',')?;
+        if last_comma <= first_comma {
+            return None;
+        }
+        return Some((last_comma + 1, rule.len()));
     }
-    let last_comma = rule.rfind(',')?;
-    if last_comma <= first_comma {
-        return None;
-    }
-    Some((last_comma + 1, rule.len()))
+    let second_comma_rel = rule[first_comma + 1..].find(',')?;
+    let second_comma = first_comma + 1 + second_comma_rel;
+    let start = second_comma + 1;
+    let end = rule[start..]
+        .find(',')
+        .map(|rel| start + rel)
+        .unwrap_or(rule.len());
+    Some((start, end))
 }
 
 fn rewrite_custom_rule_for_broken_groups(
@@ -87233,6 +87226,10 @@ proxies:
     cipher: aes-128-gcm
     password: pw
 proxy-groups:
+  - name: Healthy
+    type: select
+    proxies:
+      - SubHK
   - name: Relay
     type: select
     proxies:
@@ -87289,6 +87286,31 @@ rules:
                 "DOMAIN,example.com,REJECT",
             ),
             (
+                "DOMAIN,example.com,Relay,no-resolve",
+                Some("Relay"),
+                "DOMAIN,example.com,REJECT,no-resolve",
+            ),
+            (
+                "DOMAIN,example.com,Healthy,no-resolve",
+                Some("Healthy"),
+                "DOMAIN,example.com,Healthy,no-resolve",
+            ),
+            (
+                "DOMAIN-SUFFIX,example.com,Relay,no-resolve",
+                Some("Relay"),
+                "DOMAIN-SUFFIX,example.com,REJECT,no-resolve",
+            ),
+            (
+                "PROCESS-NAME,app.exe,Relay,no-resolve",
+                Some("Relay"),
+                "PROCESS-NAME,app.exe,REJECT,no-resolve",
+            ),
+            (
+                "DST-PORT,443,Relay,no-resolve",
+                Some("Relay"),
+                "DST-PORT,443,REJECT,no-resolve",
+            ),
+            (
                 "IP-CIDR,1.1.1.0/24,Relay,src,no-resolve",
                 Some("Relay"),
                 "IP-CIDR,1.1.1.0/24,REJECT,src,no-resolve",
@@ -87297,6 +87319,16 @@ rules:
                 "AND,((NETWORK,TCP),(DST-PORT,443)),Relay",
                 Some("Relay"),
                 "AND,((NETWORK,TCP),(DST-PORT,443)),REJECT",
+            ),
+            (
+                "OR,((NETWORK,TCP),(DST-PORT,80)),Relay",
+                Some("Relay"),
+                "OR,((NETWORK,TCP),(DST-PORT,80)),REJECT",
+            ),
+            (
+                "NOT,((DST-PORT,53)),Relay",
+                Some("Relay"),
+                "NOT,((DST-PORT,53)),REJECT",
             ),
             (
                 "PROCESS-NAME,App(1.exe,Relay",
