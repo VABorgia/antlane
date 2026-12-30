@@ -4271,7 +4271,6 @@ impl SharedInterceptorState {
         cfg: &AppConfig,
     ) -> Option<u64> {
         let target = mihomo_target.map(str::trim).filter(|s| !s.is_empty())?;
-        let custom_id = parse_custom_proxy_mihomo_name(target)?;
         let mut hasher = Sha256::new();
         let mut visited_proxies = std::collections::HashSet::new();
         let mut visited_groups = std::collections::HashSet::new();
@@ -4282,7 +4281,15 @@ impl SharedInterceptorState {
             Group(Uuid, usize),
         }
 
-        let mut stack = vec![Work::Proxy(custom_id, 0)];
+        let initial_work = if let Some(custom_id) = parse_custom_proxy_mihomo_name(target) {
+            Work::Proxy(custom_id, 0)
+        } else if let Some(group) = cfg.find_custom_proxy_group_by_name(target) {
+            Work::Group(group.id, 0)
+        } else {
+            return None;
+        };
+
+        let mut stack = vec![initial_work];
         while let Some(item) = stack.pop() {
             match item {
                 Work::Proxy(cid, depth) => {
@@ -26716,5 +26723,235 @@ mod tests {
         cfg.proxies[0].port = 2080;
         let fp4 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
         assert_ne!(fp3, fp4);
+    }
+
+    #[test]
+    fn p2_6_direct_custom_group_fingerprint_and_tcp_flow_revocation() {
+        use antlane_common::{
+            custom_proxy_mihomo_name, AppRule, CustomProxyGroupConfig, CustomProxyGroupType,
+        };
+        struct DummySink;
+        impl EventSink for DummySink {
+            fn emit(&self, _event: ConnectionEvent) {}
+        }
+        let member_id = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let rule_id = Uuid::new_v4();
+        let group_name = "中转入口";
+        let member_target = custom_proxy_mihomo_name(member_id);
+
+        let builtin_proxy = ProxyServerConfig {
+            id: BUILTIN_MIHOMO_PROXY_ID,
+            name: "Builtin".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 19080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        let member_proxy = ProxyServerConfig {
+            id: member_id,
+            name: "Self-HK".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        let group = CustomProxyGroupConfig {
+            id: group_id,
+            name: group_name.into(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![member_target],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let rule = AppRule {
+            id: rule_id,
+            name: "DirectGroupRule".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "nonexistent-custom-group-flow.exe".into(),
+            include_children: true,
+            kill_switch: true,
+            mihomo_target: Some(group_name.into()),
+            action: RuleAction::Proxy {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            },
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            exit_guard: None,
+            process_filter: None,
+        };
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(member_proxy);
+        cfg.custom_proxy_groups.push(group);
+        cfg.rules.push(rule.clone());
+
+        let initial_fp =
+            SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &cfg);
+        assert!(initial_fp.is_some(), "direct custom proxy group target must produce fingerprint");
+
+        // Verify mutations change fingerprint
+        {
+            let mut c = cfg.clone();
+            c.custom_proxy_groups[0].members.push("SubHK".into());
+            assert_ne!(
+                SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &c),
+                initial_fp
+            );
+        }
+        {
+            let mut c = cfg.clone();
+            c.custom_proxy_groups[0].group_type = CustomProxyGroupType::UrlTest;
+            assert_ne!(
+                SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &c),
+                initial_fp
+            );
+        }
+        {
+            let mut c = cfg.clone();
+            c.custom_proxy_groups[0].interval_secs = Some(120);
+            assert_ne!(
+                SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &c),
+                initial_fp
+            );
+        }
+        {
+            let mut c = cfg.clone();
+            c.custom_proxy_groups[0].tolerance_ms = Some(60);
+            assert_ne!(
+                SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(group_name), &c),
+                initial_fp
+            );
+        }
+
+        // Verify live TCP flow revocation when group or its member proxy changes
+        let mut health = std::collections::HashMap::new();
+        health.insert(
+            BUILTIN_MIHOMO_PROXY_ID,
+            ProxyHealthStatus {
+                proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                healthy: true,
+                latency_ms: Some(10),
+                last_checked_ms: 100,
+                last_error: None,
+            },
+        );
+        let mut target_ports = std::collections::HashMap::new();
+        target_ports.insert(group_name.to_string(), 31010);
+
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
+        let state = SharedInterceptorState {
+            config: RwLock::new(cfg.clone()),
+            health: RwLock::new(health),
+            process_tree: Arc::new(ProcessTreeTracker::new()),
+            service_resolver: Arc::new(ServicePidResolver::new()),
+            nat_table: Arc::new(NatTable::new()),
+            socket_pids: DashMap::new(),
+            udp_flow_pids: DashMap::new(),
+            flow_layer_active: AtomicBool::new(false),
+            tcp_bypass: DashMap::new(),
+            ipv6_udp_bypass: Ipv6UdpBypassCache::new(),
+            udp_policies: UdpPolicyCache::new(),
+            udp_relays: UdpRelayCache::new(),
+            policy_tx,
+            counters: InterceptorCounters::default(),
+            event_sink: Arc::new(DummySink),
+            next_event_id: AtomicU64::new(0),
+            next_flow_id: AtomicU64::new(0),
+            self_pid: std::process::id(),
+            mihomo_pid: Arc::new(AtomicU32::new(0)),
+            mihomo_proxy: RwLock::new(Some(builtin_proxy)),
+            mihomo_target_ports: RwLock::new(target_ports.clone()),
+            mihomo_quic_rules_port: RwLock::new(None),
+            mihomo_ks_rules_port: RwLock::new(None),
+            mihomo_ks_quic_rules_port: RwLock::new(None),
+            mihomo_ks_target_ports: RwLock::new(target_ports),
+            mihomo_split_direct_port: RwLock::new(None),
+            exit_guard_states: RwLock::new(std::collections::HashMap::new()),
+            active_udp_relay_tasks: DashMap::new(),
+            udp_global_revoke_epoch: AtomicU64::new(0),
+            udp_rule_revoke_epochs: DashMap::new(),
+            mihomo_direct_blocked_rules: RwLock::new(std::collections::HashMap::new()),
+            mihomo_ks_strict_epoch: AtomicU64::new(0),
+            mihomo_system_updater_port: RwLock::new(None),
+            mihomo_system_updater_route: RwLock::new(None),
+            default_gateways: RwLock::new(Some(Vec::new())),
+            compiled_lan_targets: RwLock::new(Vec::new()),
+            direct_bypass_log_last: BoundedLogDedupCache::new(),
+            ipv6_log_last: BoundedLogDedupCache::new(),
+            dns_state: RwLock::new(RuntimeDnsState::default()),
+            dns_inflight: DashMap::new(),
+            next_dns_tx_id: AtomicU16::new(1),
+            dns_log_last: BoundedLogDedupCache::new(),
+            dns_forward_tx: RwLock::new(None),
+            wsl: WslState::default(),
+            active_preset_id: RwLock::new(None),
+            dns_ech_cache: DnsEchCache::default(),
+            traffic_stats: TrafficStatsCollector::new_in_memory(),
+        };
+
+        let flow = NatFlowEntry {
+            flow_id: 9,
+            orig_dst_port: 443,
+            if_idx: 1,
+            sub_if_idx: 0,
+            proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+            rule_id,
+            rule_name: rule.name,
+            mihomo_target: Some(group_name.into()),
+            upstream_fingerprint: initial_fp,
+            rule_match_mode: rule.match_mode,
+            rule_pattern: AppConfig::normalize_pattern(rule.match_mode, &rule.pattern),
+            pid: u32::MAX - 3,
+            process_name: "nonexistent-custom-group-flow.exe".into(),
+            process_path: String::new(),
+            root_process_name: None,
+            direct_dns_port: None,
+            is_fake_ip_fallback: false,
+            preset_id: None,
+            process_creation_time: 0,
+            kill_switch: true,
+            ks_strict_epoch: 0,
+            created_at: Instant::now(),
+            lifecycle: Arc::new(FlowLifecycleState::new_attached()),
+        };
+        let dst = Ipv4Addr::new(93, 184, 216, 34);
+        assert!(is_tcp_flow_still_authorized(&state, &flow, dst));
+
+        // Mutating the custom group revokes the live TCP flow
+        {
+            let mut g = state.config.write().unwrap();
+            g.custom_proxy_groups[0].interval_secs = Some(180);
+        }
+        assert!(!is_tcp_flow_still_authorized(&state, &flow, dst));
+
+        // Restore group and mutate member proxy port -> also revokes the live TCP flow
+        {
+            let mut g = state.config.write().unwrap();
+            *g = cfg;
+            g.proxies[0].port = 2080;
+        }
+        assert!(!is_tcp_flow_still_authorized(&state, &flow, dst));
     }
 }

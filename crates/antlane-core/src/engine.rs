@@ -6018,6 +6018,7 @@ impl AntlaneEngine {
             } else {
                 next.push(proxy.clone());
             }
+            Self::validate_custom_proxy_group_graph_no_cycles(&next, &cfg.custom_proxy_groups)?;
             (prev, next, cfg.block_ipv6_on_proxy)
         };
 
@@ -6520,6 +6521,9 @@ impl AntlaneEngine {
         for g in groups {
             dfs(Node::Group(g.id), proxies, groups, &mut visiting, &mut done)?;
         }
+        for p in proxies {
+            dfs(Node::Proxy(p.id), proxies, groups, &mut visiting, &mut done)?;
+        }
         Ok(())
     }
 
@@ -6645,6 +6649,17 @@ impl AntlaneEngine {
                 *slot = group.clone();
             } else {
                 next.push(group.clone());
+            }
+            if !caller_elevated {
+                let mut candidate_cfg = cfg.clone();
+                candidate_cfg.custom_proxy_groups = next.clone();
+                let cand_priv_ids =
+                    self.collect_effective_privileged_custom_proxy_group_ids(&candidate_cfg);
+                if cand_priv_ids.contains(&group.id) {
+                    return Err(anyhow!(
+                        "目标自定义代理组名称或成员正被管理员策略、应用规则、系统更新、WSL 或监听器引用，非管理员模式禁止创建、重命名或修改，请以管理员身份重启 Antlane 后操作"
+                    ));
+                }
             }
             Self::validate_custom_proxy_group_graph_no_cycles(&cfg.proxies, &next)?;
             (prev, next, cfg.block_ipv6_on_proxy)
@@ -13075,9 +13090,6 @@ impl AntlaneEngine {
         let incoming_lan_guard_override = (prepared.automation.lan_guard.enabled
             && !prev_lan_guard_desired.0)
             .then_some((true, Some(LanGuardReason::Initializing)));
-        let prev_custom_proxy_groups = prev_app_config.custom_proxy_groups.clone();
-        self.mihomo
-            .set_initial_custom_proxy_groups(prepared.app_config.custom_proxy_groups.clone());
         let mihomo_restore_warnings = match self
             .mihomo
             .restore_from_backup_with_split_direct_locked(
@@ -13086,6 +13098,7 @@ impl AntlaneEngine {
                 profiles_arg,
                 templates_arg,
                 prepared.app_config.proxies.clone(),
+                prepared.app_config.custom_proxy_groups.clone(),
                 new_bindings,
                 new_ks_rules,
                 new_non_ks_allow_quic_auto,
@@ -13105,8 +13118,6 @@ impl AntlaneEngine {
                 w
             }
             Err(e) => {
-                self.mihomo
-                    .set_initial_custom_proxy_groups(prev_custom_proxy_groups);
                 self.sync_mihomo_runtime_to_state().await;
                 self.traffic_stats.update_custom_listener_names(
                     custom_listener_names_map(&self.state.config.read().unwrap().custom_listeners),
@@ -13589,10 +13600,16 @@ impl AntlaneEngine {
 
         let (all_upd_g, upd_gids) = self
             .mihomo
-            .collect_system_updater_reachable_custom_proxy_group_ids(&cfg.system_updater);
+            .collect_system_updater_reachable_custom_proxy_group_ids_for(
+                &cfg.system_updater,
+                &cfg.custom_proxy_groups,
+            );
         let (all_wsl_g, wsl_gids) = self
             .mihomo
-            .collect_wsl_reachable_custom_proxy_group_ids(&cfg.wsl_proxy);
+            .collect_wsl_reachable_custom_proxy_group_ids_for(
+                &cfg.wsl_proxy,
+                &cfg.custom_proxy_groups,
+            );
         if all_upd_g || all_wsl_g {
             group_ids.extend(cfg.custom_proxy_groups.iter().map(|g| g.id));
         } else {
@@ -37601,6 +37618,189 @@ rules:
             cfg.proxies[0] = cyc_hk;
         }
         assert!(engine.save_custom_proxy_group_for_caller(renamed.clone(), true).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn p1_1_standard_user_blocked_from_creating_or_renaming_privileged_custom_group() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-p1-1-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(tmp_dir.join("config.json"));
+
+        let hk = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Self-HK".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        engine
+            .save_proxy_with_ipc_version_for_caller(
+                hk.clone(),
+                ProxyIpcVersion::V3MultiProtocol,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Admin pins SystemUpdater to currently missing target "CorpRelay"
+        engine
+            .save_system_updater_config(SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("CorpRelay".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            })
+            .await
+            .unwrap();
+
+        // 1. Standard user cannot CREATE a new custom group named "CorpRelay"
+        let create_upd = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "CorpRelay".into(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(hk.id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        assert!(engine
+            .save_custom_proxy_group_for_caller(create_upd, false)
+            .await
+            .is_err());
+
+        // 2. Standard user creates an unprivileged group "LocalRelay", then cannot RENAME it to "CorpRelay"
+        let local = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "LocalRelay".into(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(hk.id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        engine
+            .save_custom_proxy_group_for_caller(local.clone(), false)
+            .await
+            .unwrap();
+        let mut rename_to_priv = local.clone();
+        rename_to_priv.name = "CorpRelay".into();
+        assert!(engine
+            .save_custom_proxy_group_for_caller(rename_to_priv, false)
+            .await
+            .is_err());
+
+        // 3. Standard user cannot CREATE a custom group matching a WSL / privileged app rule target
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.wsl_proxy.enabled = true;
+            cfg.wsl_proxy.target_override = Some("WslRelay".into());
+            cfg.rules.push(AppRule {
+                id: Uuid::new_v4(),
+                name: "LockedApp".into(),
+                enabled: true,
+                match_mode: MatchMode::ProcessName,
+                pattern: "locked.exe".into(),
+                include_children: false,
+                kill_switch: true,
+                action: RuleAction::Proxy {
+                    proxy_id: BUILTIN_MIHOMO_PROXY_ID,
+                },
+                mihomo_target: Some("AppRelay".into()),
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan_direct: false,
+                split_lanes: Vec::new(),
+                exit_guard: None,
+                process_filter: None,
+            });
+        }
+        let create_wsl = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "WslRelay".into(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(hk.id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        assert!(engine
+            .save_custom_proxy_group_for_caller(create_wsl, false)
+            .await
+            .is_err());
+
+        let create_rule = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "AppRelay".into(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(hk.id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        assert!(engine
+            .save_custom_proxy_group_for_caller(create_rule, false)
+            .await
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_4_save_proxy_rejects_joint_proxy_group_cycle() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-p2-4-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let engine = AntlaneEngine::new_offline_for_test(tmp_dir.join("config.json"));
+
+        let a = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "ProxyA".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        engine
+            .save_proxy_with_ipc_version_for_caller(a.clone(), ProxyIpcVersion::V3MultiProtocol, true)
+            .await
+            .unwrap();
+
+        let g = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "GroupG".into(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(a.id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        engine
+            .save_custom_proxy_group_for_caller(g, true)
+            .await
+            .unwrap();
+
+        let mut cyc_a = a;
+        cyc_a.dialer_proxy = Some("GroupG".into());
+        let err = engine
+            .save_proxy_with_ipc_version_for_caller(cyc_a, ProxyIpcVersion::V3MultiProtocol, true)
+            .await
+            .expect_err("saving proxy A with dialer_proxy=GroupG containing A must be rejected");
+        assert!(err.to_string().contains("循环依赖"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -2810,16 +2810,19 @@ fn validate_joint_dialer_or_group_chain_hops(
     candidates: &HashMap<Uuid, Mapping>,
     desired_dialers: &HashMap<Uuid, Option<String>>,
     broken_reasons: &HashMap<Uuid, String>,
+    declared_group_names_ci: &HashSet<String>,
     group_name_to_id: &HashMap<String, Uuid>,
     group_effective_members: &HashMap<Uuid, Vec<String>>,
     broken_groups: &HashMap<Uuid, String>,
     depth: usize,
+    crossed_custom_group: bool,
     visiting: &mut HashSet<String>,
     memo_ok: &mut HashMap<String, usize>,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<usize, (String, bool)> {
     if depth > MAX_CROSS_PROFILE_DIALER_DEPTH {
-        return Err(format!(
-            "前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"
+        return Err((
+            format!("前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"),
+            crossed_custom_group,
         ));
     }
     if let Some(&remaining) = memo_ok.get(target) {
@@ -2829,22 +2832,29 @@ fn validate_joint_dialer_or_group_chain_hops(
         {
             Ok(remaining)
         } else {
-            Err(format!(
-                "前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"
+            Err((
+                format!("前置中转链路超过最大跳数限制 ({MAX_CROSS_PROFILE_DIALER_DEPTH})"),
+                crossed_custom_group,
             ))
         };
     }
     if !visiting.insert(target.to_string()) {
-        return Err(format!("检测到前置中转循环依赖: {target}"));
+        return Err((
+            format!("检测到前置中转循环依赖: {target}"),
+            crossed_custom_group,
+        ));
     }
 
-    let result: std::result::Result<usize, String> = (|| {
+    let result: std::result::Result<usize, (String, bool)> = (|| {
         if let Some(cid) = parse_custom_proxy_mihomo_name(target) {
             if let Some(reason) = broken_reasons.get(&cid) {
-                return Err(format!("前置中转独立代理不可用 ({reason})"));
+                return Err((
+                    format!("前置中转独立代理不可用 ({reason})"),
+                    crossed_custom_group,
+                ));
             }
             if !candidates.contains_key(&cid) {
-                return Err("前置中转独立代理不存在".to_string());
+                return Err(("前置中转独立代理不存在".to_string(), crossed_custom_group));
             }
             return if let Some(Some(dp)) = desired_dialers.get(&cid) {
                 let child_hops = validate_joint_dialer_or_group_chain_hops(
@@ -2853,10 +2863,12 @@ fn validate_joint_dialer_or_group_chain_hops(
                     candidates,
                     desired_dialers,
                     broken_reasons,
+                    declared_group_names_ci,
                     group_name_to_id,
                     group_effective_members,
                     broken_groups,
                     depth + 1,
+                    crossed_custom_group,
                     visiting,
                     memo_ok,
                 )?;
@@ -2868,10 +2880,16 @@ fn validate_joint_dialer_or_group_chain_hops(
 
         if let Some(&gid) = group_name_to_id.get(target) {
             if let Some(reason) = broken_groups.get(&gid) {
-                return Err(format!("前置中转自定义代理组不可用 ({reason})"));
+                return Err((
+                    format!("前置中转自定义代理组不可用 ({reason})"),
+                    crossed_custom_group,
+                ));
             }
             let Some(members) = group_effective_members.get(&gid) else {
-                return Err(format!("前置中转自定义代理组「{target}」无可用成员"));
+                return Err((
+                    format!("前置中转自定义代理组「{target}」无可用成员"),
+                    crossed_custom_group,
+                ));
             };
             let mut max_child_hops = 0usize;
             for mname in members {
@@ -2887,10 +2905,12 @@ fn validate_joint_dialer_or_group_chain_hops(
                     candidates,
                     desired_dialers,
                     broken_reasons,
+                    declared_group_names_ci,
                     group_name_to_id,
                     group_effective_members,
                     broken_groups,
                     depth + 1,
+                    true,
                     visiting,
                     memo_ok,
                 )?;
@@ -2899,9 +2919,22 @@ fn validate_joint_dialer_or_group_chain_hops(
             return Ok(max_child_hops);
         }
 
+        // Fail-closed ownership: never allow a target matching ANY declared custom group
+        // (including colliding/duplicate/broken ones) to fall through to a subscription group/proxy.
+        if declared_group_names_ci.contains(&target.trim().to_ascii_lowercase()) {
+            return Err((
+                format!("前置中转自定义代理组「{target}」已失效或与订阅名称冲突"),
+                crossed_custom_group,
+            ));
+        }
+
         if let Some(pmap) = find_static_proxy_mapping(root, target) {
-            let dp = checked_yaml_dialer_proxy(pmap)
-                .map_err(|_| format!("前置中转节点「{target}」的 dialer-proxy 配置异常"))?;
+            let dp = checked_yaml_dialer_proxy(pmap).map_err(|_| {
+                (
+                    format!("前置中转节点「{target}」的 dialer-proxy 配置异常"),
+                    crossed_custom_group,
+                )
+            })?;
             return if let Some(next_dp) = dp {
                 let child_hops = validate_joint_dialer_or_group_chain_hops(
                     &next_dp,
@@ -2909,10 +2942,12 @@ fn validate_joint_dialer_or_group_chain_hops(
                     candidates,
                     desired_dialers,
                     broken_reasons,
+                    declared_group_names_ci,
                     group_name_to_id,
                     group_effective_members,
                     broken_groups,
                     depth + 1,
+                    crossed_custom_group,
                     visiting,
                     memo_ok,
                 )?;
@@ -2924,19 +2959,24 @@ fn validate_joint_dialer_or_group_chain_hops(
 
         if let Some(gmap) = find_group_mapping(root, target) {
             let mut max_child_hops = 0usize;
-            if let Some(group_dp) = checked_yaml_dialer_proxy(gmap)
-                .map_err(|_| format!("前置中转策略组「{target}」的 dialer-proxy 配置异常"))?
-            {
+            if let Some(group_dp) = checked_yaml_dialer_proxy(gmap).map_err(|_| {
+                (
+                    format!("前置中转策略组「{target}」的 dialer-proxy 配置异常"),
+                    crossed_custom_group,
+                )
+            })? {
                 let h = validate_joint_dialer_or_group_chain_hops(
                     &group_dp,
                     root,
                     candidates,
                     desired_dialers,
                     broken_reasons,
+                    declared_group_names_ci,
                     group_name_to_id,
                     group_effective_members,
                     broken_groups,
                     depth + 1,
+                    crossed_custom_group,
                     visiting,
                     memo_ok,
                 )?;
@@ -2955,6 +2995,7 @@ fn validate_joint_dialer_or_group_chain_hops(
                     }
                     if parse_custom_proxy_mihomo_name(&mname).is_some()
                         || group_name_to_id.contains_key(&mname)
+                        || declared_group_names_ci.contains(&mname.trim().to_ascii_lowercase())
                         || find_static_proxy_mapping(root, &mname).is_some()
                         || find_group_mapping(root, &mname).is_some()
                     {
@@ -2964,10 +3005,12 @@ fn validate_joint_dialer_or_group_chain_hops(
                             candidates,
                             desired_dialers,
                             broken_reasons,
+                            declared_group_names_ci,
                             group_name_to_id,
                             group_effective_members,
                             broken_groups,
                             depth + 1,
+                            crossed_custom_group,
                             visiting,
                             memo_ok,
                         )?;
@@ -2978,7 +3021,10 @@ fn validate_joint_dialer_or_group_chain_hops(
             return Ok(max_child_hops);
         }
 
-        Err(format!("前置中转目标「{target}」在当前配置中不存在"))
+        Err((
+            format!("前置中转目标「{target}」在当前配置中不存在"),
+            crossed_custom_group,
+        ))
     })();
 
     visiting.remove(target);
@@ -3247,6 +3293,7 @@ fn inject_custom_proxies_and_groups(
     let mut group_order: Vec<Uuid> = Vec::new();
     let mut group_candidates: HashMap<Uuid, CustomProxyGroupConfig> = HashMap::new();
     let mut group_name_to_id: HashMap<String, Uuid> = HashMap::new();
+    let mut declared_group_names_ci: HashSet<String> = HashSet::new();
     let mut seen_group_names_ci: HashSet<String> = HashSet::new();
     let mut broken_groups: HashMap<Uuid, String> = HashMap::new();
     let mut group_missing: HashMap<Uuid, Vec<String>> = HashMap::new();
@@ -3266,6 +3313,10 @@ fn inject_custom_proxies_and_groups(
             );
             continue;
         }
+        // Record ownership of every valid-syntax declared custom group name BEFORE
+        // duplicate/collision rejection so downstream proxies/groups cannot fall through
+        // to a colliding subscription group or proxy in `root`.
+        declared_group_names_ci.insert(name_lower.clone());
         if !seen_group_names_ci.insert(name_lower.clone()) {
             broken_groups.insert(
                 group.id,
@@ -3307,6 +3358,7 @@ fn inject_custom_proxies_and_groups(
                 if raw_member.trim().is_empty() {
                     continue;
                 }
+                let member_lower = raw_member.trim().to_ascii_lowercase();
                 let is_forbidden = is_forbidden_dialer_proxy_target(raw_member);
                 let is_self = raw_member == &group.name;
                 let resolvable = if is_forbidden || is_self {
@@ -3316,6 +3368,9 @@ fn inject_custom_proxies_and_groups(
                 } else if let Some(&other_gid) = group_name_to_id.get(raw_member) {
                     group_candidates.contains_key(&other_gid)
                         && !broken_groups.contains_key(&other_gid)
+                } else if declared_group_names_ci.contains(&member_lower) {
+                    // Never fall through to a colliding subscription group/proxy in `root`.
+                    false
                 } else {
                     find_static_proxy_mapping(root, raw_member).is_some()
                         || find_group_mapping(root, raw_member).is_some()
@@ -3384,9 +3439,12 @@ fn inject_custom_proxies_and_groups(
             changed = true;
         }
 
-        // Pass C: Validate surviving custom proxies' dialer_proxy chains (missing, broken, cycles, depth <= 8).
+        // Pass C: Two-tier validation for surviving custom proxies' dialer_proxy chains.
+        // Direct failures (before entering any custom proxy group) are evicted first so Pass A
+        // can degrade affected custom groups before downstream proxies are judged.
         let mut memo_ok: HashMap<String, usize> = HashMap::new();
-        let mut newly_broken_proxies: Vec<(Uuid, String)> = Vec::new();
+        let mut direct_failures: Vec<(Uuid, String)> = Vec::new();
+        let mut group_mediated_failures: Vec<(Uuid, String)> = Vec::new();
         for &id in &order {
             if broken_reasons.contains_key(&id) || !candidates.contains_key(&id) {
                 continue;
@@ -3397,24 +3455,35 @@ fn inject_custom_proxies_and_groups(
             let self_name = custom_proxy_mihomo_name(id);
             let mut visiting = HashSet::new();
             visiting.insert(self_name);
-            if let Err(reason) = validate_joint_dialer_or_group_chain_hops(
+            if let Err((reason, crossed_custom_group)) = validate_joint_dialer_or_group_chain_hops(
                 &dp,
                 root,
                 &candidates,
                 &desired_dialers,
                 &broken_reasons,
+                &declared_group_names_ci,
                 &group_name_to_id,
                 &group_effective_members,
                 &broken_groups,
                 1,
+                false,
                 &mut visiting,
                 &mut memo_ok,
             ) {
-                newly_broken_proxies.push((id, reason));
+                if crossed_custom_group {
+                    group_mediated_failures.push((id, reason));
+                } else {
+                    direct_failures.push((id, reason));
+                }
             }
         }
-        if !newly_broken_proxies.is_empty() {
-            for (id, reason) in newly_broken_proxies {
+        if !direct_failures.is_empty() {
+            for (id, reason) in direct_failures {
+                broken_reasons.insert(id, reason);
+            }
+            changed = true;
+        } else if !group_mediated_failures.is_empty() {
+            for (id, reason) in group_mediated_failures {
                 broken_reasons.insert(id, reason);
             }
             changed = true;
@@ -21732,12 +21801,14 @@ impl MihomoManager {
         prev_block_ipv6_on_proxy: bool,
         incoming_lan_guard_override: Option<(bool, Option<LanGuardReason>)>,
     ) -> Result<Vec<BackupWarning>> {
+        let cur_custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         self.restore_from_backup_with_split_direct_locked(
             _life,
             new_cfg,
             new_profiles,
             new_routing_templates,
             new_custom_proxies,
+            cur_custom_proxy_groups,
             new_rule_bindings,
             new_kill_switch_rules,
             new_non_ks_allow_quic_auto,
@@ -21761,6 +21832,7 @@ impl MihomoManager {
         new_profiles: Option<(MihomoProfileRegistry, HashMap<Uuid, String>)>,
         new_routing_templates: Option<(RoutingTemplateRegistry, HashMap<Uuid, String>)>,
         new_custom_proxies: Vec<ProxyServerConfig>,
+        new_custom_proxy_groups: Vec<CustomProxyGroupConfig>,
         new_rule_bindings: Vec<RuleTargetBinding>,
         new_kill_switch_rules: Vec<KillSwitchRulePolicy>,
         new_non_ks_allow_quic_auto: bool,
@@ -21782,6 +21854,7 @@ impl MihomoManager {
         let existing_tpl_reg = self.routing_templates.read().unwrap().clone();
         let existing_tpl_reg_err = self.template_registry_error.read().unwrap().clone();
         let existing_custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let existing_custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
         let existing_bindings = self.rule_bindings.read().unwrap().clone();
         let existing_ks_rules = self.kill_switch_rules.read().unwrap().clone();
         let existing_non_ks_allow_quic_auto = *self.non_ks_allow_quic_auto.read().unwrap();
@@ -22215,6 +22288,7 @@ impl MihomoManager {
         *self.config.write().unwrap() = new_cfg.clone();
         self.config_load_failed.store(false, Ordering::Release);
         *self.custom_proxies.write().unwrap() = new_custom_proxies;
+        *self.custom_proxy_groups.write().unwrap() = new_custom_proxy_groups;
         *self.rule_bindings.write().unwrap() = new_rule_bindings;
         *self.kill_switch_rules.write().unwrap() = new_kill_switch_rules;
         *self.non_ks_allow_quic_auto.write().unwrap() = new_non_ks_allow_quic_auto;
@@ -22281,6 +22355,7 @@ impl MihomoManager {
                             rb
                         };
                         *self.custom_proxies.write().unwrap() = existing_custom_proxies;
+                        *self.custom_proxy_groups.write().unwrap() = existing_custom_proxy_groups;
                         *self.rule_bindings.write().unwrap() = existing_bindings;
                         *self.kill_switch_rules.write().unwrap() = existing_ks_rules;
                         *self.non_ks_allow_quic_auto.write().unwrap() =
@@ -28417,15 +28492,12 @@ impl MihomoManager {
         )
     }
 
-    pub(crate) fn collect_system_updater_reachable_custom_proxy_group_ids(
+    pub(crate) fn collect_system_updater_reachable_custom_proxy_group_ids_for(
         &self,
         sys_upd: &SystemUpdaterProxyConfig,
+        custom_proxy_groups: &[CustomProxyGroupConfig],
     ) -> (bool, HashSet<Uuid>) {
-        if !sys_upd.enabled {
-            return (false, HashSet::new());
-        }
-        let custom_proxy_groups = self.custom_proxy_groups.read().unwrap().clone();
-        if custom_proxy_groups.is_empty() {
+        if !sys_upd.enabled || custom_proxy_groups.is_empty() {
             return (false, HashSet::new());
         }
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
@@ -28467,7 +28539,7 @@ impl MihomoManager {
         let _ = inject_custom_proxies_and_groups(
             root,
             &custom_proxies,
-            &custom_proxy_groups,
+            custom_proxy_groups,
             effective_delay_test_url(&cfg),
         );
         let using_custom_binary = cfg
@@ -28483,12 +28555,14 @@ impl MihomoManager {
         {
             let mut s = vec![target.to_string()];
             if parse_custom_proxy_mihomo_name(target).is_some()
-                || custom_proxy_groups.iter().any(|g| g.name == target)
+                || custom_proxy_groups
+                    .iter()
+                    .any(|g| g.name.eq_ignore_ascii_case(target))
             {
                 for ext in analyze_custom_proxy_chain_external_deps(
                     target,
                     &custom_proxies,
-                    &custom_proxy_groups,
+                    custom_proxy_groups,
                 )
                 .external_targets
                 {
@@ -28535,17 +28609,22 @@ impl MihomoManager {
         };
         let report = collect_reachable_proxy_groups_ci(root, &seeds, using_custom_binary, None);
         let mut gids = HashSet::new();
-        for g in &custom_proxy_groups {
-            if report.all_protected || report.protected.contains(&g.name.trim().to_ascii_lowercase()) {
+        for g in custom_proxy_groups {
+            if report.all_protected
+                || report
+                    .protected
+                    .contains(&g.name.trim().to_ascii_lowercase())
+            {
                 gids.insert(g.id);
             }
         }
         (report.all_protected, gids)
     }
 
-    pub(crate) fn collect_wsl_reachable_custom_proxy_group_ids(
+    pub(crate) fn collect_wsl_reachable_custom_proxy_group_ids_for(
         &self,
         wsl: &WslProxyConfig,
+        custom_proxy_groups: &[CustomProxyGroupConfig],
     ) -> (bool, HashSet<Uuid>) {
         let view = SystemUpdaterProxyConfig {
             enabled: wsl.enabled,
@@ -28553,7 +28632,7 @@ impl MihomoManager {
             fallback_proxy_id: wsl.fallback_proxy_id,
             bypass_microsoft_update: false,
         };
-        self.collect_system_updater_reachable_custom_proxy_group_ids(&view)
+        self.collect_system_updater_reachable_custom_proxy_group_ids_for(&view, custom_proxy_groups)
     }
 
     pub(crate) fn collect_system_updater_reachable_custom_proxy_ids(
@@ -86199,5 +86278,292 @@ rules:
         .expect("real mihomo -t should pass cleanly when all-missing custom group fails closed");
 
         let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn p1_2_colliding_custom_group_blocks_downstream_proxy_fallthrough() {
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+proxy-groups:
+  - name: Relay
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,Relay
+"#;
+        let hk_id = Uuid::new_v4();
+        let down_id = Uuid::new_v4();
+        let hk = p1_test_socks_proxy(hk_id, "Self-HK", 1081, None);
+        let down = p1_test_socks_proxy(down_id, "US-Res", 1082, Some("Relay"));
+        let colliding_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Relay".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(hk_id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root = val.as_mapping_mut().unwrap();
+        let (broken_p, g_statuses) = inject_custom_proxies_and_groups(
+            root,
+            &[hk, down],
+            &[colliding_group],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(g_statuses[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert!(
+            broken_p.iter().any(|b| b.id == down_id),
+            "downstream proxy referencing colliding custom group MUST fail closed, got {broken_p:?}"
+        );
+        assert!(
+            find_static_proxy_mapping(root, &custom_proxy_mihomo_name(down_id)).is_none(),
+            "downstream proxy must NOT be injected pointing at subscription Relay group"
+        );
+        assert!(
+            find_group_mapping(root, "Relay").is_some(),
+            "existing subscription Relay group must remain intact"
+        );
+
+        // Also verify case-insensitive collision ownership
+        let down_ci_id = Uuid::new_v4();
+        let down_ci = p1_test_socks_proxy(down_ci_id, "US-Res-CI", 1083, Some("relay"));
+        let colliding_ci = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "RELAY".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val_ci: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (broken_ci, st_ci) = inject_custom_proxies_and_groups(
+            val_ci.as_mapping_mut().unwrap(),
+            &[down_ci],
+            &[colliding_ci],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(st_ci[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert!(broken_ci.iter().any(|b| b.id == down_ci_id));
+
+        // And a surviving custom group referencing the colliding custom group name must NOT fall through
+        let outer = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Outer".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["Relay".to_string(), "SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let inner = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "Relay".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec!["SubHK".to_string()],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val_outer: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (_, st_outer) = inject_custom_proxies_and_groups(
+            val_outer.as_mapping_mut().unwrap(),
+            &[],
+            &[inner, outer],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert_eq!(st_outer[0].state, CustomProxyGroupRuntimeState::Broken);
+        assert_eq!(st_outer[1].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st_outer[1].missing_members, vec!["Relay".to_string()]);
+    }
+
+    #[test]
+    fn p2_3_two_tier_pass_c_degrades_group_without_poisoning_downstream_proxies() {
+        let sub_yaml = r#"
+proxies:
+  - name: SubHK
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pw
+rules:
+  - MATCH,SubHK
+"#;
+        // Case 1: C -> G -> [A (healthy), B (dialer: Missing)]
+        let a_id = Uuid::new_v4();
+        let b_id = Uuid::new_v4();
+        let c_id = Uuid::new_v4();
+        let a = p1_test_socks_proxy(a_id, "A", 1081, None);
+        let b = p1_test_socks_proxy(b_id, "B", 1082, Some("MissingNode"));
+        let c = p1_test_socks_proxy(c_id, "C", 1083, Some("G"));
+        let g = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(a_id), custom_proxy_mihomo_name(b_id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val1: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root1 = val1.as_mapping_mut().unwrap();
+        let (broken1, st1) = inject_custom_proxies_and_groups(
+            root1,
+            &[c.clone(), a.clone(), b.clone()], // intentionally place C BEFORE B
+            &[g.clone()],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken1.iter().any(|x| x.id == b_id));
+        assert!(
+            !broken1.iter().any(|x| x.id == c_id),
+            "downstream proxy C must stay healthy when G degrades cleanly: {broken1:?}"
+        );
+        assert_eq!(st1[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st1[0].missing_members, vec![custom_proxy_mihomo_name(b_id)]);
+        let c_map = find_static_proxy_mapping(root1, &custom_proxy_mihomo_name(c_id)).unwrap();
+        assert_eq!(
+            mapping_get_ci(c_map, "dialer-proxy").and_then(Value::as_str),
+            Some("G")
+        );
+
+        // Case 2: Multi-hop broken member C -> G -> [A (healthy), B1 -> B2 -> Missing]
+        let b1_id = Uuid::new_v4();
+        let b2_id = Uuid::new_v4();
+        let b2 = p1_test_socks_proxy(b2_id, "B2", 1084, Some("MissingNode"));
+        let b1 = p1_test_socks_proxy(b1_id, "B1", 1085, Some(&custom_proxy_mihomo_name(b2_id)));
+        let g2 = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(a_id), custom_proxy_mihomo_name(b1_id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val2: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let root2 = val2.as_mapping_mut().unwrap();
+        let (broken2, st2) = inject_custom_proxies_and_groups(
+            root2,
+            &[c.clone(), a.clone(), b1, b2],
+            &[g2],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken2.iter().any(|x| x.id == b1_id));
+        assert!(broken2.iter().any(|x| x.id == b2_id));
+        assert!(!broken2.iter().any(|x| x.id == c_id));
+        assert_eq!(st2[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st2[0].missing_members, vec![custom_proxy_mihomo_name(b1_id)]);
+
+        // Case 3: All members broken C -> G -> [B (dialer: Missing)]
+        let g3 = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(b_id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let mut val3: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (broken3, st3) = inject_custom_proxies_and_groups(
+            val3.as_mapping_mut().unwrap(),
+            &[c.clone(), b],
+            &[g3],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken3.iter().any(|x| x.id == b_id));
+        assert!(broken3.iter().any(|x| x.id == c_id));
+        assert_eq!(st3[0].state, CustomProxyGroupRuntimeState::Broken);
+
+        // Case 4: Cycle C -> G -> [A (healthy), C]
+        let g4 = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "G".to_string(),
+            group_type: CustomProxyGroupType::Select,
+            members: vec![custom_proxy_mihomo_name(a_id), custom_proxy_mihomo_name(c_id)],
+            interval_secs: None,
+            tolerance_ms: None,
+        };
+        let mut val4: Value = serde_yaml::from_str(sub_yaml).unwrap();
+        let (broken4, st4) = inject_custom_proxies_and_groups(
+            val4.as_mapping_mut().unwrap(),
+            &[c, a],
+            &[g4],
+            DEFAULT_DELAY_TEST_URL,
+        );
+        assert!(broken4.iter().any(|x| x.id == c_id));
+        assert_eq!(st4[0].state, CustomProxyGroupRuntimeState::Degraded);
+        assert_eq!(st4[0].missing_members, vec![custom_proxy_mihomo_name(c_id)]);
+    }
+
+    #[tokio::test]
+    async fn p2_5_restore_from_backup_rolls_back_custom_proxy_groups_on_reload_failure() {
+        let dir = std::env::temp_dir().join(format!("antlane-p2-5-rb-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = MihomoManager::new(&dir.join("mihomo.json"), Arc::new(AtomicU32::new(0)));
+
+        let prev_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "PrevGroup".to_string(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec!["SubHK".to_string()],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        let new_group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "NewGroup".to_string(),
+            group_type: CustomProxyGroupType::UrlTest,
+            members: vec!["SubJP".to_string()],
+            interval_secs: Some(120),
+            tolerance_ms: Some(50),
+        };
+        mgr.set_initial_custom_proxy_groups(vec![prev_group.clone()]);
+        let mut existing_cfg = MihomoConfig::default();
+        existing_cfg.enabled = true;
+        mgr.set_config_for_test(existing_cfg);
+
+        let mut restored_cfg = MihomoConfig::default();
+        restored_cfg.enabled = true;
+        mgr.inject_next_reload_failure("injected p2-5 backup reload failure");
+        let life = mgr.lifecycle_lock.lock().await;
+        let err = mgr
+            .restore_from_backup_with_split_direct_locked(
+                &life,
+                restored_cfg,
+                None,
+                None,
+                Vec::new(),
+                vec![new_group],
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                SystemUpdaterProxyConfig::default(),
+                None,
+                WslProxyConfig::default(),
+                Vec::new(),
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        drop(life);
+
+        assert!(
+            err.to_string().contains("injected p2-5 backup reload failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            *mgr.custom_proxy_groups.read().unwrap(),
+            vec![prev_group],
+            "MihomoManager must atomically roll back custom_proxy_groups on restore reload failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
