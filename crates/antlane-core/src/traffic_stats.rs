@@ -2873,6 +2873,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         }
     }
 

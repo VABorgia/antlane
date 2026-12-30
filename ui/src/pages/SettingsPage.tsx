@@ -17,6 +17,7 @@ import {
 } from "../dnsPolicy";
 import {
   customProxyMihomoName,
+  formatProxyProtocolLabel,
   parseCustomProxyMihomoName,
   type BackupImportResult,
   type BackupPreview,
@@ -1390,7 +1391,7 @@ export function SettingsPage({
             ...proxies.map((p) => ({
               value: customProxyMihomoName(p.id),
               group: t("rules.customProxyOptGroup"),
-              label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+              label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
             })),
             ...groups.map((g) => ({
               value: g.name,

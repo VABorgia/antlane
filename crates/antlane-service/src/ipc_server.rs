@@ -449,6 +449,14 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::ParseCustomProxyNode { input } => {
+                    match AntlaneEngine::parse_custom_proxy_node(&input) {
+                        Ok(preview) => IpcResponse::ParsedCustomProxyNode(preview),
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::SaveProxyV2 { proxy } => {
                     match self
                         .save_proxy_with_tls_policy_for_caller(proxy, true, client_elevated)

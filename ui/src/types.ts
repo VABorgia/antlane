@@ -207,7 +207,16 @@ export function formatCrossProfileTargetDisplay(
   return parsed.nodeName;
 }
 
-export type ProxyProtocol = "socks5" | "http";
+export type ProxyProtocol = "socks5" | "http" | "mihomo_node";
+
+export function formatProxyProtocolLabel(
+  proxy: Pick<ProxyServerConfig, "protocol" | "mihomo_type">,
+): string {
+  if (proxy.protocol === "mihomo_node") {
+    return (proxy.mihomo_type?.trim() || "NODE").toUpperCase();
+  }
+  return proxy.protocol.toUpperCase();
+}
 
 export type MihomoMode = "rule" | "global" | "direct";
 
@@ -507,6 +516,22 @@ export interface RuleDirectBlockInfo {
   detail: string;
 }
 
+export interface BrokenCustomProxyInfo {
+  id: string;
+  reason: string;
+}
+
+export interface ParsedCustomProxyPreview {
+  suggested_name?: string | null;
+  mihomo_type: string;
+  host: string;
+  port: number;
+  udp_enabled: boolean;
+  tls: boolean;
+  summary?: string | null;
+  normalized_yaml: string;
+}
+
 export interface MihomoStatus {
   enabled: boolean;
   running: boolean;
@@ -538,6 +563,7 @@ export interface MihomoStatus {
   lan_guard_apply_error?: string | null;
   last_error?: string | null;
   stale_rule_bindings?: string[];
+  broken_custom_proxies?: BrokenCustomProxyInfo[];
   direct_blocked_rules?: RuleDirectBlockInfo[];
   system_updater_target_stale?: boolean;
   has_custom_binary?: boolean;
@@ -562,6 +588,10 @@ export interface ProxyServerConfig {
   probe_target?: string | null;
   tls?: boolean;
   tls_server_name?: string | null;
+  mihomo_type?: string | null;
+  mihomo_node_yaml?: string | null;
+  mihomo_node_summary?: string | null;
+  dialer_proxy?: string | null;
 }
 
 export type MatchMode =

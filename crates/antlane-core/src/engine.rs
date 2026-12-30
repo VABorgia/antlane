@@ -3541,6 +3541,9 @@ impl AntlaneEngine {
                     probe_target: p.probe_target,
                     tls: p.tls,
                     tls_server_name: p.tls_server_name,
+                    mihomo_type: p.mihomo_type,
+                    mihomo_node_summary: p.mihomo_node_summary,
+                    dialer_proxy: p.dialer_proxy,
                     privileged_bound,
                 }
             })
@@ -3619,6 +3622,7 @@ impl AntlaneEngine {
                 mixed_firewall_error: mihomo.mixed_firewall_error,
                 internal_dns_ready: mihomo.internal_dns_ready,
                 last_error: mihomo.last_error,
+                broken_custom_proxies: mihomo.broken_custom_proxies,
                 telemetry: mihomo.telemetry,
                 mode: mihomo.config.mode,
                 mixed_port_enabled: mihomo.config.mixed_port_enabled,
@@ -4282,6 +4286,11 @@ impl AntlaneEngine {
                                 .find_proxy(custom_id)
                                 .cloned()
                                 .ok_or_else(|| anyhow!("目标独立代理服务器不存在"))?;
+                            if custom_proxy.requires_mihomo_core() {
+                                return Err(anyhow!(
+                                    "该独立代理为多协议节点或配置了前置中转（dialer-proxy），请确保内置 Mihomo 内核运行且目标就绪后再探测出口"
+                                ));
+                            }
                             let label = custom_proxy.name.clone();
                             return Ok((custom_proxy, "custom_proxy".to_string(), label, None));
                         }
@@ -4306,6 +4315,11 @@ impl AntlaneEngine {
             .find_proxy(proxy_id)
             .cloned()
             .ok_or_else(|| anyhow!("规则关联的独立代理服务器不存在"))?;
+        if custom_proxy.requires_mihomo_core() {
+            return Err(anyhow!(
+                "该独立代理为多协议节点或配置了前置中转（dialer-proxy），不能直连探测，请通过内置 Mihomo 内核通道探测"
+            ));
+        }
         let via_label = custom_proxy.name.clone();
         Ok((custom_proxy, "custom_proxy".to_string(), via_label, None))
     }
@@ -5708,13 +5722,48 @@ impl AntlaneEngine {
             .await
     }
 
+    pub fn parse_custom_proxy_node(
+        input: &str,
+    ) -> Result<antlane_common::ParsedCustomProxyPreview> {
+        crate::mihomo_uri::parse_single_custom_proxy_input(input)
+    }
+
     pub async fn save_proxy_with_tls_policy_for_caller(
         &self,
-        proxy: ProxyServerConfig,
+        mut proxy: ProxyServerConfig,
         allow_tls_mutation: bool,
         caller_elevated: bool,
     ) -> Result<()> {
         self.ensure_config_writable()?;
+        if !allow_tls_mutation && (proxy.is_mihomo_node() || proxy.has_dialer_proxy()) {
+            return Err(anyhow!(
+                "拒绝保存：多协议节点或前置中转（dialer-proxy）需要使用新版 Antlane 界面保存"
+            ));
+        }
+        // Resolve masked mihomo_node_yaml BEFORE normalizing so editing name/dialer_proxy works
+        // without re-pasting credentials.
+        let masked_node_yaml = proxy.protocol == ProxyProtocol::MihomoNode
+            && proxy.mihomo_node_yaml.as_deref().map(str::trim) == Some(PASSWORD_MASK);
+        if masked_node_yaml {
+            let cfg = self.state.config.read().unwrap();
+            let found = cfg
+                .proxies
+                .iter()
+                .find(|p| p.id == proxy.id && p.protocol == ProxyProtocol::MihomoNode)
+                .ok_or_else(|| anyhow!("未找到原有节点配置，请重新粘贴分享链接或 YAML"))?;
+            let stored_yaml = found
+                .mihomo_node_yaml
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("原有节点配置缺失或解密失败，请重新粘贴分享链接或 YAML"))?;
+            proxy.mihomo_node_yaml = Some(stored_yaml);
+            proxy.mihomo_type = found.mihomo_type.clone();
+            proxy.host = found.host.clone();
+            proxy.port = found.port;
+            proxy.udp_enabled = found.udp_enabled;
+            proxy.tls = found.tls;
+            proxy.mihomo_node_summary = found.mihomo_node_summary.clone();
+        }
         let mut proxy = normalize_and_validate_custom_proxy(proxy)?;
         let relay_port = self
             .interceptor
@@ -5770,6 +5819,13 @@ impl AntlaneEngine {
                                 .unwrap_or_else(|| loc.source_label.clone());
                             return Err(anyhow!(
                                 "该独立代理正被「{scope}」引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
+                            ));
+                        }
+                        let mut preset_priv_ids = refs.all_ids.clone();
+                        expand_privileged_proxy_ids_via_dialer(&mut preset_priv_ids, &cfg.proxies);
+                        if preset_priv_ids.contains(&proxy.id) {
+                            return Err(anyhow!(
+                                "该独立代理正被管理员策略或预设规则经由前置中转（dialer-proxy）间接引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
                             ));
                         }
                     }
@@ -5839,14 +5895,18 @@ impl AntlaneEngine {
                 }
             }
             if !allow_tls_mutation
-                && cfg.proxies.iter().any(|p| p.id == proxy.id && p.tls)
+                && cfg
+                    .proxies
+                    .iter()
+                    .any(|p| p.id == proxy.id && (p.tls || p.requires_mihomo_core()))
             {
                 return Err(anyhow!(
-                    "拒绝保存：该代理已启用 TLS，旧版客户端请求不包含 TLS 字段，为防止静默降级为明文已拒绝操作，请使用新版 Antlane 界面保存"
+                    "拒绝保存：该代理已启用 TLS、多协议节点或前置中转（dialer-proxy），旧版客户端请求不包含新字段，为防止配置降级已拒绝操作，请使用新版 Antlane 界面保存"
                 ));
             }
             resolve_masked_credentials(&mut proxy, &cfg.proxies)?;
             validate_custom_proxy_fields(&proxy)?;
+            validate_custom_proxy_dialer_graph(&proxy, &cfg.proxies)?;
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
             if let Some(existing) = next.iter_mut().find(|p| p.id == proxy.id) {
@@ -5951,6 +6011,13 @@ impl AntlaneEngine {
                             .unwrap_or_else(|| loc.source_label.clone());
                         return Err(anyhow!(
                             "该独立代理正被「{scope}」引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
+                        ));
+                    }
+                    let mut preset_priv_ids = refs.all_ids.clone();
+                    expand_privileged_proxy_ids_via_dialer(&mut preset_priv_ids, &cfg.proxies);
+                    if preset_priv_ids.contains(&proxy_id) {
+                        return Err(anyhow!(
+                            "该独立代理正被管理员策略或预设规则经由前置中转（dialer-proxy）间接引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
                         ));
                     }
                 }
@@ -6058,6 +6125,18 @@ impl AntlaneEngine {
                     "无法删除该代理：「WSL 代理」正在引用它，请先在「应用规则」中更改出站目标"
                 ));
             }
+            if let Some(dependent) = cfg.proxies.iter().find(|p| {
+                p.id != proxy_id
+                    && p.dialer_proxy
+                        .as_deref()
+                        .and_then(parse_custom_proxy_mihomo_name)
+                        == Some(proxy_id)
+            }) {
+                return Err(anyhow!(
+                    "无法删除该代理：独立代理「{}」的前置中转正在引用它，请先修改或清除该前置中转",
+                    dependent.name
+                ));
+            }
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
             next.retain(|p| p.id != proxy_id);
@@ -6155,7 +6234,25 @@ impl AntlaneEngine {
         proxy: &ProxyServerConfig,
         allow_tls_mutation: bool,
     ) -> Result<ProxyHealthStatus> {
-        let mut resolved = normalize_and_validate_custom_proxy(proxy.clone())?;
+        if !allow_tls_mutation && proxy.requires_mihomo_core() {
+            return Err(anyhow!(
+                "多协议节点或配置了前置中转（dialer-proxy）的独立代理请使用新版 Antlane 界面保存并通过内置 Mihomo 内核测速"
+            ));
+        }
+        let candidate = proxy.clone();
+        if candidate.protocol == ProxyProtocol::MihomoNode
+            && candidate.mihomo_node_yaml.as_deref().map(str::trim) == Some(PASSWORD_MASK)
+        {
+            return Err(anyhow!(
+                "多协议节点或配置了前置中转（dialer-proxy）的独立代理无法直连测试，请先保存后通过内置 Mihomo 内核测速"
+            ));
+        }
+        let mut resolved = normalize_and_validate_custom_proxy(candidate)?;
+        if resolved.requires_mihomo_core() {
+            return Err(anyhow!(
+                "多协议节点或配置了前置中转（dialer-proxy）的独立代理无法直连测试，请先保存后通过内置 Mihomo 内核测速"
+            ));
+        }
         let relay_port = self
             .interceptor
             .lock()
@@ -6167,10 +6264,13 @@ impl AntlaneEngine {
         {
             let cfg = self.state.config.read().unwrap();
             if !allow_tls_mutation
-                && cfg.proxies.iter().any(|p| p.id == resolved.id && p.tls)
+                && cfg
+                    .proxies
+                    .iter()
+                    .any(|p| p.id == resolved.id && (p.tls || p.requires_mihomo_core()))
             {
                 return Err(anyhow!(
-                    "拒绝测试：该代理已启用 TLS，旧版客户端请求不包含 TLS 字段，为防止通过明文发起测试已拒绝操作，请使用新版 Antlane 界面测试"
+                    "拒绝测试：该代理已启用 TLS、多协议节点或前置中转（dialer-proxy），旧版客户端请求不包含新字段，为防止通过降级链路发起测试已拒绝操作，请使用新版 Antlane 界面测试"
                 ));
             }
             resolve_masked_credentials(&mut resolved, &cfg.proxies)?;
@@ -12871,6 +12971,7 @@ impl AntlaneEngine {
         if let Some(fb) = cfg.wsl_proxy.fallback_proxy_id {
             ids.insert(fb);
         }
+        expand_privileged_proxy_ids_via_dialer(&mut ids, &cfg.proxies);
         ids
     }
 
@@ -13123,7 +13224,24 @@ pub(crate) fn collect_privileged_proxy_ids(cfg: &AppConfig) -> HashSet<Uuid> {
             ids.insert(id);
         }
     }
+    expand_privileged_proxy_ids_via_dialer(&mut ids, &cfg.proxies);
     ids
+}
+
+fn expand_privileged_proxy_ids_via_dialer(ids: &mut HashSet<Uuid>, proxies: &[ProxyServerConfig]) {
+    let mut queue: std::collections::VecDeque<Uuid> = ids.iter().copied().collect();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(dp_id) = proxies
+            .iter()
+            .find(|p| p.id == cur)
+            .and_then(|p| p.dialer_proxy.as_deref())
+            .and_then(parse_custom_proxy_mihomo_name)
+        {
+            if ids.insert(dp_id) {
+                queue.push_back(dp_id);
+            }
+        }
+    }
 }
 
 fn proxy_referenced_by_privileged_policy(
@@ -14729,6 +14847,15 @@ fn load_config_state(path: &Path) -> ConfigLoadState {
                             proxy.password = decrypted;
                         }
                     }
+                    if let Some(stored) = proxy.mihomo_node_yaml.as_deref() {
+                        if stored.starts_with("dpapi:") {
+                            let decrypted = dpapi_decrypt_local_machine(stored);
+                            if decrypted.is_none() {
+                                has_dpapi_decrypt_failure = true;
+                            }
+                            proxy.mihomo_node_yaml = decrypted;
+                        }
+                    }
                 }
                 for listener in &mut cfg.custom_listeners {
                     if let Some(stored) = listener.password.as_deref() {
@@ -14769,6 +14896,14 @@ fn redact_config_passwords(mut cfg: AppConfig) -> AppConfig {
             .unwrap_or(false)
         {
             proxy.password = Some(PASSWORD_MASK.to_string());
+        }
+        if proxy
+            .mihomo_node_yaml
+            .as_deref()
+            .map(|y| !y.trim().is_empty())
+            .unwrap_or(false)
+        {
+            proxy.mihomo_node_yaml = Some(PASSWORD_MASK.to_string());
         }
     }
     for listener in &mut cfg.custom_listeners {
@@ -15008,12 +15143,147 @@ fn validate_custom_proxy_fields(proxy: &ProxyServerConfig) -> Result<()> {
     if has_pass && !has_user {
         return Err(anyhow!("填写密码时必须同时填写用户名"));
     }
+    if let Some(dp) = proxy.dialer_proxy.as_deref() {
+        if !dp.trim().is_empty() {
+            if dp.chars().any(|c| c.is_control()) {
+                return Err(anyhow!("前置中转目标不能包含控制字符"));
+            }
+            if dp.chars().count() > 256 {
+                return Err(anyhow!("前置中转目标名称长度不能超过 256 字符"));
+            }
+            let lower = dp.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "direct" | "reject" | "reject-drop" | "pass" | "compatible" | "global"
+            ) {
+                return Err(anyhow!(
+                    "前置中转目标不能为内置保留出站: {}",
+                    dp.trim()
+                ));
+            }
+            if parse_custom_proxy_mihomo_name(dp) == Some(proxy.id) {
+                return Err(anyhow!("前置中转目标不能指向代理自身"));
+            }
+        }
+    }
     Ok(())
 }
 
+fn validate_custom_proxy_dialer_graph(
+    candidate: &ProxyServerConfig,
+    existing: &[ProxyServerConfig],
+) -> Result<()> {
+    let Some(start_dp) = candidate
+        .dialer_proxy
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(mut cur_id) = parse_custom_proxy_mihomo_name(start_dp) else {
+        return Ok(());
+    };
+    let mut visited = HashSet::new();
+    visited.insert(candidate.id);
+    let mut hops = 1usize;
+    const MAX_DIALER_DEPTH: usize = 8;
+    loop {
+        if hops > MAX_DIALER_DEPTH {
+            return Err(anyhow!(
+                "前置中转（dialer-proxy）链路跳数超过上限 ({MAX_DIALER_DEPTH})"
+            ));
+        }
+        if !visited.insert(cur_id) {
+            return Err(anyhow!("检测到前置中转（dialer-proxy）循环依赖，请检查中转链"));
+        }
+        let target = existing
+            .iter()
+            .find(|p| p.id == cur_id)
+            .ok_or_else(|| anyhow!("前置中转目标独立代理不存在"))?;
+        match target
+            .dialer_proxy
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(parse_custom_proxy_mihomo_name)
+        {
+            Some(next_id) => {
+                cur_id = next_id;
+                hops += 1;
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
 pub(crate) fn normalize_and_validate_custom_proxy(
-    mut proxy: ProxyServerConfig,
+    proxy: ProxyServerConfig,
 ) -> Result<ProxyServerConfig> {
+    normalize_and_validate_custom_proxy_inner(proxy, false)
+}
+
+pub(crate) fn normalize_and_validate_custom_proxy_for_import(
+    proxy: ProxyServerConfig,
+) -> Result<ProxyServerConfig> {
+    normalize_and_validate_custom_proxy_inner(proxy, true)
+}
+
+fn normalize_and_validate_custom_proxy_inner(
+    mut proxy: ProxyServerConfig,
+    allow_missing_node_yaml: bool,
+) -> Result<ProxyServerConfig> {
+    // Normalize empty/whitespace-only dialer_proxy to None while preserving raw whitespace
+    // on non-empty target names (subscription node/group names may have leading/trailing spaces).
+    proxy.dialer_proxy = proxy
+        .dialer_proxy
+        .take()
+        .filter(|s| !s.trim().is_empty());
+
+    if proxy.protocol == ProxyProtocol::MihomoNode {
+        if proxy.id == BUILTIN_MIHOMO_PROXY_ID {
+            return Err(anyhow!("内置 mihomo 代理 ID 为系统保留，不可用于独立服务器"));
+        }
+        if proxy.name.chars().any(|c| c.is_control()) {
+            return Err(anyhow!("代理服务器名称包含非法控制字符"));
+        }
+        match proxy.mihomo_node_yaml.as_deref() {
+            Some(raw_yaml) if !raw_yaml.trim().is_empty() => {
+                if raw_yaml.trim() == PASSWORD_MASK {
+                    return Err(anyhow!("节点配置凭据无效，请重新粘贴分享链接或 YAML"));
+                }
+                let preview = crate::mihomo_uri::parse_single_custom_proxy_input(raw_yaml)?;
+                proxy.mihomo_type = Some(preview.mihomo_type);
+                proxy.host = preview.host;
+                proxy.port = preview.port;
+                proxy.udp_enabled = preview.udp_enabled;
+                proxy.tls = preview.tls;
+                proxy.mihomo_node_summary = preview.summary;
+                proxy.mihomo_node_yaml = Some(preview.normalized_yaml);
+                if proxy.name.trim().is_empty() {
+                    proxy.name = preview
+                        .suggested_name
+                        .unwrap_or_else(|| format!("{}:{}", proxy.host, proxy.port));
+                }
+            }
+            _ if allow_missing_node_yaml => {
+                proxy.mihomo_node_yaml = None;
+            }
+            _ => {
+                return Err(anyhow!("多协议节点缺少有效的分享链接或 YAML 配置"));
+            }
+        }
+        proxy.username = None;
+        proxy.password = None;
+        proxy.probe_target = None;
+        proxy.tls_server_name = None;
+        validate_custom_proxy_fields(&proxy)?;
+        proxy.host = proxy.host.trim().to_string();
+        proxy.name = proxy.name.trim().to_string();
+        return Ok(proxy);
+    }
+
+    proxy.mihomo_type = None;
+    proxy.mihomo_node_yaml = None;
+    proxy.mihomo_node_summary = None;
     validate_custom_proxy_fields(&proxy)?;
     proxy.host = proxy.host.trim().to_string();
     proxy.name = proxy.name.trim().to_string();
@@ -15279,6 +15549,15 @@ fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
                 proxy.password = Some(dpapi_encrypt_local_machine(plain)?);
             }
         }
+        if let Some(plain_yaml) = proxy
+            .mihomo_node_yaml
+            .as_deref()
+            .filter(|y| !y.trim().is_empty())
+        {
+            if !plain_yaml.starts_with("dpapi:") {
+                proxy.mihomo_node_yaml = Some(dpapi_encrypt_local_machine(plain_yaml)?);
+            }
+        }
     }
     for listener in &mut disk_cfg.custom_listeners {
         if let Some(plain) = listener.password.as_deref().filter(|p| !p.is_empty()) {
@@ -15504,6 +15783,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(stored.clone());
@@ -15666,6 +15949,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(stored_proxy.clone());
@@ -15950,6 +16237,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         cfg.rules.push(AppRule {
             id: Uuid::new_v4(),
@@ -16492,6 +16783,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         assert!(validate_custom_proxy_fields(&valid_v4).is_ok());
 
@@ -16663,6 +16958,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let second = ProxyServerConfig {
             id: Uuid::new_v4(),
@@ -16676,6 +16975,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let builtin = ProxyServerConfig {
             id: BUILTIN_MIHOMO_PROXY_ID,
@@ -16689,6 +16992,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         let mut cfg = AppConfig {
@@ -17093,6 +17400,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             },
             ProxyServerConfig {
                 id: p2_id,
@@ -17106,6 +17417,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             },
         ];
 
@@ -17190,6 +17505,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         let ports = HashMap::from([("GroupA".to_string(), 31001)]);
 
@@ -17665,6 +17984,10 @@ mod tests {
             probe_target: None,
             tls: true,
             tls_server_name: Some("proxy.example.com".into()),
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let initial_plain = ProxyServerConfig {
             id: plain_id,
@@ -17678,6 +18001,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         let mut cfg = AppConfig::default();
@@ -17911,6 +18238,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         let mut cfg = AppConfig::default();
@@ -18240,6 +18571,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         let mut cfg = AppConfig::default();
@@ -18470,6 +18805,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             },
             ProxyServerConfig {
                 id: unbound_proxy_id,
@@ -18483,6 +18822,10 @@ mod tests {
                 probe_target: None,
                 tls: true,
                 tls_server_name: Some("proxy.example.com".into()),
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             },
         ];
         cfg.rules.push(AppRule {
@@ -18825,6 +19168,10 @@ mod tests {
             probe_target: None,
             tls: true,
             tls_server_name: Some("sni.example.com".into()),
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         }];
 
         // Editing name on same endpoint with both username & password masked restores both secrets
@@ -18840,6 +19187,10 @@ mod tests {
             probe_target: Some("http://www.gstatic.com/generate_204".into()),
             tls: true,
             tls_server_name: Some("sni.example.com".into()),
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         resolve_masked_credentials(&mut same, &existing).expect("matching endpoint restores both");
         assert_eq!(same.username.as_deref(), Some("alice"));
@@ -19311,6 +19662,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies.push(proxy.clone());
@@ -20770,6 +21125,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         let mut cfg = AppConfig::default();
@@ -21207,6 +21566,10 @@ rules:
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             }];
         }
         let mut wsl = antlane_common::WslProxyConfig::default();
@@ -21287,6 +21650,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         }];
         let mihomo_cfg = MihomoConfig {
             enabled: true,
@@ -21377,6 +21744,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         {
             let mut cfg = engine.state.config.write().unwrap();
@@ -21466,6 +21837,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         {
             let mut cfg = engine.state.config.write().unwrap();
@@ -21780,6 +22155,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         engine.state.config.write().unwrap().proxies = vec![loopback_proxy];
         let mut proxy_conflict = initial.clone();
@@ -21868,6 +22247,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let listener = CustomListenerConfig {
             id: Uuid::new_v4(),
@@ -22454,6 +22837,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         cfg.wsl_proxy = WslProxyConfig {
             enabled: true,
@@ -22767,6 +23154,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let proxy_b1 = ProxyServerConfig {
             id: Uuid::new_v4(),
@@ -23808,6 +24199,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         engine.save_proxy(proxy_a.clone()).await.unwrap();
 
@@ -24727,6 +25122,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         init_cfg.proxies.push(antlane_common::ProxyServerConfig {
             id: Uuid::new_v4(),
@@ -24740,6 +25139,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&init_cfg).unwrap()).unwrap();
 
@@ -25260,6 +25663,10 @@ rules:
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -34677,6 +35084,10 @@ rules:
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             })
             .await
             .unwrap();
@@ -34956,6 +35367,10 @@ rules:
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             })
             .await
             .unwrap();
@@ -35855,6 +36270,10 @@ rules:
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             }],
             default_proxy_id: Some(proxy_id),
             default_app_policy: DefaultAppPolicy::Proxy {
@@ -35955,6 +36374,153 @@ rules:
             def_tree.effective_target, None,
             "DefaultAppPolicy::Proxy with mihomo_target=None must not fall back to default_proxy_id"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn p1_dpapi_redaction_masked_preserve_legacy_v1_and_guards() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-p1-engine-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let vless_uri = "vless://11111111-1111-1111-1111-111111111111@vless.example.com:443?security=tls&sni=example.com#NodeA";
+        let relay_id = Uuid::new_v4();
+        let node_id = Uuid::new_v4();
+
+        let relay = ProxyServerConfig {
+            id: relay_id,
+            name: "RelaySocks".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        let node = ProxyServerConfig {
+            id: node_id,
+            name: "NodeA".into(),
+            protocol: ProxyProtocol::MihomoNode,
+            host: "placeholder".into(),
+            port: 1,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: Some(vless_uri.into()),
+            mihomo_node_summary: None,
+            dialer_proxy: Some(custom_proxy_mihomo_name(relay_id)),
+        };
+
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path.clone());
+        // Legacy v1 cannot save MihomoNode or dialer_proxy
+        assert!(engine.save_proxy_with_tls_policy_for_caller(node.clone(), false, true).await.is_err());
+
+        // Save relay and node via v2
+        engine.save_proxy_with_tls_policy_for_caller(relay.clone(), true, true).await.unwrap();
+        engine.save_proxy_with_tls_policy_for_caller(node.clone(), true, true).await.unwrap();
+
+        // Raw config file on disk must DPAPI-encrypt mihomo_node_yaml
+        let disk_json = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!disk_json.contains("11111111-1111-1111-1111-111111111111"), "plaintext uuid leaked to disk!");
+        assert!(disk_json.contains("dpapi:"), "mihomo_node_yaml must be DPAPI-encrypted on disk");
+
+        // Reload roundtrip works cleanly
+        match load_config_state(&cfg_path) {
+            ConfigLoadState::Loaded { config, has_dpapi_decrypt_failure, .. } => {
+                assert!(!has_dpapi_decrypt_failure);
+                let reloaded = config.find_proxy(node_id).unwrap();
+                assert_eq!(reloaded.mihomo_type.as_deref(), Some("vless"));
+                assert!(reloaded.mihomo_node_yaml.as_deref().unwrap().contains("11111111-1111-1111-1111-111111111111"));
+            }
+            _ => panic!("expected ConfigLoadState::Loaded"),
+        }
+
+        // Redaction masks mihomo_node_yaml; UserProxyInfo omits it
+        let redacted = redact_config_passwords(engine.state.config.read().unwrap().clone());
+        assert_eq!(redacted.find_proxy(node_id).unwrap().mihomo_node_yaml.as_deref(), Some(PASSWORD_MASK));
+        let user_status = engine.get_user_status().await;
+        let user_node = user_status.proxies.iter().find(|p| p.id == node_id).unwrap();
+        assert_eq!(user_node.mihomo_type.as_deref(), Some("vless"));
+        assert_eq!(user_node.dialer_proxy.as_deref(), Some(custom_proxy_mihomo_name(relay_id).as_str()));
+
+        // Masked edit preserves node YAML and metadata while updating name & dialer_proxy whitespace
+        let mut masked_edit = redacted.find_proxy(node_id).unwrap().clone();
+        masked_edit.name = "NodeA Renamed".into();
+        masked_edit.dialer_proxy = Some(" Spaced Group ".into());
+        engine.save_proxy_with_tls_policy_for_caller(masked_edit, true, true).await.unwrap();
+        let updated = engine.state.config.read().unwrap().find_proxy(node_id).unwrap().clone();
+        assert_eq!(updated.name, "NodeA Renamed");
+        assert_eq!(updated.dialer_proxy.as_deref(), Some(" Spaced Group "));
+        assert!(updated.mihomo_node_yaml.as_deref().unwrap().contains("11111111-1111-1111-1111-111111111111"));
+
+        // Restore chain NodeA -> RelaySocks for deletion + privilege tests
+        let mut rechain = redacted.find_proxy(node_id).unwrap().clone();
+        rechain.dialer_proxy = Some(custom_proxy_mihomo_name(relay_id));
+        engine.save_proxy_with_tls_policy_for_caller(rechain, true, true).await.unwrap();
+
+        // Deletion guard: cannot delete RelaySocks while NodeA chains through it
+        let del_err = engine.delete_proxy_for_caller(relay_id, true).await.unwrap_err().to_string();
+        assert!(del_err.contains("NodeA"), "expected dependent proxy name in error: {del_err}");
+
+        // Direct probe guard: reject testing MihomoNode or proxy with dialer_proxy
+        assert!(engine.test_proxy_with_tls_policy(&updated, true).await.is_err());
+        let mut socks_with_dp = relay.clone();
+        socks_with_dp.dialer_proxy = Some("SomeGroup".into());
+        assert!(engine.test_proxy_with_tls_policy(&socks_with_dp, true).await.is_err());
+
+        // Transitive privilege guard: binding NodeA to an admin rule protects RelaySocks too
+        let rule = AppRule {
+            id: Uuid::new_v4(),
+            name: "AdminRule".into(),
+            enabled: true,
+            match_mode: MatchMode::ProcessName,
+            pattern: "admin.exe".into(),
+            include_children: true,
+            kill_switch: false,
+            allow_quic: false,
+            bypass_tailscale: false,
+            bypass_lan_direct: false,
+            split_lanes: Vec::new(),
+            process_filter: None,
+            exit_guard: None,
+            action: RuleAction::Proxy { proxy_id: BUILTIN_MIHOMO_PROXY_ID },
+            mihomo_target: Some(custom_proxy_mihomo_name(node_id)),
+        };
+        engine.state.config.write().unwrap().rules.push(rule);
+        let priv_ids = engine.collect_effective_privileged_proxy_ids(&engine.state.config.read().unwrap());
+        assert!(priv_ids.contains(&node_id));
+        assert!(priv_ids.contains(&relay_id), "RelaySocks must inherit privileged protection from NodeA");
+        assert!(engine.delete_proxy_for_caller(relay_id, false).await.is_err());
+
+        // Corrupted DPAPI blob sets has_dpapi_decrypt_failure = true and drops node_yaml
+        let mut corrupt_json: serde_json::Value = serde_json::from_str(&disk_json).unwrap();
+        corrupt_json["proxies"][1]["mihomo_node_yaml"] = serde_json::Value::String("dpapi:NOT_VALID_BASE64!!!".into());
+        let corrupt_path = tmp_dir.join("corrupt.json");
+        std::fs::write(&corrupt_path, serde_json::to_string(&corrupt_json).unwrap()).unwrap();
+        match load_config_state(&corrupt_path) {
+            ConfigLoadState::Loaded { config, has_dpapi_decrypt_failure, .. } => {
+                assert!(has_dpapi_decrypt_failure);
+                assert!(config.find_proxy(node_id).unwrap().mihomo_node_yaml.is_none());
+            }
+            _ => panic!("expected ConfigLoadState::Loaded"),
+        }
+
+        // Cycle validation on save: RelaySocks -> NodeA (which already points to RelaySocks)
+        let mut cyc_relay = relay.clone();
+        cyc_relay.dialer_proxy = Some(custom_proxy_mihomo_name(node_id));
+        let cyc_err = engine.save_proxy_with_tls_policy_for_caller(cyc_relay, true, true).await.unwrap_err().to_string();
+        assert!(cyc_err.contains("循环"), "expected cycle error, got: {cyc_err}");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

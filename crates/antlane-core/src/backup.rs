@@ -1,6 +1,6 @@
 use crate::engine::{
     harden_program_data_dir, harden_program_data_path, is_script_wrapper_target,
-    migrate_legacy_external_proxy_rules, normalize_and_validate_custom_proxy, validate_rule_target,
+    migrate_legacy_external_proxy_rules, validate_rule_target,
     PASSWORD_MASK,
 };
 use crate::mihomo::{
@@ -62,6 +62,7 @@ pub const BACKUP_FORMAT_ID: &str = "antlane-backup";
 pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 3;
 pub const MIN_READER_SCHEMA_VERSION: u32 = 1;
 pub const TLS_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 2;
+pub const MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 3;
 pub const BACKUP_PBKDF2_ITERATIONS: u32 = 310_000;
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
@@ -579,6 +580,7 @@ pub fn build_backup_json_v3(
     } else {
         for proxy in &mut clean_app.proxies {
             proxy.password = None;
+            proxy.mihomo_node_yaml = None;
         }
         for listener in &mut clean_app.custom_listeners {
             listener.password = None;
@@ -632,6 +634,11 @@ pub fn build_backup_json_v3(
         if let Some(p) = proxy.password.as_deref() {
             if p.starts_with("dpapi:") || p == PASSWORD_MASK || p.is_empty() {
                 proxy.password = None;
+            }
+        }
+        if let Some(y) = proxy.mihomo_node_yaml.as_deref() {
+            if y.starts_with("dpapi:") || y == PASSWORD_MASK || y.trim().is_empty() {
+                proxy.mihomo_node_yaml = None;
             }
         }
     }
@@ -714,7 +721,14 @@ pub fn build_backup_json_v3(
         ui_prefs,
     };
 
-    let min_reader_schema = if payload.app_config.proxies.iter().any(|p| p.tls) {
+    let min_reader_schema = if payload
+        .app_config
+        .proxies
+        .iter()
+        .any(|p| p.requires_mihomo_core())
+    {
+        MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION
+    } else if payload.app_config.proxies.iter().any(|p| p.tls) {
         TLS_PROXY_MIN_READER_SCHEMA_VERSION
     } else {
         MIN_READER_SCHEMA_VERSION
@@ -2425,7 +2439,13 @@ pub fn prepare_backup_import(
                 proxy.password = None;
             }
         }
-        let proxy = normalize_and_validate_custom_proxy(proxy)?;
+        if let Some(y) = proxy.mihomo_node_yaml.as_deref() {
+            if y.starts_with("dpapi:") || y == PASSWORD_MASK || y.trim().is_empty() {
+                proxy.mihomo_node_yaml = None;
+            }
+        }
+        let proxy =
+            crate::engine::normalize_and_validate_custom_proxy_for_import(proxy)?;
         if is_loopback_host_str(&proxy.host)
             && (proxy.port == relay_port
                 || (mihomo_config.enabled && blocked_internal_ports.contains(&proxy.port))
@@ -2439,7 +2459,9 @@ pub fn prepare_backup_import(
                 proxy.port
             );
         }
-        if proxy.username.is_some() && proxy.password.is_none() {
+        if (proxy.username.is_some() && proxy.password.is_none())
+            || (proxy.is_mihomo_node() && proxy.mihomo_node_yaml.is_none())
+        {
             proxies_missing_passwords.push(proxy.name.clone());
         }
         normalized_proxies.push(proxy);
@@ -3382,6 +3404,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             }],
             rules: vec![AppRule {
                 id: Uuid::new_v4(),
@@ -4494,6 +4520,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         app2.proxies.push(second_proxy.clone());
         app2.default_proxy_id = Some(second_proxy.id);
@@ -4553,6 +4583,10 @@ mod tests {
             probe_target: None,
             tls: true,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
 
         let exported =
@@ -6244,6 +6278,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             }],
             rules: vec![AppRule {
                 id: Uuid::new_v4(),
@@ -6515,6 +6553,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             }],
             rules: vec![AppRule {
                 id: Uuid::new_v4(),
@@ -6673,5 +6715,49 @@ mod tests {
         bad.rules[0].pattern = "claude_pzs8sxrjxfjjc".into();
         let bad_json = build_backup_json(&bad, &mihomo_cfg, None, None, None, false, None).unwrap();
         assert!(prepare_backup_import(&bad_json, None, 19080, &[], None).is_err());
+    }
+
+    #[test]
+    fn p1_backup_plaintext_strips_node_yaml_encrypted_preserves_and_bumps_schema() {
+        let mut cfg = AppConfig::default();
+        let node_id = Uuid::new_v4();
+        cfg.proxies.push(ProxyServerConfig {
+            id: node_id,
+            name: "MultiNode".into(),
+            protocol: ProxyProtocol::MihomoNode,
+            host: "vless.example.com".into(),
+            port: 443,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: true,
+            tls_server_name: None,
+            mihomo_type: Some("vless".into()),
+            mihomo_node_yaml: Some("type: vless\nserver: vless.example.com\nport: 443\nuuid: 11111111-1111-1111-1111-111111111111\ntls: true\n".into()),
+            mihomo_node_summary: Some("TLS".into()),
+            dialer_proxy: Some(" Relay Group ".into()),
+        });
+        let mihomo_cfg = MihomoConfig::default();
+
+        // Plaintext export strips mihomo_node_yaml and bumps min_reader_schema to 3
+        let plain_json = build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        assert!(!plain_json.contains("11111111-1111-1111-1111-111111111111"), "plaintext backup leaked node YAML secret");
+        let plain_info = inspect_backup_json(&plain_json).unwrap();
+        assert_eq!(plain_info.min_reader_schema, MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION);
+        let plain_prepared = prepare_backup_import(&plain_json, None, 19080, &[], None).unwrap();
+        assert!(plain_prepared.app_config.proxies[0].mihomo_node_yaml.is_none());
+        assert_eq!(plain_prepared.app_config.proxies[0].dialer_proxy.as_deref(), Some(" Relay Group "));
+
+        // Encrypted export preserves mihomo_node_yaml and dialer_proxy cleanly
+        let enc_json = build_backup_json(&cfg, &mihomo_cfg, None, None, None, true, Some("secret-pass")).unwrap();
+        let enc_info = inspect_backup_json(&enc_json).unwrap();
+        assert_eq!(enc_info.min_reader_schema, MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION);
+        let enc_prepared = prepare_backup_import(&enc_json, Some("secret-pass"), 19080, &[], None).unwrap();
+        let restored = &enc_prepared.app_config.proxies[0];
+        assert_eq!(restored.protocol, ProxyProtocol::MihomoNode);
+        assert_eq!(restored.mihomo_type.as_deref(), Some("vless"));
+        assert!(restored.mihomo_node_yaml.as_deref().unwrap().contains("11111111-1111-1111-1111-111111111111"));
+        assert_eq!(restored.dialer_proxy.as_deref(), Some(" Relay Group "));
     }
 }

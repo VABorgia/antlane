@@ -217,6 +217,9 @@ pub async fn connect_via_proxy(
             .await
             .context("HTTP CONNECT handshake timed out")??;
         }
+        ProxyProtocol::MihomoNode => {
+            anyhow::bail!("多协议节点需通过内置 Mihomo 内核转发，不支持直连");
+        }
     }
 
     Ok(stream)
@@ -786,6 +789,9 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
             }
             ProxyProtocol::Http => {
                 probe_http_connect_stream_until(&mut stream, proxy, deadline).await?;
+            }
+            ProxyProtocol::MihomoNode => {
+                anyhow::bail!("多协议节点需通过内置 Mihomo 内核转发，不支持直连探测");
             }
         }
         Ok(())
@@ -3139,6 +3145,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         socks5_handshake_and_connect(
@@ -3196,6 +3206,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         http_connect_handshake(
@@ -3222,6 +3236,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let token = "test-bridge-token".to_string();
         let expected_auth = Arc::new(format!(
@@ -3332,6 +3350,10 @@ mod tests {
                 probe_target: probe_target.map(str::to_string),
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             }
         };
 
@@ -3448,6 +3470,10 @@ mod tests {
             probe_target: None,
             tls: true,
             tls_server_name: Some("  edge.example.com  ".into()),
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         assert_eq!(
             resolve_tls_server_name(&with_custom_sni).unwrap(),
@@ -3514,6 +3540,10 @@ mod tests {
                 } else {
                     None
                 },
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             };
 
             let status = probe_proxy(&proxy).await;

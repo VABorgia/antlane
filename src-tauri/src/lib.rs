@@ -512,6 +512,7 @@ async fn flush_dns_cache() -> Result<(), String> {
 
 fn proxy_requires_v2_ipc(proxy: &ProxyServerConfig) -> bool {
     proxy.tls
+        || proxy.requires_mihomo_core()
         || proxy
             .tls_server_name
             .as_deref()
@@ -534,6 +535,20 @@ fn map_proxy_v2_ipc_error(is_v2: bool, message: String) -> String {
             .to_string();
     }
     message
+}
+
+#[tauri::command]
+async fn parse_custom_proxy_node(
+    input: String,
+) -> Result<antlane_common::ParsedCustomProxyPreview, String> {
+    match ipc_client::request(IpcRequest::ParseCustomProxyNode { input })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::ParsedCustomProxyNode(preview) => Ok(preview),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
 }
 
 #[tauri::command]
@@ -2787,6 +2802,7 @@ pub fn run() {
             save_direct_bypass_config,
             flush_dns_cache,
             save_proxy,
+            parse_custom_proxy_node,
             delete_proxy,
             test_proxy,
             save_rule,
@@ -3006,6 +3022,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let old_save_err = "Invalid IPC request: unknown variant `save_proxy_v2`, expected one of ...";
         let old_test_err = "Invalid IPC request: unknown variant `test_proxy_v2`, expected one of ...";
