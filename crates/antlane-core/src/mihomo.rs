@@ -7216,21 +7216,14 @@ fn collect_reachable_proxy_groups_ci(
         if cur.trim().is_empty() || !visited.insert(cur.clone()) {
             continue;
         }
-        if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
+        let is_custom_proxy = if let Some(cid) = parse_custom_proxy_mihomo_name(&cur) {
             protected_custom_proxy_ids.insert(cid);
-            let exact_proxies = find_static_proxy_mappings_exact(root, &cur);
-            if !exact_proxies.is_empty() {
-                inspect_matched_proxies(exact_proxies, &mut queue, &mut all_groups_protected);
-            }
-            continue;
-        }
+            true
+        } else {
+            false
+        };
         if let Some((pid, _)) = parse_cross_profile_node_mihomo_name(&cur) {
             protected_cross_profile_ids.insert(pid);
-            let exact_proxies = find_static_proxy_mappings_exact(root, &cur);
-            if !exact_proxies.is_empty() {
-                inspect_matched_proxies(exact_proxies, &mut queue, &mut all_groups_protected);
-            }
-            continue;
         }
         if cur.eq_ignore_ascii_case("GLOBAL") {
             all_groups_protected = true;
@@ -7292,7 +7285,7 @@ fn collect_reachable_proxy_groups_ci(
             }
             continue;
         }
-        if !is_direct_like_outbound(&cur) && !is_reject_outbound(&cur) {
+        if !is_custom_proxy && !is_direct_like_outbound(&cur) && !is_reject_outbound(&cur) {
             if let Some(providers_map) =
                 mapping_get_ci(root, "proxy-providers").and_then(Value::as_mapping)
             {
@@ -84156,6 +84149,94 @@ rules:
             mgr.delete_profile_for_caller(prof_b.id, true, false).await.is_ok(),
             "standard user must be able to delete profB when only unrelated custom proxies reference it"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn round4_spoofed_internal_name_proxy_groups_are_fully_traversed_and_protected() {
+        let tmp = std::env::temp_dir().join(format!("antlane-r4-{}", Uuid::new_v4()));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let fake_prof_id = Uuid::new_v4();
+        let fake_xp_name = cross_profile_node_mihomo_name(fake_prof_id, "NodeX").unwrap();
+        let fake_custom_id = Uuid::new_v4();
+        let fake_custom_name = custom_proxy_mihomo_name(fake_custom_id);
+
+        // Case 1: subscription defines a real proxy-group named like `antlane-xp-n-<hex>-<b64>`
+        let yaml_xp = format!(
+            "proxies:\n  - name: RealNode\n    type: ss\n    server: 198.51.100.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: \"{fake_xp_name}\"\n    type: select\n    proxies: [Downstream]\n  - name: Downstream\n    type: select\n    proxies: [RealNode]\nrules:\n  - MATCH,Downstream\n"
+        );
+        let root_xp: Mapping = serde_yaml::from_str(&yaml_xp).unwrap();
+        let rep_xp = collect_reachable_proxy_groups_ci(
+            &root_xp,
+            std::slice::from_ref(&fake_xp_name),
+            false,
+            None,
+        );
+        assert!(rep_xp.protected_cross_profile_ids.contains(&fake_prof_id));
+        assert!(rep_xp.protected.contains(&fake_xp_name.to_ascii_lowercase()));
+        assert!(rep_xp.protected.contains("downstream"));
+
+        let upd_xp = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some(fake_xp_name.clone()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        assert!(mgr
+            .ensure_select_proxy_allowed_on_yaml_with_policy_and_live(
+                &upd_xp,
+                None,
+                &[],
+                &[],
+                None,
+                MihomoMode::Rule,
+                Some(&yaml_xp),
+                true,
+                false,
+                "Downstream",
+                None,
+                "系统更新组件代理",
+            )
+            .is_err());
+
+        // Case 2: subscription defines a real proxy-group named like `antlane-custom-<uuid>`
+        let yaml_custom = format!(
+            "proxies:\n  - name: RealNode\n    type: ss\n    server: 198.51.100.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: \"{fake_custom_name}\"\n    type: select\n    proxies: [Downstream]\n  - name: Downstream\n    type: select\n    proxies: [RealNode]\nrules:\n  - MATCH,Downstream\n"
+        );
+        let root_custom: Mapping = serde_yaml::from_str(&yaml_custom).unwrap();
+        let rep_custom = collect_reachable_proxy_groups_ci(
+            &root_custom,
+            std::slice::from_ref(&fake_custom_name),
+            false,
+            None,
+        );
+        assert!(rep_custom.protected_custom_proxy_ids.contains(&fake_custom_id));
+        assert!(rep_custom.protected.contains(&fake_custom_name.to_ascii_lowercase()));
+        assert!(rep_custom.protected.contains("downstream"));
+
+        let upd_custom = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some(fake_custom_name.clone()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        assert!(mgr
+            .ensure_select_proxy_allowed_on_yaml_with_policy_and_live(
+                &upd_custom,
+                None,
+                &[],
+                &[],
+                None,
+                MihomoMode::Rule,
+                Some(&yaml_custom),
+                true,
+                false,
+                "Downstream",
+                None,
+                "系统更新组件代理",
+            )
+            .is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
