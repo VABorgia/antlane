@@ -27046,43 +27046,6 @@ impl MihomoManager {
         )
     }
 
-    fn resolve_cross_profile_proxies_for_policy_and_custom(
-        &self,
-        policy: &SystemUpdaterProxyConfig,
-        custom_proxies: &[ProxyServerConfig],
-    ) -> Vec<Mapping> {
-        let mut targets = BTreeSet::new();
-        if let Some(t) = policy.target_override.as_deref() {
-            if parse_cross_profile_node_mihomo_name(t).is_some() {
-                targets.insert(t.trim().to_string());
-            }
-        }
-        for p in custom_proxies {
-            if let Some(dp) = p.dialer_proxy.as_deref() {
-                if parse_cross_profile_node_mihomo_name(dp).is_some() {
-                    targets.insert(dp.trim().to_string());
-                }
-            }
-        }
-        if targets.is_empty() {
-            return Vec::new();
-        }
-        let registered_ids: HashSet<Uuid> = self
-            .profiles
-            .read()
-            .unwrap()
-            .profiles
-            .iter()
-            .map(|p| p.id)
-            .collect();
-        resolve_cross_profile_proxies_from_targets(&targets, |pid| {
-            if !registered_ids.contains(&pid) {
-                return None;
-            }
-            read_profile_yaml_by_id(&self.home_dir, pid)
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_select_proxy_allowed_on_yaml_with_policy_and_live(
         &self,
@@ -27110,8 +27073,30 @@ impl MihomoManager {
         let Some(root) = val.as_mapping_mut() else {
             bail!("生效中的 Mihomo YAML 根节点不是映射对象");
         };
-        let cross_profile_proxies =
-            self.resolve_cross_profile_proxies_for_policy_and_custom(policy, custom_proxies);
+        let mut bindings = self.rule_bindings.read().unwrap().clone();
+        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        let custom_listeners = self.custom_listeners.read().unwrap().clone();
+        let stored_wsl_proxy = self.wsl_proxy.read().unwrap().clone();
+        let stored_sys_upd = self.system_updater.read().unwrap().clone();
+        if let Some(t) = policy
+            .target_override
+            .as_deref()
+            .filter(|s| parse_cross_profile_node_mihomo_name(s).is_some())
+        {
+            bindings.push(RuleTargetBinding {
+                rule_id: Uuid::nil(),
+                target: t.to_string(),
+            });
+        }
+        let cross_profile_proxies = self.resolve_cross_profile_proxies_for_state(
+            &bindings,
+            &ks_rules,
+            &custom_listeners,
+            &stored_wsl_proxy,
+            &stored_sys_upd,
+            custom_proxies,
+            None,
+        );
         inject_cross_profile_proxies(root, &cross_profile_proxies);
         let _ = inject_custom_proxies(root, custom_proxies);
 
@@ -84237,6 +84222,82 @@ rules:
                 "系统更新组件代理",
             )
             .is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn round5_select_auth_resolves_rule_binding_cross_profile_nodes_without_false_provider_lock() {
+        let tmp = std::env::temp_dir().join(format!("antlane-r5-{}", Uuid::new_v4()));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
+
+        let prof_b_yaml = "proxies:\n  - name: NodeX\n    type: ss\n    server: 198.51.100.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,NodeX\n";
+        let prof_b = mgr
+            .import_local_yaml("ProfB".into(), prof_b_yaml.to_string(), true)
+            .await
+            .unwrap();
+        let xp_name = cross_profile_node_mihomo_name(prof_b.id, "NodeX").unwrap();
+
+        // Active profile has an unrelated dynamic http proxy-provider, UnrelatedGroup,
+        // and SysGroup referencing xp_name (which is ONLY introduced via rule_bindings).
+        let prof_a_yaml = format!(
+            "proxies:\n  - name: Normal\n    type: ss\n    server: 198.51.100.10\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-providers:\n  UnrelatedProvider:\n    type: http\n    url: https://example.com/sub.yaml\n    interval: 3600\nproxy-groups:\n  - name: UnrelatedGroup\n    type: select\n    proxies: [Normal]\n    use: [UnrelatedProvider]\n  - name: SysGroup\n    type: select\n    proxies: [\"{xp_name}\"]\nrules:\n  - MATCH,UnrelatedGroup\n"
+        );
+        let _prof_a = mgr
+            .import_local_yaml("ProfA".into(), prof_a_yaml.clone(), true)
+            .await
+            .unwrap();
+
+        *mgr.rule_bindings.write().unwrap() = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: xp_name,
+        }];
+        let upd = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("SysGroup".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        *mgr.system_updater.write().unwrap() = upd.clone();
+
+        // Standard user MUST be allowed to switch UnrelatedGroup (no false dynamic_provider_blocked),
+        // and STILL rejected from switching SysGroup.
+        let allowed = mgr
+            .ensure_select_proxy_allowed_on_yaml_with_policy_and_live(
+                &upd,
+                None,
+                &[],
+                &[],
+                None,
+                MihomoMode::Rule,
+                Some(&prof_a_yaml),
+                true,
+                false,
+                "UnrelatedGroup",
+                None,
+                "系统更新组件代理",
+            )
+            .expect("UnrelatedGroup must not be falsely locked by unrelated proxy-provider");
+        assert_eq!(allowed, SelectionAuthDecision::Allowed);
+
+        assert!(
+            mgr.ensure_select_proxy_allowed_on_yaml_with_policy_and_live(
+                &upd,
+                None,
+                &[],
+                &[],
+                None,
+                MihomoMode::Rule,
+                Some(&prof_a_yaml),
+                true,
+                false,
+                "SysGroup",
+                None,
+                "系统更新组件代理",
+            )
+            .is_err(),
+            "SysGroup must remain protected"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
