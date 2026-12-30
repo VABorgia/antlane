@@ -22143,6 +22143,23 @@ impl MihomoManager {
             return false;
         }
         let custom_proxies = self.custom_proxies.read().unwrap().clone();
+        let any_custom_reaches_profile = |all_protected: bool, reachable_ids: &HashSet<Uuid>| -> bool {
+            if all_protected {
+                return custom_proxies.iter().any(|p| {
+                    let name = custom_proxy_mihomo_name(p.id);
+                    analyze_custom_proxy_chain_external_deps(&name, &custom_proxies)
+                        .cross_profile_ids
+                        .contains(&profile_id)
+                });
+            }
+            reachable_ids.iter().any(|&cid| {
+                let name = custom_proxy_mihomo_name(cid);
+                analyze_custom_proxy_chain_external_deps(&name, &custom_proxies)
+                    .cross_profile_ids
+                    .contains(&profile_id)
+            })
+        };
+
         if let Some(target) = sys_upd
             .target_override
             .as_deref()
@@ -22154,34 +22171,31 @@ impl MihomoManager {
             {
                 return true;
             }
-            if parse_custom_proxy_mihomo_name(target).is_some() {
-                let deps = analyze_custom_proxy_chain_external_deps(target, &custom_proxies);
-                if deps.cross_profile_ids.contains(&profile_id) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        // When no explicit target_override is set, check reachable custom proxies (including fallback).
-        let (all_protected, reachable_ids) =
-            self.collect_system_updater_reachable_custom_proxy_ids(&sys_upd);
-        if all_protected {
-            return custom_proxies.iter().any(|p| {
-                let name = custom_proxy_mihomo_name(p.id);
-                analyze_custom_proxy_chain_external_deps(&name, &custom_proxies)
+            if parse_custom_proxy_mihomo_name(target).is_some()
+                && analyze_custom_proxy_chain_external_deps(target, &custom_proxies)
                     .cross_profile_ids
                     .contains(&profile_id)
-            });
-        }
-        for cid in reachable_ids {
-            let name = custom_proxy_mihomo_name(cid);
-            if analyze_custom_proxy_chain_external_deps(&name, &custom_proxies)
-                .cross_profile_ids
-                .contains(&profile_id)
             {
                 return true;
             }
+            // Also check transitive reachability via active profile (e.g. Group -> custom-A -> xp-n-*).
+            let (all_protected, reachable_ids) =
+                self.collect_system_updater_reachable_custom_proxy_ids(&sys_upd);
+            return any_custom_reaches_profile(all_protected, &reachable_ids);
         }
+
+        // Automatic routing (no target_override): align strictly with `resolve_system_updater_routing_mode`.
+        let has_profile = self.registry_error.read().unwrap().is_some()
+            || self
+                .read_effective_profile_yaml()
+                .map(|(_, has)| has)
+                .unwrap_or(true);
+        if has_profile {
+            let (all_protected, reachable_ids) =
+                self.collect_system_updater_reachable_custom_proxy_ids(&sys_upd);
+            return any_custom_reaches_profile(all_protected, &reachable_ids);
+        }
+
         let default_proxy_id = *self.default_proxy_id.read().unwrap();
         if let Some(fb_id) =
             resolve_system_updater_fallback_proxy_id(&sys_upd, default_proxy_id, &custom_proxies)
@@ -26710,16 +26724,42 @@ impl MihomoManager {
                 "管理员已将「系统更新组件代理」固定到 \"{target}\"，目标订阅配置包含同名策略组或节点，已拒绝应用以防劫持系统更新出站路由"
             );
         }
-        if parse_custom_proxy_mihomo_name(target).is_some() {
+        if let Some(start_id) = parse_custom_proxy_mihomo_name(target) {
+            // Only check reserved/internal names (`antlane-custom-*` and `antlane-xp-n-*`) along
+            // the dialer_proxy chain; ordinary active-subscription relay groups (e.g. `"Relay"`)
+            // are expected to exist in the refreshed profile and must not be rejected as shadowing.
             let custom_proxies = self.custom_proxies.read().unwrap().clone();
-            let deps = analyze_custom_proxy_chain_external_deps(target, &custom_proxies);
-            for ext in &deps.external_targets {
+            let mut visited = HashSet::new();
+            let mut queue = VecDeque::new();
+            queue.push_back(start_id);
+            let mut reserved_names: Vec<String> = Vec::new();
+            while let Some(cid) = queue.pop_front() {
+                if !visited.insert(cid) {
+                    continue;
+                }
+                if cid != start_id {
+                    reserved_names.push(custom_proxy_mihomo_name(cid));
+                }
+                if let Some(raw_dp) = custom_proxies
+                    .iter()
+                    .find(|p| p.id == cid)
+                    .and_then(|p| p.dialer_proxy.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(next_cid) = parse_custom_proxy_mihomo_name(raw_dp) {
+                        queue.push_back(next_cid);
+                    } else if parse_cross_profile_node_mihomo_name(raw_dp).is_some() {
+                        reserved_names.push(raw_dp.to_string());
+                    }
+                }
+            }
+            for reserved in reserved_names {
                 if candidate_effective
                     .as_deref()
-                    .is_some_and(|y| Self::yaml_shadows_pinned_system_updater_target(y, ext))
+                    .is_some_and(|y| Self::yaml_shadows_pinned_system_updater_target(y, &reserved))
                 {
                     bail!(
-                        "管理员已将「系统更新组件代理」固定到 \"{target}\"（经由前置中转依赖 \"{ext}\"），目标订阅配置包含同名策略组或节点，已拒绝应用以防劫持系统更新出站路由"
+                        "管理员已将「系统更新组件代理」固定到 \"{target}\"（经由前置中转依赖内部节点 \"{reserved}\"），目标订阅配置包含同名策略组或节点，已拒绝应用以防劫持系统更新出站路由"
                     );
                 }
             }
@@ -83619,7 +83659,7 @@ rules:
 
         // Manager reachability check
         let tmp = std::env::temp_dir().join(format!("antlane-p1-reach-{}", Uuid::new_v4()));
-        let mgr = MihomoManager::new(&tmp, Arc::new(AtomicU32::new(0)));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
         mgr.import_local_yaml("P1".into(), profile_yaml, true)
             .await
             .unwrap();
@@ -83772,7 +83812,7 @@ rules:
     #[tokio::test]
     async fn p1_2_standard_user_blocked_when_system_updater_custom_proxy_chains_through_profile_or_xp() {
         let tmp = std::env::temp_dir().join(format!("antlane-p1-2-{}", Uuid::new_v4()));
-        let mgr = MihomoManager::new(&tmp, Arc::new(AtomicU32::new(0)));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
         let prof_a_yaml = r#"
 proxies:
   - name: NodeB
@@ -83889,5 +83929,118 @@ rules:
             MihomoMode::Rule, &routing, Some(sub_id), Some(prof_v1), &[], &[custom_xp], &[xp_map_2], false,
         );
         assert_ne!(r_xp_1, r_xp_2);
+    }
+
+    #[tokio::test]
+    async fn round2_system_updater_pins_xp_transitive_fallback_and_shadowing_allowlist() {
+        // --- 1. Group -> custom-A -> antlane-xp-n-<profB>-NodeX ---
+        let tmp = std::env::temp_dir().join(format!("antlane-r2-xp-{}", Uuid::new_v4()));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
+        let prof_b_yaml = "proxies:\n  - name: NodeX\n    type: ss\n    server: 198.51.100.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,NodeX\n";
+        let prof_b = mgr.import_local_yaml("ProfB".into(), prof_b_yaml.to_string(), true).await.unwrap();
+        let xp_name = cross_profile_node_mihomo_name(prof_b.id, "NodeX").unwrap();
+        let custom_a = p1_test_socks_proxy(Uuid::new_v4(), "CustomA", 1080, Some(&xp_name));
+        let custom_a_name = custom_proxy_mihomo_name(custom_a.id);
+
+        let prof_a_yaml = format!(
+            "proxies:\n  - name: Normal\n    type: ss\n    server: 198.51.100.10\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: UpdateGroup\n    type: select\n    proxies: [\"{custom_a_name}\"]\n  - name: Unrelated\n    type: select\n    proxies: [Normal]\nrules:\n  - MATCH,Unrelated\n"
+        );
+        let _prof_a = mgr.import_local_yaml("ProfA".into(), prof_a_yaml.clone(), true).await.unwrap();
+        *mgr.custom_proxies.write().unwrap() = vec![custom_a.clone()];
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("UpdateGroup".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        assert!(
+            mgr.system_updater_pins_cross_profile(prof_b.id),
+            "Group -> custom-A -> xp-n-<profB> must lock profB"
+        );
+        assert!(mgr.delete_profile_for_caller(prof_b.id, true, false).await.is_err());
+
+        // --- 2. target_override=None WITH active profile whose rules do NOT reach custom-A ---
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: None,
+            fallback_proxy_id: Some(custom_a.id),
+            bypass_microsoft_update: false,
+        };
+        *mgr.default_proxy_id.write().unwrap() = Some(custom_a.id);
+        assert!(
+            !mgr.system_updater_pins_cross_profile(prof_b.id),
+            "unused fallback proxy must NOT lock profB when active profile exists and does not reach it"
+        );
+
+        // --- 3. Same setup WITHOUT any active profile (has_profile == false) ---
+        let tmp_no_prof = std::env::temp_dir().join(format!("antlane-r2-noprof-{}", Uuid::new_v4()));
+        let mgr_no_prof =
+            MihomoManager::new(&tmp_no_prof.join("config.json"), Arc::new(AtomicU32::new(0)));
+        *mgr_no_prof.custom_proxies.write().unwrap() = vec![custom_a.clone()];
+        *mgr_no_prof.default_proxy_id.write().unwrap() = Some(custom_a.id);
+        *mgr_no_prof.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: None,
+            fallback_proxy_id: Some(custom_a.id),
+            bypass_microsoft_update: false,
+        };
+        assert!(
+            mgr_no_prof.system_updater_pins_cross_profile(prof_b.id),
+            "active fallback proxy (when no profile exists) MUST lock profB"
+        );
+
+        // --- 4. Shadowing check allows legitimate subscription relay group `"Relay"`,
+        //        while still blocking reserved `antlane-custom-*` and `antlane-xp-n-*` ---
+        let upstream_b = p1_test_socks_proxy(Uuid::new_v4(), "UpstreamB", 1081, Some(&xp_name));
+        let upstream_b_name = custom_proxy_mihomo_name(upstream_b.id);
+        let chained_relay = p1_test_socks_proxy(Uuid::new_v4(), "ChainedRelay", 1082, Some("Relay"));
+        let chained_relay_name = custom_proxy_mihomo_name(chained_relay.id);
+        let chained_xp = p1_test_socks_proxy(Uuid::new_v4(), "ChainedXP", 1083, Some(&upstream_b_name));
+        let chained_xp_name = custom_proxy_mihomo_name(chained_xp.id);
+
+        *mgr.custom_proxies.write().unwrap() = vec![upstream_b, chained_relay, chained_xp];
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some(chained_relay_name.clone()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        let legit_relay_profile = "proxies:\n  - name: Node1\n    type: ss\n    server: 198.51.100.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-groups:\n  - name: Relay\n    type: select\n    proxies: [Node1]\nrules:\n  - MATCH,Relay\n";
+        assert!(
+            mgr.ensure_candidate_profile_does_not_shadow_pinned_system_updater(legit_relay_profile).is_ok(),
+            "legitimate subscription group 'Relay' must NOT trigger false shadowing error"
+        );
+        let spoof_self = format!(
+            "proxy-groups:\n  - name: \"{chained_relay_name}\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n"
+        );
+        assert!(
+            mgr.ensure_candidate_profile_does_not_shadow_pinned_system_updater(&spoof_self).is_err(),
+            "shadowing antlane-custom-<target> must be blocked"
+        );
+
+        // Chained via upstream custom proxy -> cross-profile node
+        *mgr.system_updater.write().unwrap() = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some(chained_xp_name),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        let spoof_upstream = format!(
+            "proxy-groups:\n  - name: \"{upstream_b_name}\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n"
+        );
+        assert!(
+            mgr.ensure_candidate_profile_does_not_shadow_pinned_system_updater(&spoof_upstream).is_err(),
+            "shadowing upstream antlane-custom-<B> must be blocked"
+        );
+        let spoof_xp = format!(
+            "proxy-groups:\n  - name: \"{xp_name}\"\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n"
+        );
+        assert!(
+            mgr.ensure_candidate_profile_does_not_shadow_pinned_system_updater(&spoof_xp).is_err(),
+            "shadowing cross-profile antlane-xp-n-* must be blocked"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp_no_prof);
     }
 }

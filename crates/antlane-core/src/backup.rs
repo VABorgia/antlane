@@ -1098,6 +1098,10 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                         "probe_target",
                         "tls",
                         "tls_server_name",
+                        "mihomo_type",
+                        "mihomo_node_yaml",
+                        "mihomo_node_summary",
+                        "dialer_proxy",
                     ],
                     &mut out,
                 );
@@ -6746,6 +6750,11 @@ mod tests {
         let plain_info = inspect_backup_json(&plain_json).unwrap();
         assert_eq!(plain_info.min_reader_schema, MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION);
         let plain_prepared = prepare_backup_import(&plain_json, None, 19080, &[], None).unwrap();
+        assert!(
+            plain_prepared.preview.unknown_fields.is_empty(),
+            "plaintext preview reported unexpected unknown_fields: {:?}",
+            plain_prepared.preview.unknown_fields
+        );
         assert!(plain_prepared.app_config.proxies[0].mihomo_node_yaml.is_none());
         assert_eq!(plain_prepared.app_config.proxies[0].dialer_proxy.as_deref(), Some(" Relay Group "));
 
@@ -6754,6 +6763,11 @@ mod tests {
         let enc_info = inspect_backup_json(&enc_json).unwrap();
         assert_eq!(enc_info.min_reader_schema, MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION);
         let enc_prepared = prepare_backup_import(&enc_json, Some("secret-pass"), 19080, &[], None).unwrap();
+        assert!(
+            enc_prepared.preview.unknown_fields.is_empty(),
+            "encrypted preview reported unexpected unknown_fields: {:?}",
+            enc_prepared.preview.unknown_fields
+        );
         let restored = &enc_prepared.app_config.proxies[0];
         assert_eq!(restored.protocol, ProxyProtocol::MihomoNode);
         assert_eq!(restored.mihomo_type.as_deref(), Some("vless"));
