@@ -11595,6 +11595,18 @@ impl AntlaneEngine {
             &to_preset.group_selections,
         );
 
+        let target_effective_rules = self.effective_mihomo_rules(&to_preset.rules);
+        let target_bindings = extract_mihomo_rule_bindings_with_default(
+            &target_effective_rules,
+            &to_preset.default_app_policy,
+        );
+        let target_ks_rules = extract_mihomo_kill_switch_rules(&target_effective_rules);
+        let target_non_ks_quic = has_non_ks_allow_quic_auto_with_default(
+            &target_effective_rules,
+            &to_preset.default_app_policy,
+        );
+        let target_split_direct = has_split_direct_rules(&target_effective_rules);
+
         let mihomo_cfg_snapshot = self.mihomo.config();
         let _static_unverified_groups = self.mihomo.check_preset_static_auth(
             caller_elevated,
@@ -11606,6 +11618,8 @@ impl AntlaneEngine {
             prev_app_cfg.default_proxy_id,
             &prev_app_cfg.proxies,
             &mihomo_cfg_snapshot.custom_rules,
+            &target_bindings,
+            &target_ks_rules,
             &to_preset.group_selections,
         )?;
 
@@ -11651,18 +11665,6 @@ impl AntlaneEngine {
             let _ = remove_preset_switch_journal(&self.config_path);
             return Err(e);
         }
-
-        let target_effective_rules = self.effective_mihomo_rules(&to_preset.rules);
-        let target_bindings = extract_mihomo_rule_bindings_with_default(
-            &target_effective_rules,
-            &to_preset.default_app_policy,
-        );
-        let target_ks_rules = extract_mihomo_kill_switch_rules(&target_effective_rules);
-        let target_non_ks_quic = has_non_ks_allow_quic_auto_with_default(
-            &target_effective_rules,
-            &to_preset.default_app_policy,
-        );
-        let target_split_direct = has_split_direct_rules(&target_effective_rules);
 
         let plan = PresetMihomoSwitchPlan {
             target_profile_id: to_preset.active_profile_id,

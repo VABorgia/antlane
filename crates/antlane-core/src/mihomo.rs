@@ -27062,6 +27062,40 @@ impl MihomoManager {
         live_providers: Option<&HashMap<String, Vec<String>>>,
         policy_label: &str,
     ) -> Result<SelectionAuthDecision> {
+        self.ensure_select_proxy_allowed_on_yaml_with_policy_live_and_bindings(
+            policy,
+            default_proxy_id,
+            custom_proxies,
+            custom_rules,
+            custom_binary_path,
+            mode,
+            effective_yaml,
+            has_profile,
+            caller_elevated,
+            group,
+            live_providers,
+            policy_label,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_select_proxy_allowed_on_yaml_with_policy_live_and_bindings(
+        &self,
+        policy: &SystemUpdaterProxyConfig,
+        default_proxy_id: Option<Uuid>,
+        custom_proxies: &[ProxyServerConfig],
+        custom_rules: &[String],
+        custom_binary_path: Option<&str>,
+        mode: MihomoMode,
+        effective_yaml: Option<&str>,
+        has_profile: bool,
+        caller_elevated: bool,
+        group: &str,
+        live_providers: Option<&HashMap<String, Vec<String>>>,
+        policy_label: &str,
+        override_bindings: Option<(&[RuleTargetBinding], &[KillSwitchRulePolicy])>,
+    ) -> Result<SelectionAuthDecision> {
         if caller_elevated || !policy.enabled {
             return Ok(SelectionAuthDecision::Allowed);
         }
@@ -27073,8 +27107,13 @@ impl MihomoManager {
         let Some(root) = val.as_mapping_mut() else {
             bail!("生效中的 Mihomo YAML 根节点不是映射对象");
         };
-        let mut bindings = self.rule_bindings.read().unwrap().clone();
-        let ks_rules = self.kill_switch_rules.read().unwrap().clone();
+        let (mut bindings, ks_rules) = match override_bindings {
+            Some((b, ks)) => (b.to_vec(), ks.to_vec()),
+            None => (
+                self.rule_bindings.read().unwrap().clone(),
+                self.kill_switch_rules.read().unwrap().clone(),
+            ),
+        };
         let custom_listeners = self.custom_listeners.read().unwrap().clone();
         let stored_wsl_proxy = self.wsl_proxy.read().unwrap().clone();
         let stored_sys_upd = self.system_updater.read().unwrap().clone();
@@ -29129,6 +29168,8 @@ impl MihomoManager {
         default_proxy_id: Option<Uuid>,
         custom_proxies: &[ProxyServerConfig],
         custom_rules: &[String],
+        target_rule_bindings: &[RuleTargetBinding],
+        target_ks_rules: &[KillSwitchRulePolicy],
         candidate_selections: &HashMap<String, String>,
     ) -> Result<Vec<String>> {
         if caller_elevated {
@@ -29265,7 +29306,7 @@ impl MihomoManager {
 
         let mut needs_live = Vec::new();
         for group in groups_to_check {
-            let d1 = self.ensure_select_proxy_allowed_on_yaml_with_policy_and_live(
+            let d1 = self.ensure_select_proxy_allowed_on_yaml_with_policy_live_and_bindings(
                 &sys_upd,
                 default_proxy_id,
                 custom_proxies,
@@ -29278,8 +29319,9 @@ impl MihomoManager {
                 &group,
                 None,
                 "系统更新组件代理",
+                Some((target_rule_bindings, target_ks_rules)),
             )?;
-            let d2 = self.ensure_select_proxy_allowed_on_yaml_with_policy_and_live(
+            let d2 = self.ensure_select_proxy_allowed_on_yaml_with_policy_live_and_bindings(
                 &wsl_view,
                 default_proxy_id,
                 custom_proxies,
@@ -29292,6 +29334,7 @@ impl MihomoManager {
                 &group,
                 None,
                 "WSL 代理",
+                Some((target_rule_bindings, target_ks_rules)),
             )?;
             if d1 == SelectionAuthDecision::RequiresLiveProviderCheck
                 || d2 == SelectionAuthDecision::RequiresLiveProviderCheck
@@ -68255,6 +68298,8 @@ rules:
             None,
             &[],
             &[],
+            &[],
+            &[],
             &target_same.group_selections,
         )
         .expect("unchanged GLOBAL and Proxy must be allowed for standard user");
@@ -68274,6 +68319,8 @@ rules:
             None,
             &[],
             &[],
+            &[],
+            &[],
             &target_changed_global.group_selections,
         )
         .expect_err("changed GLOBAL must be rejected for standard user under system_updater");
@@ -68290,6 +68337,8 @@ rules:
             true,
             &WslProxyConfig::default(),
             None,
+            &[],
+            &[],
             &[],
             &[],
             &target_fresh.group_selections,
@@ -84297,6 +84346,117 @@ rules:
             )
             .is_err(),
             "SysGroup must remain protected"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn round6_preset_static_auth_uses_target_preset_cross_profile_bindings() {
+        let tmp = std::env::temp_dir().join(format!("antlane-r6-{}", Uuid::new_v4()));
+        let mgr = MihomoManager::new(&tmp.join("config.json"), Arc::new(AtomicU32::new(0)));
+
+        let prof_b_yaml = "proxies:\n  - name: NodeX\n    type: ss\n    server: 198.51.100.20\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,NodeX\n";
+        let prof_b = mgr
+            .import_local_yaml("ProfB".into(), prof_b_yaml.to_string(), true)
+            .await
+            .unwrap();
+        let xp_name = cross_profile_node_mihomo_name(prof_b.id, "NodeX").unwrap();
+
+        let prof_a_yaml = format!(
+            "proxies:\n  - name: Normal\n    type: ss\n    server: 198.51.100.10\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\n  - name: Alt\n    type: ss\n    server: 198.51.100.11\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\nproxy-providers:\n  UnrelatedProvider:\n    type: http\n    url: https://example.com/sub.yaml\n    interval: 3600\nproxy-groups:\n  - name: UnrelatedGroup\n    type: select\n    proxies: [Normal, Alt]\n    use: [UnrelatedProvider]\n  - name: SysGroup\n    type: select\n    proxies: [\"{xp_name}\", Normal]\nrules:\n  - MATCH,UnrelatedGroup\n"
+        );
+        let prof_a = mgr
+            .import_local_yaml("ProfA".into(), prof_a_yaml.clone(), true)
+            .await
+            .unwrap();
+
+        // Current preset has NO cross-profile rule bindings.
+        mgr.rule_bindings.write().unwrap().clear();
+        mgr.kill_switch_rules.write().unwrap().clear();
+
+        let upd = SystemUpdaterProxyConfig {
+            enabled: true,
+            target_override: Some("SysGroup".into()),
+            fallback_proxy_id: None,
+            bypass_microsoft_update: false,
+        };
+        *mgr.system_updater.write().unwrap() = upd;
+
+        let cur = ConfigPreset {
+            id: Uuid::new_v4(),
+            name: "PresetA".to_string(),
+            default_app_policy: antlane_common::DefaultAppPolicy::Direct,
+            rules: Vec::new(),
+            active_profile_id: Some(prof_a.id),
+            active_routing_template_id: None,
+            mihomo_mode: MihomoMode::Rule,
+            group_selections: HashMap::from([
+                ("UnrelatedGroup".to_string(), "Normal".to_string()),
+                ("SysGroup".to_string(), xp_name.clone()),
+            ]),
+            group_selections_state: GroupSelectionsState::Snapshot,
+            allow_standard_user_switch: true,
+            pending_selection_caller_elevated: None,
+            pending_unverified_groups: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        // Target preset introduces the cross-profile rule binding and changes UnrelatedGroup.
+        let target_bindings = vec![RuleTargetBinding {
+            rule_id: Uuid::new_v4(),
+            target: xp_name.clone(),
+        }];
+        let mut target_ok = ConfigPreset {
+            id: Uuid::new_v4(),
+            name: "PresetB".to_string(),
+            ..cur.clone()
+        };
+        target_ok
+            .group_selections
+            .insert("UnrelatedGroup".to_string(), "Alt".to_string());
+
+        mgr.check_preset_static_auth(
+            false,
+            &cur,
+            &target_ok,
+            Some(&prof_a_yaml),
+            true,
+            &WslProxyConfig::default(),
+            None,
+            &[],
+            &[],
+            &target_bindings,
+            &[],
+            &target_ok.group_selections,
+        )
+        .expect("preset switch introducing cross-profile binding must not falsely fail with dynamic_provider_blocked");
+
+        // Changing SysGroup selection in the target preset MUST still be rejected for standard user.
+        let mut target_bad = target_ok.clone();
+        target_bad
+            .group_selections
+            .insert("SysGroup".to_string(), "Normal".to_string());
+        let err = mgr
+            .check_preset_static_auth(
+                false,
+                &cur,
+                &target_bad,
+                Some(&prof_a_yaml),
+                true,
+                &WslProxyConfig::default(),
+                None,
+                &[],
+                &[],
+                &target_bindings,
+                &[],
+                &target_bad.group_selections,
+            )
+            .expect_err("changing SysGroup in target preset must be rejected for standard user");
+        assert!(
+            err.to_string().contains("SysGroup"),
+            "unexpected error: {err}"
         );
 
         let _ = fs::remove_dir_all(&tmp);
