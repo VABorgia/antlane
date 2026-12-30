@@ -269,11 +269,11 @@ export function buildReleaseComment({
     if (!autoClose) {
       return [
         marker,
-        `该问题相关的改动已包含在预发布版本 ${link} 中。欢迎先行下载验证；此 Issue 将保持开启状态，欢迎留言反馈验证结果。`,
+        `该问题相关的改动已包含在预发布版本 ${link} 中。欢迎先行下载验证，并留言反馈验证结果。`,
         "",
         "---",
         "",
-        `Changes related to this issue are now included in pre-release ${link}. Feel free to test it early; this issue will remain open for your verification feedback.`,
+        `Changes related to this issue are now included in pre-release ${link}. Feel free to test it early and share your verification feedback.`,
       ].join("\n");
     }
     return [
