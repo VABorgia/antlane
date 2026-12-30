@@ -2444,6 +2444,47 @@ fn broken_custom_group_names_ci_from_statuses(
         .collect()
 }
 
+fn locate_custom_rule_target_span(rule: &str) -> Option<(usize, usize)> {
+    let first_comma = rule.find(',')?;
+    let rule_type = rule[..first_comma].trim();
+    if rule_type.eq_ignore_ascii_case("SUB-RULE") {
+        return None;
+    }
+    if rule_type.eq_ignore_ascii_case("MATCH") {
+        let start = first_comma + 1;
+        let end = rule[start..]
+            .find(',')
+            .map(|rel| start + rel)
+            .unwrap_or(rule.len());
+        return Some((start, end));
+    }
+    let accepts_trailing_modifiers = rule_type.eq_ignore_ascii_case("IP-CIDR")
+        || rule_type.eq_ignore_ascii_case("IP-CIDR6")
+        || rule_type.eq_ignore_ascii_case("IP-SUFFIX")
+        || rule_type.eq_ignore_ascii_case("IP-ASN")
+        || rule_type.eq_ignore_ascii_case("GEOIP")
+        || rule_type.eq_ignore_ascii_case("RULE-SET")
+        || rule_type.eq_ignore_ascii_case("SRC-IP-CIDR")
+        || rule_type.eq_ignore_ascii_case("SRC-IP-SUFFIX")
+        || rule_type.eq_ignore_ascii_case("SRC-IP-ASN")
+        || rule_type.eq_ignore_ascii_case("SRC-GEOIP");
+    if accepts_trailing_modifiers {
+        let second_comma_rel = rule[first_comma + 1..].find(',')?;
+        let second_comma = first_comma + 1 + second_comma_rel;
+        let start = second_comma + 1;
+        let end = rule[start..]
+            .find(',')
+            .map(|rel| start + rel)
+            .unwrap_or(rule.len());
+        return Some((start, end));
+    }
+    let last_comma = rule.rfind(',')?;
+    if last_comma <= first_comma {
+        return None;
+    }
+    Some((last_comma + 1, rule.len()))
+}
+
 fn rewrite_custom_rule_for_broken_groups(
     trimmed: &str,
     broken_custom_group_names_ci: &HashSet<String>,
@@ -2451,51 +2492,15 @@ fn rewrite_custom_rule_for_broken_groups(
     if broken_custom_group_names_ci.is_empty() {
         return trimmed.to_string();
     }
-    let Some(first_comma) = trimmed.find(',') else {
+    let Some((start, end)) = locate_custom_rule_target_span(trimmed) else {
         return trimmed.to_string();
     };
-    let rule_type = trimmed[..first_comma].trim();
-    if rule_type.eq_ignore_ascii_case("SUB-RULE") {
+    let target = trimmed[start..end].trim();
+    if target.is_empty() {
         return trimmed.to_string();
     }
-    if rule_type.eq_ignore_ascii_case("MATCH") {
-        let target = trimmed[first_comma + 1..].trim();
-        return if broken_custom_group_names_ci.contains(&target.to_ascii_lowercase()) {
-            "MATCH,REJECT".to_string()
-        } else {
-            trimmed.to_string()
-        };
-    }
-    let mut target_end = trimmed.len();
-    let is_logical = rule_type.eq_ignore_ascii_case("AND")
-        || rule_type.eq_ignore_ascii_case("OR")
-        || rule_type.eq_ignore_ascii_case("NOT");
-    if !is_logical {
-        loop {
-            let Some(comma) = trimmed[..target_end].rfind(',') else {
-                break;
-            };
-            let modifier = trimmed[comma + 1..target_end].trim();
-            if !(modifier.eq_ignore_ascii_case("no-resolve")
-                || modifier.eq_ignore_ascii_case("src"))
-            {
-                break;
-            }
-            if trimmed[..comma].matches(',').count() < 2 {
-                break;
-            }
-            target_end = comma;
-        }
-    }
-    let Some(target_comma) = trimmed[..target_end].rfind(',') else {
-        return trimmed.to_string();
-    };
-    if target_comma <= first_comma {
-        return trimmed.to_string();
-    }
-    let target = trimmed[target_comma + 1..target_end].trim();
     if broken_custom_group_names_ci.contains(&target.to_ascii_lowercase()) {
-        format!("{},REJECT{}", &trimmed[..target_comma], &trimmed[target_end..])
+        format!("{}REJECT{}", &trimmed[..start], &trimmed[end..])
     } else {
         trimmed.to_string()
     }
@@ -4756,22 +4761,8 @@ fn config_changes_only_unified_delay(
 }
 
 pub(crate) fn extract_custom_rule_target(rule: &str) -> Option<&str> {
-    let parts: Vec<&str> = rule.split(',').map(str::trim).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let target = if parts[0].eq_ignore_ascii_case("MATCH") {
-        parts[1]
-    } else {
-        let mut end = parts.len();
-        while end >= 4
-            && (parts[end - 1].eq_ignore_ascii_case("no-resolve")
-                || parts[end - 1].eq_ignore_ascii_case("src"))
-        {
-            end -= 1;
-        }
-        parts[end - 1]
-    };
+    let (start, end) = locate_custom_rule_target_span(rule)?;
+    let target = rule[start..end].trim();
     if target.is_empty() {
         None
     } else {
@@ -87246,41 +87237,140 @@ proxy-groups:
     type: select
     proxies:
       - DIRECT
+  - name: src
+    type: select
+    proxies:
+      - DIRECT
+  - name: no-resolve
+    type: select
+    proxies:
+      - DIRECT
 sub-rules:
   Relay:
     - MATCH,DIRECT
 rules:
   - MATCH,Relay
 "#;
-        let colliding_group = CustomProxyGroupConfig {
-            id: Uuid::new_v4(),
-            name: "Relay".to_string(),
-            group_type: CustomProxyGroupType::Select,
-            members: vec!["SubHK".to_string()],
-            interval_secs: None,
-            tolerance_ms: None,
-        };
-        let broken_set = HashSet::from(["relay".to_string()]);
+        let colliding_groups = vec![
+            CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "Relay".to_string(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec!["SubHK".to_string()],
+                interval_secs: None,
+                tolerance_ms: None,
+            },
+            CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "src".to_string(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec!["SubHK".to_string()],
+                interval_secs: None,
+                tolerance_ms: None,
+            },
+            CustomProxyGroupConfig {
+                id: Uuid::new_v4(),
+                name: "no-resolve".to_string(),
+                group_type: CustomProxyGroupType::Select,
+                members: vec!["SubHK".to_string()],
+                interval_secs: None,
+                tolerance_ms: None,
+            },
+        ];
+        let broken_set = HashSet::from([
+            "relay".to_string(),
+            "src".to_string(),
+            "no-resolve".to_string(),
+        ]);
+        let direct_cases: &[(&str, Option<&str>, &str)] = &[
+            (
+                "DOMAIN,example.com,Relay",
+                Some("Relay"),
+                "DOMAIN,example.com,REJECT",
+            ),
+            (
+                "IP-CIDR,1.1.1.0/24,Relay,src,no-resolve",
+                Some("Relay"),
+                "IP-CIDR,1.1.1.0/24,REJECT,src,no-resolve",
+            ),
+            (
+                "AND,((NETWORK,TCP),(DST-PORT,443)),Relay",
+                Some("Relay"),
+                "AND,((NETWORK,TCP),(DST-PORT,443)),REJECT",
+            ),
+            (
+                "PROCESS-NAME,App(1.exe,Relay",
+                Some("Relay"),
+                "PROCESS-NAME,App(1.exe,REJECT",
+            ),
+            (
+                r"PROCESS-NAME-REGEX,^App\(.*\.exe$,Relay",
+                Some("Relay"),
+                r"PROCESS-NAME-REGEX,^App\(.*\.exe$,REJECT",
+            ),
+            (
+                r"PROCESS-NAME-REGEX,^App[(].*\.exe$,Relay",
+                Some("Relay"),
+                r"PROCESS-NAME-REGEX,^App[(].*\.exe$,REJECT",
+            ),
+            (
+                r"PROCESS-NAME-REGEX,^App[0-9]{1,3}\.exe$,src",
+                Some("src"),
+                r"PROCESS-NAME-REGEX,^App[0-9]{1,3}\.exe$,REJECT",
+            ),
+            (
+                "DOMAIN-REGEX,^app[0-9]{1,3}$,no-resolve",
+                Some("no-resolve"),
+                "DOMAIN-REGEX,^app[0-9]{1,3}$,REJECT",
+            ),
+            (
+                "IP-CIDR,1.1.1.0/24,src,no-resolve",
+                Some("src"),
+                "IP-CIDR,1.1.1.0/24,REJECT,no-resolve",
+            ),
+            (
+                "MATCH,Relay,no-resolve",
+                Some("Relay"),
+                "MATCH,REJECT,no-resolve",
+            ),
+            ("MATCH,Relay,src", Some("Relay"), "MATCH,REJECT,src"),
+            (
+                "DOMAIN,keep.example.com,SubHK",
+                Some("SubHK"),
+                "DOMAIN,keep.example.com,SubHK",
+            ),
+            (
+                "SUB-RULE,(DOMAIN,a.com),Relay",
+                None,
+                "SUB-RULE,(DOMAIN,a.com),Relay",
+            ),
+            ("MATCH,Relay", Some("Relay"), "MATCH,REJECT"),
+        ];
+        for (rule, expected_target, expected_rewritten) in direct_cases {
+            assert_eq!(
+                extract_custom_rule_target(rule),
+                *expected_target,
+                "extract_custom_rule_target mismatch for {rule}"
+            );
+            assert_eq!(
+                rewrite_custom_rule_for_broken_groups(rule, &broken_set),
+                *expected_rewritten,
+                "rewrite_custom_rule_for_broken_groups mismatch for {rule}"
+            );
+        }
         assert_eq!(
-            rewrite_custom_rule_for_broken_groups("SUB-RULE,(DOMAIN,a.com),Relay", &broken_set),
-            "SUB-RULE,(DOMAIN,a.com),Relay"
-        );
-        assert_eq!(
-            rewrite_custom_rule_for_broken_groups("DOMAIN,example.com,no-resolve", &broken_set),
+            rewrite_custom_rule_for_broken_groups(
+                "DOMAIN,example.com,no-resolve",
+                &HashSet::from(["relay".to_string()]),
+            ),
             "DOMAIN,example.com,no-resolve"
         );
+
         let mut cfg = MihomoConfig::default();
-        cfg.custom_rules = vec![
-            "DOMAIN,example.com,Relay".to_string(),
-            "IP-CIDR,1.1.1.0/24,Relay,src,no-resolve".to_string(),
-            "AND,((NETWORK,TCP),(DST-PORT,443)),Relay".to_string(),
-            "PROCESS-NAME,App(1.exe,Relay".to_string(),
-            r"PROCESS-NAME-REGEX,^App\(.*\.exe$,Relay".to_string(),
-            r"PROCESS-NAME-REGEX,^App[(].*\.exe$,Relay".to_string(),
-            "DOMAIN,keep.example.com,SubHK".to_string(),
-            "SUB-RULE,(DOMAIN,a.com),Relay".to_string(),
-            "MATCH,Relay".to_string(),
-        ];
+        cfg.custom_rules = direct_cases
+            .iter()
+            .map(|(rule, _, _)| (*rule).to_string())
+            .collect();
 
         let mut val: Value = serde_yaml::from_str(sub_yaml).unwrap();
         let mut used = HashSet::from([39001u16, 39002u16]);
@@ -87321,7 +87411,7 @@ rules:
             None,
             &crate::nrpt::NrptSnapshot::default(),
             &[],
-            &[colliding_group],
+            &colliding_groups,
             false,
             &mut used,
             |_| {
@@ -87340,15 +87430,9 @@ rules:
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(rules[0], "DOMAIN,example.com,REJECT");
-        assert_eq!(rules[1], "IP-CIDR,1.1.1.0/24,REJECT,src,no-resolve");
-        assert_eq!(rules[2], "AND,((NETWORK,TCP),(DST-PORT,443)),REJECT");
-        assert_eq!(rules[3], "PROCESS-NAME,App(1.exe,REJECT");
-        assert_eq!(rules[4], r"PROCESS-NAME-REGEX,^App\(.*\.exe$,REJECT");
-        assert_eq!(rules[5], r"PROCESS-NAME-REGEX,^App[(].*\.exe$,REJECT");
-        assert_eq!(rules[6], "DOMAIN,keep.example.com,SubHK");
-        assert_eq!(rules[7], "SUB-RULE,(DOMAIN,a.com),Relay");
-        assert_eq!(rules[8], "MATCH,REJECT");
+        for (idx, (_, _, expected_rewritten)) in direct_cases.iter().enumerate() {
+            assert_eq!(rules[idx], *expected_rewritten, "rule[{idx}] mismatch");
+        }
 
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -87358,9 +87442,9 @@ rules:
             .join("x64")
             .join("mihomo.exe");
         if bin.is_file() {
-            let dir = std::env::temp_dir().join(format!("antlane-r4-p2-{}", Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("antlane-r5-p2-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            let candidate = dir.join("runtime.r4.candidate.yaml");
+            let candidate = dir.join("runtime.r5.candidate.yaml");
             validate_yaml_with_binary(&bin, &dir, &candidate, &built.yaml)
                 .await
                 .expect("mihomo -t should accept rewritten custom rules");
