@@ -101,6 +101,12 @@ import {
   shouldHandleSidebarToggleShortcut,
   writeStoredSidebarCollapsed,
 } from "./sidebarState";
+import {
+  applyWorkspaceWidth,
+  readStoredWorkspaceWidth,
+  writeStoredWorkspaceWidth,
+  type WorkspaceWidthMode,
+} from "./workspaceWidth";
 import { getWinDivertErrorHintKey } from "./windivertHints";
 import {
   hasBuiltinCoreKillSwitchProtection,
@@ -480,6 +486,17 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     readStoredSidebarCollapsed(),
   );
+  const [workspaceWidth, setWorkspaceWidth] = useState<WorkspaceWidthMode>(() =>
+    readStoredWorkspaceWidth(),
+  );
+  const handleSetWorkspaceWidth = useCallback((next: WorkspaceWidthMode) => {
+    setWorkspaceWidth(next);
+    writeStoredWorkspaceWidth(next);
+  }, []);
+
+  useLayoutEffect(() => {
+    applyWorkspaceWidth(workspaceWidth);
+  }, [workspaceWidth]);
   const toggleSidebarCollapsed = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
@@ -4242,6 +4259,8 @@ export default function App() {
               setLocale={setLocale}
               themeMode={themeMode}
               setThemeMode={setThemeMode}
+              workspaceWidth={workspaceWidth}
+              onSetWorkspaceWidth={handleSetWorkspaceWidth}
               mihomoPending={mihomoPending}
               setMihomoPending={setMihomoPending}
               autoCheckUpdate={autoCheckUpdate}

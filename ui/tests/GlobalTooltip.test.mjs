@@ -918,6 +918,28 @@ describe("GlobalTooltip DOM interactions", () => {
 
     h.controller.destroy();
   });
+
+  it("updates active tooltip placement when data-tooltip-placement mutates", () => {
+    const h = createHarness("tip-1");
+    const btn = h.dom.createElement({
+      title: "应用规则 (5)",
+    });
+
+    h.dom.doc.dispatch("pointerover", { target: btn, pointerType: "mouse" });
+    h.clock.advanceBy(mod.DEFAULT_TOOLTIP_DELAY_MS);
+    assert.equal(h.getActive()?.placement, "bottom");
+
+    btn.setAttribute("data-tooltip-placement", "right");
+    h.dom.flushMutations();
+    assert.equal(h.getActive()?.placement, "right");
+    assert.equal(h.getActive()?.text, "应用规则 (5)");
+
+    btn.removeAttribute("data-tooltip-placement");
+    h.dom.flushMutations();
+    assert.equal(h.getActive()?.placement, "bottom");
+
+    h.controller.destroy();
+  });
 });
 
 describe("GlobalTooltip SSR safety", () => {

@@ -494,6 +494,9 @@ export function createGlobalTooltipController(
       const dataTooltipMutated = records.some(
         (r) => r.attributeName === "data-tooltip",
       );
+      const placementMutated = records.some(
+        (r) => r.attributeName === "data-tooltip-placement",
+      );
 
       if (titleMutated) {
         if (!el.hasAttribute("title")) {
@@ -517,17 +520,21 @@ export function createGlobalTooltipController(
         }
       }
 
-      if (titleMutated || dataTooltipMutated) {
+      if (titleMutated || dataTooltipMutated || placementMutated) {
         const latestText = readTooltipText(el);
+        const latestPlacement = parseTooltipPlacement(
+          el.getAttribute("data-tooltip-placement"),
+        );
         if (latestText === null) {
           hideImmediate(false);
-        } else if (active?.el === el && active.text !== latestText) {
+        } else if (
+          active?.el === el &&
+          (active.text !== latestText || active.placement !== latestPlacement)
+        ) {
           const nextActive: ActiveTooltipState = {
             el,
             text: latestText,
-            placement: parseTooltipPlacement(
-              el.getAttribute("data-tooltip-placement"),
-            ),
+            placement: latestPlacement,
             seq: ++seq,
             occluded: active.occluded,
           };
@@ -538,7 +545,7 @@ export function createGlobalTooltipController(
     });
     nextObserver.observe(el, {
       attributes: true,
-      attributeFilter: ["title", "data-tooltip"],
+      attributeFilter: ["title", "data-tooltip", "data-tooltip-placement"],
     });
     observer = nextObserver;
   };
