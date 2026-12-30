@@ -94,3 +94,33 @@ test("styles.css custom-group rules strictly follow rounded-rectangle geometry (
     "custom-group CSS must not use pill/capsule border-radius",
   );
 });
+
+test("ProxiesPage custom group form inputs use .input and match control heights", () => {
+  const src = fs.readFileSync(pagePath, "utf8");
+  const formStart = src.indexOf('className="custom-group-form"');
+  const formEnd = src.indexOf("</form>", formStart);
+  assert.ok(formStart > -1 && formEnd > formStart, "expected custom-group-form block");
+  const formBlock = src.slice(formStart, formEnd);
+
+  assert.match(formBlock, /id="custom-group-name"\s+className="input"/);
+  assert.match(formBlock, /id="custom-group-interval"\s+className="input mono"/);
+  assert.match(formBlock, /id="custom-group-tolerance"\s+className="input mono"/);
+  assert.ok(!formBlock.includes('className="field-hint"'), "should use defined .inline-hint class");
+
+  const segMatch = formBlock.match(/<SegmentedControl<CustomProxyGroupType>[\s\S]*?\/>/);
+  assert.ok(segMatch, "expected groupType SegmentedControl");
+  assert.ok(
+    !segMatch[0].includes('size="sm"'),
+    "groupType SegmentedControl must use default md height to match #custom-group-name input",
+  );
+
+  const pickerStart = formBlock.indexOf('className="custom-group-member-picker"');
+  const pickerEnd = formBlock.indexOf("</div>", pickerStart);
+  assert.ok(pickerStart > -1 && pickerEnd > pickerStart);
+  const pickerBlock = formBlock.slice(pickerStart, pickerEnd);
+  assert.ok(pickerBlock.includes("fullWidth"), "member picker CustomSelect should be fullWidth");
+  assert.ok(
+    !pickerBlock.includes('size="sm"'),
+    "member picker add Button must use default md height to match CustomSelect",
+  );
+});
