@@ -36,6 +36,7 @@ import type {
   MihomoRuleItem,
   MihomoRuleProviderInfo,
   MinimalEngineStatus,
+  ParsedCustomProxyPreview,
   PickedBackupFile,
   PickedYamlFile,
   PresetConcurrencyToken,
@@ -140,6 +141,8 @@ export const api = {
   saveDirectBypassConfig: (config: DirectBypassConfig) =>
     invoke<void>("save_direct_bypass_config", { config }),
   saveProxy: (proxy: ProxyServerConfig) => invoke<void>("save_proxy", { proxy }),
+  parseCustomProxyNode: (input: string) =>
+    invoke<ParsedCustomProxyPreview>("parse_custom_proxy_node", { input }),
   deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
   testProxy: (proxy: ProxyServerConfig) =>
     invoke<ProxyHealthStatus>("test_proxy", { proxy }),

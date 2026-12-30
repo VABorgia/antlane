@@ -134,6 +134,9 @@ async fn connect_proxy_transport_until(
     proxy: &ProxyServerConfig,
     deadline: TokioInstant,
 ) -> Result<ProxyStream> {
+    if proxy.requires_mihomo_core() {
+        anyhow::bail!("该代理使用多协议节点或配置了前置中转，必须通过内置 Mihomo 内核转发，禁止直连");
+    }
     let proxy_addr = format_proxy_socket_addr(&proxy.host, proxy.port);
     let tcp = timeout_at(deadline, TcpStream::connect(&proxy_addr))
         .await
@@ -216,6 +219,9 @@ pub async fn connect_via_proxy(
             )
             .await
             .context("HTTP CONNECT handshake timed out")??;
+        }
+        ProxyProtocol::MihomoNode => {
+            anyhow::bail!("多协议节点需通过内置 Mihomo 内核转发，不支持直连");
         }
     }
 
@@ -775,6 +781,19 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
+    if proxy.requires_mihomo_core() {
+        return ProxyHealthStatus {
+            proxy_id: proxy.id,
+            healthy: false,
+            latency_ms: None,
+            last_checked_ms: now_ms,
+            last_error: Some(
+                "该代理使用多协议节点或配置了前置中转，必须通过内置 Mihomo 内核测速，禁止直连"
+                    .to_string(),
+            ),
+        };
+    }
+
     let deadline = TokioInstant::now() + Duration::from_secs(5);
     let res: Result<()> = async {
         let mut stream = connect_proxy_transport_until(proxy, deadline).await?;
@@ -786,6 +805,9 @@ pub async fn probe_proxy(proxy: &ProxyServerConfig) -> ProxyHealthStatus {
             }
             ProxyProtocol::Http => {
                 probe_http_connect_stream_until(&mut stream, proxy, deadline).await?;
+            }
+            ProxyProtocol::MihomoNode => {
+                anyhow::bail!("多协议节点需通过内置 Mihomo 内核转发，不支持直连探测");
             }
         }
         Ok(())
@@ -3039,6 +3061,9 @@ async fn handle_github_bridge_conn<S: AsyncRead + AsyncWrite + Unpin>(
 /// Spawn a short-lived, authenticated local HTTP CONNECT bridge scoped strictly to GitHub Release hosts.
 /// Keeps real upstream proxy passwords inside the privileged service instead of exposing them over IPC.
 pub async fn spawn_github_proxy_bridge(proxy: ProxyServerConfig) -> Result<(u16, String)> {
+    if proxy.requires_mihomo_core() {
+        anyhow::bail!("该代理使用多协议节点或配置了前置中转，必须通过内置 Mihomo 内核转发，禁止直连桥接");
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -3139,6 +3164,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         socks5_handshake_and_connect(
@@ -3196,6 +3225,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
 
         http_connect_handshake(
@@ -3222,6 +3255,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let token = "test-bridge-token".to_string();
         let expected_auth = Arc::new(format!(
@@ -3332,6 +3369,10 @@ mod tests {
                 probe_target: probe_target.map(str::to_string),
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             }
         };
 
@@ -3448,6 +3489,10 @@ mod tests {
             probe_target: None,
             tls: true,
             tls_server_name: Some("  edge.example.com  ".into()),
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         assert_eq!(
             resolve_tls_server_name(&with_custom_sni).unwrap(),
@@ -3514,6 +3559,10 @@ mod tests {
                 } else {
                     None
                 },
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             };
 
             let status = probe_proxy(&proxy).await;

@@ -1,3 +1,4 @@
+use antlane_common::ParsedCustomProxyPreview;
 use anyhow::{anyhow, bail, Result};
 use serde_yaml::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
@@ -687,6 +688,434 @@ fn parse_single_share_uri(line: &str) -> Result<(String, Mapping)> {
     }
 }
 
+const MAX_SINGLE_CUSTOM_PROXY_INPUT_BYTES: usize = 16 * 1024;
+const ALLOWED_CUSTOM_MIHOMO_PROXY_TYPES: &[&str] = &[
+    "vless",
+    "vmess",
+    "ss",
+    "ssr",
+    "trojan",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "socks5",
+    "http",
+    "anytls",
+    "wireguard",
+];
+const FORBIDDEN_CUSTOM_MIHOMO_PROXY_TYPES: &[&str] = &[
+    "direct",
+    "reject",
+    "reject-drop",
+    "compatible",
+    "pass",
+    "dns",
+];
+
+fn mapping_get_ci_val<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
+    map.iter().find_map(|(k, v)| {
+        k.as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(key))
+            .then_some(v)
+    })
+}
+
+fn mapping_remove_keys_ci(map: &mut Mapping, keys: &[&str]) {
+    let to_remove: Vec<Value> = map
+        .keys()
+        .filter(|k| {
+            k.as_str().is_some_and(|s| {
+                let t = s.trim();
+                keys.iter().any(|target| t.eq_ignore_ascii_case(target))
+            })
+        })
+        .cloned()
+        .collect();
+    for k in to_remove {
+        map.remove(&k);
+    }
+}
+
+fn strip_nested_file_path_keys(val: &mut Value) {
+    match val {
+        Value::Mapping(m) => {
+            mapping_remove_keys_ci(
+                m,
+                &[
+                    "ca",
+                    "certificate",
+                    "private-key",
+                    "interface-name",
+                    "routing-mark",
+                    "dialer-proxy",
+                    "ca-path",
+                    "tls-cert",
+                    "tls-key",
+                    "client-cert",
+                    "client-key",
+                ],
+            );
+            for (_, v) in m.iter_mut() {
+                strip_nested_file_path_keys(v);
+            }
+        }
+        Value::Sequence(seq) => {
+            for item in seq.iter_mut() {
+                strip_nested_file_path_keys(item);
+            }
+        }
+        Value::Tagged(tagged) => strip_nested_file_path_keys(&mut tagged.value),
+        _ => {}
+    }
+}
+
+fn yaml_bool_flexible(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn yaml_port_flexible(v: &Value) -> Option<u16> {
+    let raw = match v {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    if raw == 0 || raw > u16::MAX as u64 {
+        return None;
+    }
+    Some(raw as u16)
+}
+
+fn validate_custom_node_host(raw: &str) -> Result<String> {
+    if raw.chars().any(|c| c.is_control()) {
+        bail!("节点服务器地址不能包含控制字符");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("节点服务器地址不能为空");
+    }
+    if trimmed.len() > 255 {
+        bail!("节点服务器地址长度不能超过 255 字符");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        bail!("节点服务器地址不能包含空白字符");
+    }
+    if trimmed.contains("://") || trimmed.contains('/') || trimmed.contains('\\') {
+        bail!("节点服务器地址无效，不应包含协议或路径");
+    }
+    let bare = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let is_ipv6 = bare.parse::<std::net::Ipv6Addr>().is_ok();
+    if (trimmed.starts_with('[') || trimmed.ends_with(']'))
+        && !(trimmed.starts_with('[') && trimmed.ends_with(']') && is_ipv6)
+    {
+        bail!("节点服务器 IPv6 地址格式无效");
+    }
+    if !is_ipv6 && trimmed.contains(':') {
+        bail!("节点服务器地址不应包含端口号");
+    }
+    Ok(bare.to_string())
+}
+
+fn is_safe_wireguard_key(s: &str) -> bool {
+    let t = s.trim();
+    t.len() == 44
+        && t.ends_with('=')
+        && !t.contains('\\')
+        && !t.contains(':')
+        && !t.contains('.')
+        && !t.bytes().any(|b| b.is_ascii_whitespace())
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+        && decode_base64_flexible(t).is_some_and(|b| b.len() == 32)
+}
+
+fn build_custom_node_summary(map: &Mapping, mihomo_type: &str, tls: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let has_reality = mapping_get_ci_val(map, "reality-opts")
+        .and_then(Value::as_mapping)
+        .is_some_and(|m| !m.is_empty());
+    let is_quic_proto = matches!(mihomo_type, "hysteria" | "hysteria2" | "tuic");
+
+    if has_reality {
+        parts.push("REALITY".to_string());
+    } else if is_quic_proto {
+        parts.push("QUIC".to_string());
+    } else if tls {
+        parts.push("TLS".to_string());
+    }
+
+    if let Some(net) = mapping_get_ci_val(map, "network")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "tcp")
+    {
+        let label = match net.as_str() {
+            "ws" => Some("WS"),
+            "grpc" => Some("gRPC"),
+            "h2" => Some("H2"),
+            "http" => Some("HTTP"),
+            "httpupgrade" => Some("HTTPUpgrade"),
+            "xhttp" => Some("xHTTP"),
+            _ => None,
+        };
+        if let Some(l) = label {
+            parts.push(l.to_string());
+        }
+    }
+
+    if let Some(flow) = mapping_get_ci_val(map, "flow")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if flow.eq_ignore_ascii_case("xtls-rprx-vision") {
+            parts.push("Vision".to_string());
+        }
+    }
+
+    if let Some(obfs) = mapping_get_ci_val(map, "obfs")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
+        // Never copy raw `obfs` values into non-sensitive summaries (Hysteria 1 uses `obfs`
+        // as a secret obfuscation password).
+        let label = if mihomo_type == "hysteria" {
+            "OBFS"
+        } else if mihomo_type == "hysteria2" {
+            if obfs.eq_ignore_ascii_case("salamander") {
+                "Salamander"
+            } else {
+                "OBFS"
+            }
+        } else {
+            match obfs.to_ascii_lowercase().as_str() {
+                "tls" => "TLS",
+                "http" => "HTTP",
+                "salamander" => "Salamander",
+                _ => "OBFS",
+            }
+        };
+        parts.push(label.to_string());
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// Validates and sanitizes a single Clash/Mihomo proxy mapping in place.
+/// Strips reserved/dangerous fields (`name`, `dialer-proxy`, `interface-name`, `routing-mark`,
+/// and local file-path keys such as `ca`, `certificate`, `private-key`).
+pub fn sanitize_custom_mihomo_node_mapping(map: &mut Mapping) -> Result<ParsedCustomProxyPreview> {
+    let suggested_name = mapping_get_ci_val(map, "name")
+        .and_then(Value::as_str)
+        .map(sanitize_text)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect::<String>());
+
+    let raw_type = mapping_get_ci_val(map, "type")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_text(s).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("节点配置缺少有效的 type 字段"))?;
+
+    if FORBIDDEN_CUSTOM_MIHOMO_PROXY_TYPES.contains(&raw_type.as_str()) {
+        bail!("独立代理不支持内置/直连类型: {raw_type}");
+    }
+    if !ALLOWED_CUSTOM_MIHOMO_PROXY_TYPES.contains(&raw_type.as_str()) {
+        bail!("不支持的 Mihomo 节点类型: {raw_type}");
+    }
+
+    let raw_server = mapping_get_ci_val(map, "server")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("节点配置缺少有效的 server 字段"))?;
+    let host = validate_custom_node_host(raw_server)?;
+
+    let port = mapping_get_ci_val(map, "port")
+        .and_then(yaml_port_flexible)
+        .ok_or_else(|| anyhow!("节点配置缺少有效的 port 字段 (1..=65535)"))?;
+
+    // Preserve a validated base64 WireGuard key only on top-level `wireguard` nodes;
+    // reject/strip any path-like value everywhere else to prevent local file reads.
+    let saved_wg_private_key = if raw_type == "wireguard" {
+        mapping_get_ci_val(map, "private-key")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_wireguard_key(s))
+            .map(|s| s.trim().to_string())
+    } else {
+        None
+    };
+
+    mapping_remove_keys_ci(
+        map,
+        &[
+            "name",
+            "dialer-proxy",
+            "interface-name",
+            "routing-mark",
+            "ca",
+            "certificate",
+            "private-key",
+            "ca-path",
+            "tls-cert",
+            "tls-key",
+            "client-cert",
+            "client-key",
+        ],
+    );
+    for (_, v) in map.iter_mut() {
+        strip_nested_file_path_keys(v);
+    }
+    if let Some(wg_key) = saved_wg_private_key {
+        map.insert(Value::String("private-key".into()), Value::String(wg_key));
+    }
+
+    // Canonicalize type, server, port keys
+    mapping_remove_keys_ci(map, &["type", "server", "port"]);
+    map.insert(Value::String("type".into()), Value::String(raw_type.clone()));
+    map.insert(Value::String("server".into()), Value::String(host.clone()));
+    map.insert(Value::String("port".into()), Value::Number(port.into()));
+
+    let explicit_udp = mapping_get_ci_val(map, "udp").and_then(yaml_bool_flexible);
+    let udp_enabled = match raw_type.as_str() {
+        "http" => false,
+        "hysteria" | "hysteria2" | "tuic" => explicit_udp.unwrap_or(true),
+        _ => explicit_udp.unwrap_or(false),
+    };
+    if raw_type == "http" {
+        mapping_remove_keys_ci(map, &["udp"]);
+    }
+
+    let explicit_tls = mapping_get_ci_val(map, "tls")
+        .and_then(yaml_bool_flexible)
+        .unwrap_or(false);
+    let has_reality = mapping_get_ci_val(map, "reality-opts")
+        .and_then(Value::as_mapping)
+        .is_some_and(|m| !m.is_empty());
+    let tls = explicit_tls
+        || has_reality
+        || matches!(
+            raw_type.as_str(),
+            "trojan" | "hysteria" | "hysteria2" | "tuic" | "anytls"
+        );
+
+    let summary = build_custom_node_summary(map, &raw_type, tls);
+    let normalized_yaml = serde_yaml::to_string(&Value::Mapping(map.clone()))
+        .map_err(|e| anyhow!("序列化节点配置失败: {e}"))?;
+    if normalized_yaml.len() > MAX_SINGLE_CUSTOM_PROXY_INPUT_BYTES {
+        bail!("规范化后的节点配置过大");
+    }
+
+    Ok(ParsedCustomProxyPreview {
+        suggested_name,
+        mihomo_type: raw_type,
+        host,
+        port,
+        udp_enabled,
+        tls,
+        summary,
+        normalized_yaml,
+    })
+}
+
+/// Parses a single standalone custom proxy node from either:
+/// - a single share URI (`vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `hy2://`, `tuic://`, `socks5://`, `socks://`), OR
+/// - a single-node Clash/Mihomo YAML snippet (single mapping, 1-element sequence, or `proxies: [ { ... } ]`).
+pub fn parse_single_custom_proxy_input(raw: &str) -> Result<ParsedCustomProxyPreview> {
+    if raw.len() > MAX_SINGLE_CUSTOM_PROXY_INPUT_BYTES {
+        bail!(
+            "节点内容超出大小限制（最大 {}）",
+            format_input_limit(MAX_SINGLE_CUSTOM_PROXY_INPUT_BYTES)
+        );
+    }
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        bail!("请输入单节点分享链接或 YAML 配置");
+    }
+
+    // Check if input looks like a share URI (single non-empty line)
+    let non_empty_lines: Vec<&str> = trimmed
+        .lines()
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+
+    if non_empty_lines.is_empty() {
+        bail!("请输入单节点分享链接或 YAML 配置");
+    }
+
+    if non_empty_lines.iter().all(|l| is_uri_shaped_line(l)) {
+        if non_empty_lines.len() > 1 {
+            bail!("独立代理仅支持导入单个节点，请只粘贴一条分享链接");
+        }
+        let (uri_name, mut map) = parse_single_share_uri(non_empty_lines[0])?;
+        if !uri_name.trim().is_empty() {
+            map.insert(Value::String("name".into()), Value::String(uri_name));
+        }
+        return sanitize_custom_mihomo_node_mapping(&mut map);
+    }
+
+    // Otherwise parse as single-node Clash/Mihomo YAML snippet
+    let val: Value = serde_yaml::from_str(trimmed)
+        .map_err(|_| anyhow!("未能解析为有效的分享链接或单节点 YAML 配置"))?;
+
+    let mut proxy_map = match val {
+        Value::Sequence(mut seq) => {
+            if seq.is_empty() {
+                bail!("YAML 节点列表为空");
+            }
+            if seq.len() > 1 {
+                bail!("独立代理仅支持导入单个节点，检测到 {} 个节点", seq.len());
+            }
+            match seq.pop().unwrap() {
+                Value::Mapping(m) => m,
+                _ => bail!("YAML 节点项必须是键值映射"),
+            }
+        }
+        Value::Mapping(mut m) => {
+            if let Some(proxies_val) = mapping_get_ci_val(&m, "proxies").cloned() {
+                if mapping_get_ci_val(&m, "type").is_none() {
+                    let Value::Sequence(mut seq) = proxies_val else {
+                        bail!("YAML 中的 proxies 字段必须是列表");
+                    };
+                    if seq.is_empty() {
+                        bail!("YAML 中的 proxies 列表为空");
+                    }
+                    if seq.len() > 1 {
+                        bail!("独立代理仅支持导入单个节点，检测到 {} 个节点", seq.len());
+                    }
+                    match seq.pop().unwrap() {
+                        Value::Mapping(inner) => inner,
+                        _ => bail!("YAML proxies 列表项必须是键值映射"),
+                    }
+                } else {
+                    m
+                }
+            } else {
+                // Reject full-profile snippets lacking a single node `type`
+                if mapping_get_ci_val(&m, "type").is_none() {
+                    bail!("未能识别单节点 YAML 配置（缺少 type 字段或 proxies: [...]）");
+                }
+                mapping_remove_keys_ci(&mut m, &["proxy-groups", "rules", "rule-providers", "proxy-providers"]);
+                m
+            }
+        }
+        _ => bail!("未能解析为有效的分享链接或单节点 YAML 配置"),
+    };
+
+    sanitize_custom_mihomo_node_mapping(&mut proxy_map)
+}
+
 /// Parses one or more newline-separated proxy share URIs (or a Base64 bundle of URIs)
 /// into a standalone Clash/mihomo profile YAML string and returns `(yaml, node_count)`.
 pub fn parse_share_links_to_yaml(raw_input: &str) -> Result<(String, usize)> {
@@ -1332,6 +1761,144 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("<HK> Node")
         );
+    }
+
+    #[test]
+    fn parses_single_custom_proxy_uri_and_yaml_and_sanitizes_dangerous_keys() {
+        // 1. VLESS REALITY gRPC share URI
+        let vless = "vless://11111111-1111-1111-1111-111111111111@vless.example.com:443?security=reality&sni=cdn.example.com&fp=chrome&pbk=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789&sid=a1b2&type=grpc&serviceName=svc#MyVLESS";
+        let preview = parse_single_custom_proxy_input(vless).unwrap();
+        assert_eq!(preview.suggested_name.as_deref(), Some("MyVLESS"));
+        assert_eq!(preview.mihomo_type, "vless");
+        assert_eq!(preview.host, "vless.example.com");
+        assert_eq!(preview.port, 443);
+        assert!(preview.udp_enabled);
+        assert!(preview.tls);
+        assert_eq!(preview.summary.as_deref(), Some("REALITY · gRPC"));
+        assert!(
+            !preview
+                .normalized_yaml
+                .lines()
+                .any(|l| l.trim_start().to_ascii_lowercase().starts_with("name:")),
+            "normalized_yaml must strip top-level name: {}",
+            preview.normalized_yaml
+        );
+
+        // 2. Single YAML mapping with dangerous keys stripped (case-insensitive & nested)
+        let yaml_single = r#"
+name: "InjectedName"
+TYPE: TROJAN
+server: "[2001:db8::1]"
+port: 8443
+password: secret
+dialer-proxy: EvilBypass
+INTERFACE-NAME: eth0
+routing-mark: 123
+ca: C:\Windows\win.ini
+certificate: C:\secret.crt
+private-key: C:\secret.key
+network: ws
+ws-opts:
+  path: /ws
+  certificate: C:\nested.crt
+"#;
+        let p2 = parse_single_custom_proxy_input(yaml_single).unwrap();
+        assert_eq!(p2.suggested_name.as_deref(), Some("InjectedName"));
+        assert_eq!(p2.mihomo_type, "trojan");
+        assert_eq!(p2.host, "2001:db8::1");
+        assert_eq!(p2.port, 8443);
+        assert!(p2.tls);
+        assert!(!p2.udp_enabled);
+        assert_eq!(p2.summary.as_deref(), Some("TLS · WS"));
+        let lowered = p2.normalized_yaml.to_ascii_lowercase();
+        assert!(
+            !lowered.lines().any(|l| l.trim_start().starts_with("name:")),
+            "leaked top-level name key: {}",
+            p2.normalized_yaml
+        );
+        for forbidden in [
+            "dialer-proxy",
+            "interface-name",
+            "routing-mark",
+            "win.ini",
+            "secret.crt",
+            "secret.key",
+            "nested.crt",
+        ] {
+            assert!(!lowered.contains(forbidden), "leaked forbidden key {forbidden}: {}", p2.normalized_yaml);
+        }
+
+        // 3. 1-element YAML sequence & proxies: [ {...} ]
+        let yaml_seq = "- name: SeqNode\n  type: hysteria2\n  server: hy.example.com\n  port: 443\n  password: pw\n";
+        let p3 = parse_single_custom_proxy_input(yaml_seq).unwrap();
+        assert_eq!(p3.mihomo_type, "hysteria2");
+        assert!(p3.udp_enabled);
+        assert!(p3.tls);
+        assert_eq!(p3.summary.as_deref(), Some("QUIC"));
+
+        let yaml_wrapped = "proxies:\n  - name: Wrapped\n    type: http\n    server: 1.2.3.4\n    port: 8080\n    udp: true\n";
+        let p4 = parse_single_custom_proxy_input(yaml_wrapped).unwrap();
+        assert_eq!(p4.mihomo_type, "http");
+        assert!(!p4.udp_enabled, "http nodes must never report udp_enabled");
+
+        // 4. Reject >1 nodes (URI or YAML) and forbidden direct-like types
+        assert!(parse_single_custom_proxy_input(
+            "socks5://1.1.1.1:1080#A\nsocks5://2.2.2.2:1080#B"
+        )
+        .is_err());
+        assert!(parse_single_custom_proxy_input(
+            "proxies:\n  - { name: A, type: socks5, server: 1.1.1.1, port: 1080 }\n  - { name: B, type: socks5, server: 2.2.2.2, port: 1080 }"
+        )
+        .is_err());
+        for bad_type in ["direct", "reject", "reject-drop", "compatible", "pass", "dns"] {
+            let bad_yaml = format!("name: Bad\ntype: {bad_type}\nserver: 1.1.1.1\nport: 443\n");
+            assert!(
+                parse_single_custom_proxy_input(&bad_yaml).is_err(),
+                "must reject type {bad_type}"
+            );
+        }
+        assert!(parse_single_custom_proxy_input("name: X\ntype: unknownproto\nserver: 1.1.1.1\nport: 443\n").is_err());
+
+        // 5. WireGuard preserves valid 32-byte base64 private-key, strips file-path-like values
+        let wg_key = encode_test_b64(&[42u8; 32]);
+        let wg_valid = format!("name: WG\ntype: wireguard\nserver: 1.1.1.1\nport: 51820\nprivate-key: {wg_key}\n");
+        let p_wg = parse_single_custom_proxy_input(&wg_valid).unwrap();
+        assert!(p_wg.normalized_yaml.contains(&wg_key));
+
+        let wg_bad = "name: WG\ntype: wireguard\nserver: 1.1.1.1\nport: 51820\nprivate-key: C:\\Windows\\secret.key\n";
+        let p_wg_bad = parse_single_custom_proxy_input(wg_bad).unwrap();
+        assert!(!p_wg_bad.normalized_yaml.contains("secret.key"));
+    }
+
+    #[test]
+    fn p1_3_summary_uses_fixed_allowlist_and_never_leaks_hysteria1_obfs_secret() {
+        let hy1_yaml = r#"
+name: Hy1Secret
+type: hysteria
+server: hy1.example.com
+port: 443
+auth-str: secret-auth
+obfs: super-secret-obfs-pw
+network: custom-secret-net
+"#;
+        let preview = parse_single_custom_proxy_input(hy1_yaml).unwrap();
+        assert_eq!(preview.mihomo_type, "hysteria");
+        let summary = preview.summary.as_deref().unwrap_or("");
+        assert!(summary.contains("OBFS"), "expected static OBFS label, got: {summary}");
+        assert!(!summary.contains("super-secret-obfs-pw"), "summary leaked Hysteria 1 obfs secret: {summary}");
+        assert!(!summary.contains("custom-secret-net"), "summary leaked unrecognized network value: {summary}");
+
+        let hy2_yaml = r#"
+name: Hy2Salamander
+type: hysteria2
+server: hy2.example.com
+port: 443
+password: secret-pw
+obfs: salamander
+obfs-password: secret-salamander-pw
+"#;
+        let p2 = parse_single_custom_proxy_input(hy2_yaml).unwrap();
+        assert_eq!(p2.summary.as_deref(), Some("QUIC · Salamander"));
     }
 
     fn encode_test_b64(bytes: &[u8]) -> String {

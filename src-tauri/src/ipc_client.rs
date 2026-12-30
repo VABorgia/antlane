@@ -95,6 +95,7 @@ fn timeout_for_request(req: &IpcRequest) -> Duration {
         | IpcRequest::DeleteRuleV2 { .. }
         | IpcRequest::SaveProxy { .. }
         | IpcRequest::SaveProxyV2 { .. }
+        | IpcRequest::SaveProxyV3 { .. }
         | IpcRequest::DeleteProxy { .. }
         | IpcRequest::SaveSystemUpdaterConfig { .. }
         | IpcRequest::SaveWslProxyConfig { .. }

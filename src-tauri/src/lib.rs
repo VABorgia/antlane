@@ -510,6 +510,10 @@ async fn flush_dns_cache() -> Result<(), String> {
     }
 }
 
+fn proxy_requires_v3_ipc(proxy: &ProxyServerConfig) -> bool {
+    proxy.requires_mihomo_core()
+}
+
 fn proxy_requires_v2_ipc(proxy: &ProxyServerConfig) -> bool {
     proxy.tls
         || proxy
@@ -518,14 +522,35 @@ fn proxy_requires_v2_ipc(proxy: &ProxyServerConfig) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn is_unknown_v3_proxy_variant_error(message: &str) -> bool {
+    (message.contains("unknown variant") && (message.contains("save_proxy_v3") || message.contains("test_proxy_v3")))
+        || (message.contains("Invalid IPC request")
+            && (message.contains("save_proxy_v3") || message.contains("test_proxy_v3")))
+}
+
 fn is_unknown_v2_proxy_variant_error(message: &str) -> bool {
-    message.contains("unknown variant")
+    (message.contains("unknown variant") && (message.contains("save_proxy_v2") || message.contains("test_proxy_v2")))
         || (message.contains("Invalid IPC request")
             && (message.contains("save_proxy_v2") || message.contains("test_proxy_v2")))
 }
 
+#[cfg(test)]
+fn should_fallback_v3_to_v2_proxy_ipc(proxy: &ProxyServerConfig, err_message: &str) -> bool {
+    !proxy_requires_v3_ipc(proxy) && is_unknown_v3_proxy_variant_error(err_message)
+}
+
 fn should_fallback_to_legacy_proxy_ipc(proxy: &ProxyServerConfig, err_message: &str) -> bool {
-    !proxy_requires_v2_ipc(proxy) && is_unknown_v2_proxy_variant_error(err_message)
+    !proxy_requires_v3_ipc(proxy)
+        && !proxy_requires_v2_ipc(proxy)
+        && is_unknown_v2_proxy_variant_error(err_message)
+}
+
+fn map_proxy_v3_ipc_error(message: String) -> String {
+    if is_unknown_v3_proxy_variant_error(&message) {
+        return "当前运行的后台服务版本过旧，不支持多协议独立节点或前置中转，请先升级并重启 Antlane 服务后再保存或测试"
+            .to_string();
+    }
+    message
 }
 
 fn map_proxy_v2_ipc_error(is_v2: bool, message: String) -> String {
@@ -537,8 +562,22 @@ fn map_proxy_v2_ipc_error(is_v2: bool, message: String) -> String {
 }
 
 #[tauri::command]
+async fn parse_custom_proxy_node(
+    input: String,
+) -> Result<antlane_common::ParsedCustomProxyPreview, String> {
+    match ipc_client::request(IpcRequest::ParseCustomProxyNode { input })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::ParsedCustomProxyNode(preview) => Ok(preview),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
 async fn save_proxy(proxy: ProxyServerConfig) -> Result<(), String> {
-    match ipc_client::request(IpcRequest::SaveProxyV2 {
+    match ipc_client::request(IpcRequest::SaveProxyV3 {
         proxy: proxy.clone(),
     })
     .await
@@ -546,17 +585,35 @@ async fn save_proxy(proxy: ProxyServerConfig) -> Result<(), String> {
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => {
-            if should_fallback_to_legacy_proxy_ipc(&proxy, &message) {
-                match ipc_client::request(IpcRequest::SaveProxy { proxy })
-                    .await
-                    .map_err(map_err)?
+            if is_unknown_v3_proxy_variant_error(&message) {
+                if proxy_requires_v3_ipc(&proxy) {
+                    return Err(map_proxy_v3_ipc_error(message));
+                }
+                match ipc_client::request(IpcRequest::SaveProxyV2 {
+                    proxy: proxy.clone(),
+                })
+                .await
+                .map_err(map_err)?
                 {
                     IpcResponse::Ok => Ok(()),
-                    IpcResponse::Error { message } => Err(message),
+                    IpcResponse::Error { message: v2_msg } => {
+                        if should_fallback_to_legacy_proxy_ipc(&proxy, &v2_msg) {
+                            match ipc_client::request(IpcRequest::SaveProxy { proxy })
+                                .await
+                                .map_err(map_err)?
+                            {
+                                IpcResponse::Ok => Ok(()),
+                                IpcResponse::Error { message: v1_msg } => Err(v1_msg),
+                                _ => Err("Unexpected IPC response".into()),
+                            }
+                        } else {
+                            Err(map_proxy_v2_ipc_error(true, v2_msg))
+                        }
+                    }
                     _ => Err("Unexpected IPC response".into()),
                 }
             } else {
-                Err(map_proxy_v2_ipc_error(true, message))
+                Err(message)
             }
         }
         _ => Err("Unexpected IPC response".into()),
@@ -577,7 +634,7 @@ async fn delete_proxy(proxy_id: Uuid) -> Result<(), String> {
 
 #[tauri::command]
 async fn test_proxy(proxy: ProxyServerConfig) -> Result<ProxyHealthStatus, String> {
-    match ipc_client::request(IpcRequest::TestProxyV2 {
+    match ipc_client::request(IpcRequest::TestProxyV3 {
         proxy: proxy.clone(),
     })
     .await
@@ -585,17 +642,35 @@ async fn test_proxy(proxy: ProxyServerConfig) -> Result<ProxyHealthStatus, Strin
     {
         IpcResponse::ProxyTested { result } => Ok(result),
         IpcResponse::Error { message } => {
-            if should_fallback_to_legacy_proxy_ipc(&proxy, &message) {
-                match ipc_client::request(IpcRequest::TestProxy { proxy })
-                    .await
-                    .map_err(map_err)?
+            if is_unknown_v3_proxy_variant_error(&message) {
+                if proxy_requires_v3_ipc(&proxy) {
+                    return Err(map_proxy_v3_ipc_error(message));
+                }
+                match ipc_client::request(IpcRequest::TestProxyV2 {
+                    proxy: proxy.clone(),
+                })
+                .await
+                .map_err(map_err)?
                 {
                     IpcResponse::ProxyTested { result } => Ok(result),
-                    IpcResponse::Error { message } => Err(message),
+                    IpcResponse::Error { message: v2_msg } => {
+                        if should_fallback_to_legacy_proxy_ipc(&proxy, &v2_msg) {
+                            match ipc_client::request(IpcRequest::TestProxy { proxy })
+                                .await
+                                .map_err(map_err)?
+                            {
+                                IpcResponse::ProxyTested { result } => Ok(result),
+                                IpcResponse::Error { message: v1_msg } => Err(v1_msg),
+                                _ => Err("Unexpected IPC response".into()),
+                            }
+                        } else {
+                            Err(map_proxy_v2_ipc_error(true, v2_msg))
+                        }
+                    }
                     _ => Err("Unexpected IPC response".into()),
                 }
             } else {
-                Err(map_proxy_v2_ipc_error(true, message))
+                Err(message)
             }
         }
         _ => Err("Unexpected IPC response".into()),
@@ -2787,6 +2862,7 @@ pub fn run() {
             save_direct_bypass_config,
             flush_dns_cache,
             save_proxy,
+            parse_custom_proxy_node,
             delete_proxy,
             test_proxy,
             save_rule,
@@ -2916,8 +2992,9 @@ pub fn run() {
 mod tests {
     use super::{
         custom_proxy_mihomo_name, is_allowed_webview_uri, map_check_exit_ip_error,
-        map_proxy_v2_ipc_error, reconcile_legacy_delete_error, reconcile_legacy_save_error,
-        should_fallback_to_legacy_proxy_ipc, AppRule, MatchMode, ProfilesRefreshFinishedPayload,
+        map_proxy_v2_ipc_error, map_proxy_v3_ipc_error, reconcile_legacy_delete_error,
+        reconcile_legacy_save_error, should_fallback_to_legacy_proxy_ipc,
+        should_fallback_v3_to_v2_proxy_ipc, AppRule, MatchMode, ProfilesRefreshFinishedPayload,
         ProfilesRefreshState, ProxyServerConfig, RuleAction, Uuid, BUILTIN_MIHOMO_PROXY_ID,
     };
 
@@ -3006,6 +3083,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let old_save_err = "Invalid IPC request: unknown variant `save_proxy_v2`, expected one of ...";
         let old_test_err = "Invalid IPC request: unknown variant `test_proxy_v2`, expected one of ...";
@@ -3043,6 +3124,52 @@ mod tests {
             map_check_exit_ip_error("network timeout".to_string()),
             "network timeout"
         );
+    }
+
+    #[test]
+    fn p1_4_v3_proxy_ipc_fallback_ladder_refuses_downgrade_for_mihomo_node_and_dialer_proxy() {
+        let plain = ProxyServerConfig {
+            id: uuid::Uuid::new_v4(),
+            name: "Plain".into(),
+            protocol: antlane_common::ProxyProtocol::Socks5,
+            host: "198.51.100.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        let tls_only = ProxyServerConfig { tls: true, ..plain.clone() };
+        let with_dp = ProxyServerConfig {
+            dialer_proxy: Some("Relay".into()),
+            ..plain.clone()
+        };
+        let mihomo_node = ProxyServerConfig {
+            protocol: antlane_common::ProxyProtocol::MihomoNode,
+            mihomo_type: Some("vless".into()),
+            mihomo_node_yaml: Some("type: vless\n".into()),
+            ..plain.clone()
+        };
+
+        let old_v3_save = "Invalid IPC request: unknown variant `save_proxy_v3`, expected one of ...";
+        let old_v3_test = "Invalid IPC request: unknown variant `test_proxy_v3`, expected one of ...";
+
+        assert!(should_fallback_v3_to_v2_proxy_ipc(&plain, old_v3_save));
+        assert!(should_fallback_v3_to_v2_proxy_ipc(&tls_only, old_v3_save));
+        assert!(!should_fallback_v3_to_v2_proxy_ipc(&with_dp, old_v3_save));
+        assert!(!should_fallback_v3_to_v2_proxy_ipc(&mihomo_node, old_v3_test));
+        assert!(!should_fallback_v3_to_v2_proxy_ipc(&plain, "permission denied"));
+        assert!(!should_fallback_to_legacy_proxy_ipc(
+            &with_dp,
+            "Invalid IPC request: unknown variant `save_proxy_v2`"
+        ));
+        assert!(map_proxy_v3_ipc_error(old_v3_save.to_string()).contains("不支持多协议独立节点或前置中转"));
     }
 
     #[test]

@@ -72,6 +72,7 @@ pub const TRAFFIC_UNRESOLVED_DOMAIN_KEY: &str = "__unresolved_domain__";
 pub const KS_RULES_LISTENER_NAME: &str = "antlane-ks-rules";
 pub const KS_SUBRULE_NAME: &str = "antlane-ks-subrules";
 pub const KS_AUTO_GROUP_PREFIX: &str = "antlane-ks-g-";
+pub const KS_PROXY_CLONE_PREFIX: &str = "antlane-ks-p-";
 pub const KS_SUBRULE_PREFIX: &str = "antlane-ks-sub-";
 
 pub const QUIC_RULES_LISTENER_NAME: &str = "antlane-quic-rules";
@@ -725,6 +726,7 @@ fn default_delay_test_timeout_ms() -> u32 {
 pub enum ProxyProtocol {
     Socks5,
     Http,
+    MihomoNode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,6 +748,30 @@ pub struct ProxyServerConfig {
     pub tls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_node_yaml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_node_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer_proxy: Option<String>,
+}
+
+impl ProxyServerConfig {
+    pub fn is_mihomo_node(&self) -> bool {
+        self.protocol == ProxyProtocol::MihomoNode
+    }
+
+    pub fn has_dialer_proxy(&self) -> bool {
+        self.dialer_proxy
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn requires_mihomo_core(&self) -> bool {
+        self.is_mihomo_node() || self.has_dialer_proxy()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3152,6 +3178,10 @@ mod tests {
             probe_target: None,
             tls: true,
             tls_server_name: Some("proxy.example.com".into()),
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let encoded = serde_json::to_string(&tls_proxy).unwrap();
         let roundtrip: ProxyServerConfig = serde_json::from_str(&encoded).unwrap();

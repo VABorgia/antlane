@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useMemo,
   useState,
   type Dispatch,
@@ -21,14 +22,23 @@ import {
 import { getStatusPresetToken } from "../presetConflict";
 import {
   BUILTIN_MIHOMO_PROXY_ID,
+  PASSWORD_MASK,
+  crossProfileNodeMihomoName,
   customProxyMihomoName,
+  formatCrossProfileTargetDisplay,
+  formatProxyProtocolLabel,
+  isCrossProfileMihomoName,
+  parseCrossProfileNodeMihomoName,
   parseCustomProxyMihomoName,
   type EngineStatus,
   type Locale,
   type MihomoConfig,
   type MihomoMode,
+  type MihomoProfile,
   type MihomoProxiesSnapshot,
   type MihomoProxyProviderInfo,
+  type ParsedCustomProxyPreview,
+  type ProfileBindableNodesEntry,
   type ProxyHealthStatus,
   type ProxyProtocol,
   type ProxyServerConfig,
@@ -57,6 +67,7 @@ import {
   SettingRow,
   SubTabBar,
   ToggleSwitch,
+  type SelectOption,
 } from "../components/ui";
 
 export type ProxySubTab = "mihomo" | "providers" | "external";
@@ -101,6 +112,8 @@ interface ProxiesPageProps {
   onGoProfiles: () => void;
   onScrollTop: () => void;
   onError: (msg: string | null) => void;
+  mihomoProfiles?: MihomoProfile[];
+  profileBindableNodes?: ProfileBindableNodesEntry[];
 }
 
 export function ProxiesPage({
@@ -133,6 +146,8 @@ export function ProxiesPage({
   onGoProfiles,
   onScrollTop,
   onError,
+  mihomoProfiles = [],
+  profileBindableNodes = [],
 }: ProxiesPageProps) {
   const adminLocked = isStandardUserAdminLocked(serviceOffline, isElevated);
   const adminTip = getAdminRequiredTooltip(t, adminLocked);
@@ -142,6 +157,7 @@ export function ProxiesPage({
   const [proxyId, setProxyId] = useState<string>(() => crypto.randomUUID());
   const [editingProxy, setEditingProxy] = useState(false);
   const [proxyName, setProxyName] = useState(() => t("proxies.defaultName"));
+  const [proxyMode, setProxyMode] = useState<"standard" | "import">("standard");
   const [proxyProto, setProxyProto] = useState<ProxyProtocol>("socks5");
   const [proxyHost, setProxyHost] = useState("");
   const [proxyPort, setProxyPort] = useState("1080");
@@ -151,6 +167,19 @@ export function ProxiesPage({
   const [proxyTls, setProxyTls] = useState(false);
   const [proxyTlsSni, setProxyTlsSni] = useState("");
   const [proxyProbeTarget, setProxyProbeTarget] = useState("");
+  const [proxyImportRaw, setProxyImportRaw] = useState("");
+  const [proxyParsing, setProxyParsing] = useState(false);
+  const [parsedPreview, setParsedPreview] = useState<ParsedCustomProxyPreview | null>(null);
+  const [editingMaskedNodeYaml, setEditingMaskedNodeYaml] = useState(false);
+  const [editingNodeMeta, setEditingNodeMeta] = useState<{
+    mihomoType: string | null;
+    host: string;
+    port: number;
+    udpEnabled: boolean;
+    tls: boolean;
+    summary: string | null;
+  } | null>(null);
+  const [proxyDialerProxy, setProxyDialerProxy] = useState("");
   const [probeResult, setProbeResult] = useState<ProxyHealthStatus | null>(null);
   const [testingRowIds, setTestingRowIds] = useState<Record<string, boolean>>({});
   const [rowTestResults, setRowTestResults] = useState<
@@ -253,9 +282,104 @@ export function ProxiesPage({
     proxies,
   ]);
 
+  const brokenCustomProxyReasons = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of status?.mihomo?.broken_custom_proxies ?? []) {
+      map.set(item.id.toLowerCase(), item.reason);
+    }
+    return map;
+  }, [status?.mihomo?.broken_custom_proxies]);
+
+  const resolveDialerProxyLabel = useCallback(
+    (target: string): string => {
+      const cid = parseCustomProxyMihomoName(target);
+      if (cid) {
+        const found = proxies.find((item) => item.id.toLowerCase() === cid.toLowerCase());
+        return found?.name ?? target;
+      }
+      if (parseCrossProfileNodeMihomoName(target)) {
+        return formatCrossProfileTargetDisplay(target, mihomoProfiles) ?? target;
+      }
+      return target;
+    },
+    [proxies, mihomoProfiles],
+  );
+
+  const dialerProxyOptions = useMemo<SelectOption<string>[]>(() => {
+    const options: SelectOption<string>[] = [
+      { value: "", label: t("proxies.dialerProxyNone") },
+    ];
+    for (const p of proxies) {
+      if (p.id.toLowerCase() === proxyId.toLowerCase()) continue;
+      options.push({
+        value: customProxyMihomoName(p.id),
+        group: t("proxies.dialerProxySelfGroup"),
+        label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
+      });
+    }
+    const groups = (mihomoProxiesSnap?.groups ?? []).filter(
+      (g) => !g.hidden && g.name !== "GLOBAL",
+    );
+    for (const g of groups) {
+      options.push({
+        value: g.name,
+        group: t("rules.mihomoGroupOptGroup"),
+        label: `${g.name} (${g.now || g.group_type})`,
+      });
+    }
+    const bindableNodes = (mihomoProxiesSnap?.bindable_nodes ?? []).filter(
+      (n) => !parseCustomProxyMihomoName(n) && !isCrossProfileMihomoName(n),
+    );
+    for (const nodeName of bindableNodes) {
+      const node = mihomoProxiesSnap?.nodes[nodeName];
+      options.push({
+        value: nodeName,
+        group: t("rules.mihomoNodeOptGroup"),
+        label: node ? `${nodeName} (${node.proxy_type})` : nodeName,
+      });
+    }
+    const activeProfileId = status?.mihomo?.active_profile_id?.toLowerCase();
+    for (const entry of profileBindableNodes) {
+      if (activeProfileId && entry.profile_id.toLowerCase() === activeProfileId) {
+        continue;
+      }
+      for (const node of entry.nodes) {
+        const xpName = crossProfileNodeMihomoName(entry.profile_id, node.name);
+        if (!xpName) continue;
+        options.push({
+          value: xpName,
+          group: `${entry.profile_name}`,
+          label: `${entry.profile_name} / ${node.name}${node.proxy_type ? ` (${node.proxy_type})` : ""}`,
+        });
+      }
+    }
+    if (
+      proxyDialerProxy.trim() !== "" &&
+      !options.some((opt) => opt.value === proxyDialerProxy)
+    ) {
+      options.push({
+        value: proxyDialerProxy,
+        label: t("proxies.dialerProxyUnavailable", {
+          target: resolveDialerProxyLabel(proxyDialerProxy),
+        }),
+      });
+    }
+    return options;
+  }, [
+    proxies,
+    proxyId,
+    mihomoProxiesSnap,
+    profileBindableNodes,
+    status?.mihomo?.active_profile_id,
+    proxyDialerProxy,
+    resolveDialerProxyLabel,
+    t,
+  ]);
+
   const resetProxyForm = () => {
     setProxyId(crypto.randomUUID());
     setEditingProxy(false);
+    setProxyMode("standard");
     setProxyName(t("proxies.defaultName"));
     setProxyProto("socks5");
     setProxyHost("");
@@ -266,6 +390,11 @@ export function ProxiesPage({
     setProxyTls(false);
     setProxyTlsSni("");
     setProxyProbeTarget("");
+    setProxyImportRaw("");
+    setParsedPreview(null);
+    setEditingMaskedNodeYaml(false);
+    setEditingNodeMeta(null);
+    setProxyDialerProxy("");
     setProbeResult(null);
   };
 
@@ -296,21 +425,94 @@ export function ProxiesPage({
     probe_target: proxyProto === "http" ? (proxyProbeTarget.trim() || null) : null,
     tls: proxyTls,
     tls_server_name: proxyProto === "http" && proxyTls ? (proxyTlsSni.trim() || null) : null,
+    dialer_proxy: proxyDialerProxy.trim() !== "" ? proxyDialerProxy : null,
   });
+
+  const handleParseImportNode = async () => {
+    if (!proxyImportRaw.trim()) {
+      onError(t("proxies.errMissingImport"));
+      return;
+    }
+    onError(null);
+    setProxyParsing(true);
+    try {
+      const preview = await api.parseCustomProxyNode(proxyImportRaw);
+      setParsedPreview(preview);
+      setEditingMaskedNodeYaml(false);
+      if (
+        preview.suggested_name &&
+        (!proxyName.trim() || proxyName === t("proxies.defaultName"))
+      ) {
+        setProxyName(preview.suggested_name);
+      }
+    } catch (err) {
+      setParsedPreview(null);
+      onError(String(err));
+    } finally {
+      setProxyParsing(false);
+    }
+  };
 
   const handleSaveProxy = async (e: FormEvent) => {
     e.preventDefault();
     onError(null);
-    const portNum = Number(proxyPort.trim());
-    if (!proxyHost.trim()) {
-      onError(t("proxies.errMissingHost"));
-      return;
+    let proxy: ProxyServerConfig;
+    if (proxyMode === "import") {
+      if (parsedPreview) {
+        proxy = {
+          id: proxyId,
+          name:
+            proxyName.trim() ||
+            parsedPreview.suggested_name ||
+            `${parsedPreview.host}:${parsedPreview.port}`,
+          protocol: "mihomo_node",
+          host: parsedPreview.host,
+          port: parsedPreview.port,
+          username: null,
+          password: null,
+          udp_enabled: parsedPreview.udp_enabled,
+          probe_target: null,
+          tls: parsedPreview.tls,
+          tls_server_name: null,
+          mihomo_type: parsedPreview.mihomo_type,
+          mihomo_node_yaml: parsedPreview.normalized_yaml,
+          mihomo_node_summary: parsedPreview.summary ?? null,
+          dialer_proxy: proxyDialerProxy.trim() !== "" ? proxyDialerProxy : null,
+        };
+      } else if (editingProxy && editingMaskedNodeYaml && editingNodeMeta) {
+        proxy = {
+          id: proxyId,
+          name: proxyName.trim() || `${editingNodeMeta.host}:${editingNodeMeta.port}`,
+          protocol: "mihomo_node",
+          host: editingNodeMeta.host,
+          port: editingNodeMeta.port,
+          username: null,
+          password: null,
+          udp_enabled: editingNodeMeta.udpEnabled,
+          probe_target: null,
+          tls: editingNodeMeta.tls,
+          tls_server_name: null,
+          mihomo_type: editingNodeMeta.mihomoType,
+          mihomo_node_yaml: PASSWORD_MASK,
+          mihomo_node_summary: editingNodeMeta.summary,
+          dialer_proxy: proxyDialerProxy.trim() !== "" ? proxyDialerProxy : null,
+        };
+      } else {
+        onError(t("proxies.errMissingImport"));
+        return;
+      }
+    } else {
+      const portNum = Number(proxyPort.trim());
+      if (!proxyHost.trim()) {
+        onError(t("proxies.errMissingHost"));
+        return;
+      }
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        onError(t("proxies.errInvalidPort"));
+        return;
+      }
+      proxy = buildProxyPayload(portNum, `${proxyHost.trim()}:${portNum}`);
     }
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      onError(t("proxies.errInvalidPort"));
-      return;
-    }
-    const proxy = buildProxyPayload(portNum, `${proxyHost.trim()}:${portNum}`);
     try {
       await api.saveProxy(proxy);
       onProxyMutated?.();
@@ -335,16 +537,44 @@ export function ProxiesPage({
     setEditingProxy(true);
     setShowProxyForm(true);
     setProxyName(proxy.name);
-    setProxyProto(proxy.protocol);
-    setProxyHost(proxy.host);
-    setProxyPort(String(proxy.port));
-    setProxyUser(proxy.username ?? "");
-    setProxyPass(proxy.password ?? "");
-    setProxyUdp(proxy.udp_enabled);
-    setProxyTls(Boolean(proxy.tls));
-    setProxyTlsSni(proxy.tls_server_name ?? "");
-    setProxyProbeTarget(proxy.probe_target ?? "");
+    setProxyDialerProxy(proxy.dialer_proxy ?? "");
+    setProxyImportRaw("");
+    setParsedPreview(null);
     setProbeResult(null);
+    if (proxy.protocol === "mihomo_node") {
+      setProxyMode("import");
+      setProxyProto("socks5");
+      setProxyHost(proxy.host);
+      setProxyPort(String(proxy.port));
+      setProxyUser("");
+      setProxyPass("");
+      setProxyUdp(proxy.udp_enabled);
+      setProxyTls(Boolean(proxy.tls));
+      setProxyTlsSni("");
+      setProxyProbeTarget("");
+      setEditingMaskedNodeYaml(true);
+      setEditingNodeMeta({
+        mihomoType: proxy.mihomo_type ?? null,
+        host: proxy.host,
+        port: proxy.port,
+        udpEnabled: proxy.udp_enabled,
+        tls: Boolean(proxy.tls),
+        summary: proxy.mihomo_node_summary ?? null,
+      });
+    } else {
+      setProxyMode("standard");
+      setProxyProto(proxy.protocol);
+      setProxyHost(proxy.host);
+      setProxyPort(String(proxy.port));
+      setProxyUser(proxy.username ?? "");
+      setProxyPass(proxy.password ?? "");
+      setProxyUdp(proxy.udp_enabled);
+      setProxyTls(Boolean(proxy.tls));
+      setProxyTlsSni(proxy.tls_server_name ?? "");
+      setProxyProbeTarget(proxy.probe_target ?? "");
+      setEditingMaskedNodeYaml(false);
+      setEditingNodeMeta(null);
+    }
     onScrollTop();
   };
 
@@ -371,11 +601,23 @@ export function ProxiesPage({
   const handleTestRowProxy = async (proxy: ProxyServerConfig) => {
     if (testingRowIds[proxy.id]) return;
     onError(null);
+    const requiresCore =
+      proxy.protocol === "mihomo_node" || Boolean(proxy.dialer_proxy?.trim());
+    if (requiresCore && !mihomoRunning) {
+      setRowTestResults((prev) => ({
+        ...prev,
+        [proxy.id]: {
+          latencyMs: null,
+          error: t("proxies.requiresCoreStoppedErr"),
+        },
+      }));
+      return;
+    }
     setTestingRowIds((prev) => ({ ...prev, [proxy.id]: true }));
     try {
       const hasCustomHttpProbe =
         proxy.protocol === "http" && Boolean(proxy.probe_target?.trim());
-      if (mihomoRunning && !hasCustomHttpProbe) {
+      if (requiresCore || (mihomoRunning && !hasCustomHttpProbe)) {
         const res = await api.testMihomoProxyDelay(customProxyMihomoName(proxy.id));
         if (res.delay_ms != null && res.delay_ms >= 0) {
           setRowTestResults((prev) => ({
@@ -712,164 +954,291 @@ export function ProxiesPage({
                 </Button>
               </div>
 
-              <div className="form-grid">
-                <div className="field">
-                  <label>{t("proxies.nameLabel")}</label>
-                  <input
-                    className="input"
-                    type="text"
-                    value={proxyName}
-                    onChange={(e) => setProxyName(e.target.value)}
-                  />
-                </div>
-
-                <div className="field">
-                  <label>{t("proxies.protoLabel")}</label>
-                  <CustomSelect<ProxyProtocol>
-                    fullWidth
-                    value={proxyProto}
-                    onChange={(next) => {
-                      clearMaskedCredentialsOnIdentityChange();
-                      setProxyProto(next);
-                    }}
-                    options={[
-                      { value: "socks5", label: t("proxies.protoSocks5") },
-                      { value: "http", label: t("proxies.protoHttp") },
-                    ]}
-                  />
-                </div>
-
-                <div className="field">
-                  <label>{t("proxies.hostLabel")}</label>
-                  <input
-                    className="input mono"
-                    type="text"
-                    placeholder="1.2.3.4 / proxy.example.com"
-                    value={proxyHost}
-                    onChange={(e) => {
-                      clearMaskedCredentialsOnIdentityChange();
-                      setProxyHost(e.target.value);
-                    }}
-                  />
-                </div>
-
-                <div className="field">
-                  <label>{t("proxies.portLabel")}</label>
-                  <input
-                    className="input mono"
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={proxyPort}
-                    onChange={(e) => {
-                      clearMaskedCredentialsOnIdentityChange();
-                      setProxyPort(e.target.value);
-                    }}
-                  />
-                </div>
-
-                <div className="field">
-                  <label>{t("proxies.userLabel")}</label>
-                  <input
-                    className="input"
-                    type="text"
-                    value={proxyUser}
-                    onChange={(e) => {
-                      clearMaskedPasswordOnIdentityChange();
-                      setProxyUser(e.target.value);
-                    }}
-                  />
-                </div>
-
-                <div className="field">
-                  <label>{t("proxies.passLabel")}</label>
-                  <input
-                    className="input"
-                    type="password"
-                    value={proxyPass}
-                    onChange={(e) => setProxyPass(e.target.value)}
-                  />
-                </div>
+              <div className="seg-control is-surface is-sm" style={{ marginBottom: 14 }}>
+                <button
+                  type="button"
+                  className={`seg-btn ${proxyMode === "standard" ? "active" : ""}`}
+                  onClick={() => {
+                    setProxyMode("standard");
+                    setProbeResult(null);
+                  }}
+                >
+                  {t("proxies.modeStandard")}
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${proxyMode === "import" ? "active" : ""}`}
+                  onClick={() => {
+                    setProxyMode("import");
+                    setProbeResult(null);
+                  }}
+                >
+                  {t("proxies.modeImport")}
+                </button>
               </div>
 
-              <div className="form-toggles">
-                <SettingRow
-                  icon={<ServerIcon />}
-                  iconTone="info"
-                  title={t("proxies.tlsTitle")}
-                  description={t("proxies.tlsDesc")}
-                  control={
-                    <ToggleSwitch
-                      checked={proxyTls}
-                      onChange={(next) => {
-                        clearMaskedCredentialsOnIdentityChange();
-                        setProxyTls(next);
-                      }}
-                      ariaLabel={t("proxies.tlsAria")}
+              {proxyMode === "import" ? (
+                <>
+                  <div className="field" style={{ marginBottom: 12 }}>
+                    <label>{t("proxies.nameLabel")}</label>
+                    <input
+                      className="input"
+                      type="text"
+                      value={proxyName}
+                      onChange={(e) => setProxyName(e.target.value)}
                     />
-                  }
-                />
-                {proxyProto === "socks5" && (
-                  <SettingRow
-                    icon={<ServerIcon />}
-                    iconTone="info"
-                    title={t("proxies.udpTitle")}
-                    description={t("proxies.udpDesc")}
-                    control={
-                      <ToggleSwitch
-                        checked={proxyUdp}
-                        onChange={setProxyUdp}
-                        ariaLabel={t("proxies.udpAria")}
+                  </div>
+                  {editingProxy && editingMaskedNodeYaml && editingNodeMeta && !parsedPreview && (
+                    <div className="inline-hint" style={{ marginBottom: 10 }}>
+                      {t("proxies.maskedNodeHint")}
+                    </div>
+                  )}
+                  <div className="field" style={{ marginBottom: 12 }}>
+                    <label>
+                      {editingProxy && editingMaskedNodeYaml
+                        ? t("proxies.replaceNodeLabel")
+                        : t("proxies.importLabel")}
+                    </label>
+                    <textarea
+                      className="input mono"
+                      rows={4}
+                      placeholder={t("proxies.importPlaceholder")}
+                      value={proxyImportRaw}
+                      onChange={(e) => {
+                        setProxyImportRaw(e.target.value);
+                        setParsedPreview(null);
+                      }}
+                      style={{ resize: "vertical", minHeight: 92 }}
+                    />
+                    <div style={{ display: "flex", gap: 8, marginTop: 8, alignItems: "center" }}>
+                      <Button
+                        size="sm"
+                        disabled={proxyParsing || !proxyImportRaw.trim()}
+                        onClick={() => void handleParseImportNode()}
+                      >
+                        {proxyParsing ? t("proxies.parsing") : t("proxies.parseBtn")}
+                      </Button>
+                    </div>
+                  </div>
+                  {(parsedPreview || (editingProxy && editingMaskedNodeYaml && editingNodeMeta)) && (
+                    <div
+                      className="inline-hint"
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 8,
+                        alignItems: "center",
+                        marginBottom: 12,
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        border: "1px solid var(--border)",
+                        background: "var(--bg-elevated)",
+                      }}
+                    >
+                      <Badge tone="info">
+                        {(
+                          parsedPreview?.mihomo_type ??
+                          editingNodeMeta?.mihomoType ??
+                          "NODE"
+                        ).toUpperCase()}
+                      </Badge>
+                      <span className="mono">
+                        {parsedPreview
+                          ? `${parsedPreview.host}:${parsedPreview.port}`
+                          : `${editingNodeMeta!.host}:${editingNodeMeta!.port}`}
+                      </span>
+                      {(parsedPreview?.summary ?? editingNodeMeta?.summary) && (
+                        <Badge tone="neutral">
+                          {parsedPreview?.summary ?? editingNodeMeta?.summary}
+                        </Badge>
+                      )}
+                      {(parsedPreview?.tls ?? editingNodeMeta?.tls) && (
+                        <Badge tone="info">{t("proxies.tlsOnShort")}</Badge>
+                      )}
+                      {(parsedPreview?.udp_enabled ?? editingNodeMeta?.udpEnabled) && (
+                        <Badge tone="neutral">{t("proxies.udpOnShort")}</Badge>
+                      )}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="form-grid">
+                    <div className="field">
+                      <label>{t("proxies.nameLabel")}</label>
+                      <input
+                        className="input"
+                        type="text"
+                        value={proxyName}
+                        onChange={(e) => setProxyName(e.target.value)}
                       />
-                    }
-                  />
-                )}
+                    </div>
+
+                    <div className="field">
+                      <label>{t("proxies.protoLabel")}</label>
+                      <CustomSelect<ProxyProtocol>
+                        fullWidth
+                        value={proxyProto === "mihomo_node" ? "socks5" : proxyProto}
+                        onChange={(next) => {
+                          clearMaskedCredentialsOnIdentityChange();
+                          setProxyProto(next);
+                        }}
+                        options={[
+                          { value: "socks5", label: t("proxies.protoSocks5") },
+                          { value: "http", label: t("proxies.protoHttp") },
+                        ]}
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label>{t("proxies.hostLabel")}</label>
+                      <input
+                        className="input mono"
+                        type="text"
+                        placeholder="1.2.3.4 / proxy.example.com"
+                        value={proxyHost}
+                        onChange={(e) => {
+                          clearMaskedCredentialsOnIdentityChange();
+                          setProxyHost(e.target.value);
+                        }}
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label>{t("proxies.portLabel")}</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={proxyPort}
+                        onChange={(e) => {
+                          clearMaskedCredentialsOnIdentityChange();
+                          setProxyPort(e.target.value);
+                        }}
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label>{t("proxies.userLabel")}</label>
+                      <input
+                        className="input"
+                        type="text"
+                        value={proxyUser}
+                        onChange={(e) => {
+                          clearMaskedPasswordOnIdentityChange();
+                          setProxyUser(e.target.value);
+                        }}
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label>{t("proxies.passLabel")}</label>
+                      <input
+                        className="input"
+                        type="password"
+                        value={proxyPass}
+                        onChange={(e) => setProxyPass(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="form-toggles">
+                    <SettingRow
+                      icon={<ServerIcon />}
+                      iconTone="info"
+                      title={t("proxies.tlsTitle")}
+                      description={t("proxies.tlsDesc")}
+                      control={
+                        <ToggleSwitch
+                          checked={proxyTls}
+                          onChange={(next) => {
+                            clearMaskedCredentialsOnIdentityChange();
+                            setProxyTls(next);
+                          }}
+                          ariaLabel={t("proxies.tlsAria")}
+                        />
+                      }
+                    />
+                    {proxyProto === "socks5" && (
+                      <SettingRow
+                        icon={<ServerIcon />}
+                        iconTone="info"
+                        title={t("proxies.udpTitle")}
+                        description={t("proxies.udpDesc")}
+                        control={
+                          <ToggleSwitch
+                            checked={proxyUdp}
+                            onChange={setProxyUdp}
+                            ariaLabel={t("proxies.udpAria")}
+                          />
+                        }
+                      />
+                    )}
+                  </div>
+
+                  {proxyTls && proxyProto === "http" && (
+                    <div className="field">
+                      <label>{t("proxies.tlsSniLabel")}</label>
+                      <input
+                        className="input mono"
+                        type="text"
+                        placeholder={proxyHost.trim() || "proxy.example.com"}
+                        value={proxyTlsSni}
+                        onChange={(e) => {
+                          clearMaskedCredentialsOnIdentityChange();
+                          setProxyTlsSni(e.target.value);
+                        }}
+                      />
+                      <div className="inline-hint">{t("proxies.tlsSniHint")}</div>
+                    </div>
+                  )}
+
+                  {proxyTls && proxyProto === "socks5" && (
+                    <div className="inline-hint">{t("proxies.socksTlsHint")}</div>
+                  )}
+
+                  {proxyProto === "http" && (
+                    <div className="field">
+                      <label>{t("proxies.probeTargetLabel")}</label>
+                      <input
+                        className="input mono"
+                        type="text"
+                        placeholder="cp.cloudflare.com:443"
+                        value={proxyProbeTarget}
+                        onChange={(e) => setProxyProbeTarget(e.target.value)}
+                      />
+                      <div className="inline-hint">{t("proxies.probeTargetHint")}</div>
+                    </div>
+                  )}
+
+                  {!proxyTls &&
+                    proxyHost.trim() !== "" &&
+                    !isLoopbackHost(proxyHost) &&
+                    (proxyUser.trim() !== "" || proxyPass !== "") && (
+                      <div className="inline-hint warn">{t("proxies.plaintextAuthWarn")}</div>
+                    )}
+
+                  {isLoopbackHost(proxyHost) && (
+                    <div className="inline-hint warn">{t("proxies.loopbackWarn")}</div>
+                  )}
+                </>
+              )}
+
+              <div className="field" style={{ marginTop: 12 }}>
+                <label>{t("proxies.dialerProxyLabel")}</label>
+                <CustomSelect<string>
+                  fullWidth
+                  searchable
+                  value={proxyDialerProxy}
+                  onChange={setProxyDialerProxy}
+                  options={dialerProxyOptions}
+                />
+                <div className="inline-hint">{t("proxies.dialerProxyHint")}</div>
               </div>
 
-              {proxyTls && proxyProto === "http" && (
-                <div className="field">
-                  <label>{t("proxies.tlsSniLabel")}</label>
-                  <input
-                    className="input mono"
-                    type="text"
-                    placeholder={proxyHost.trim() || "proxy.example.com"}
-                    value={proxyTlsSni}
-                    onChange={(e) => {
-                      clearMaskedCredentialsOnIdentityChange();
-                      setProxyTlsSni(e.target.value);
-                    }}
-                  />
-                  <div className="inline-hint">{t("proxies.tlsSniHint")}</div>
-                </div>
-              )}
-
-              {proxyTls && proxyProto === "socks5" && (
-                <div className="inline-hint">{t("proxies.socksTlsHint")}</div>
-              )}
-
-              {proxyProto === "http" && (
-                <div className="field">
-                  <label>{t("proxies.probeTargetLabel")}</label>
-                  <input
-                    className="input mono"
-                    type="text"
-                    placeholder="cp.cloudflare.com:443"
-                    value={proxyProbeTarget}
-                    onChange={(e) => setProxyProbeTarget(e.target.value)}
-                  />
-                  <div className="inline-hint">{t("proxies.probeTargetHint")}</div>
-                </div>
-              )}
-
-              {!proxyTls &&
-                proxyHost.trim() !== "" &&
-                !isLoopbackHost(proxyHost) &&
-                (proxyUser.trim() !== "" || proxyPass !== "") && (
-                  <div className="inline-hint warn">{t("proxies.plaintextAuthWarn")}</div>
-                )}
-
-              {isLoopbackHost(proxyHost) && (
-                <div className="inline-hint warn">{t("proxies.loopbackWarn")}</div>
+              {(proxyMode === "import" || proxyDialerProxy.trim() !== "") && (
+                <div className="inline-hint">{t("proxies.requiresCoreTestHint")}</div>
               )}
 
               {probeResult && (
@@ -885,7 +1254,15 @@ export function ProxiesPage({
               )}
 
               <div className="form-footer">
-                <Button onClick={() => void handleTestProxy()}>
+                <Button
+                  disabled={proxyMode === "import" || proxyDialerProxy.trim() !== ""}
+                  title={
+                    proxyMode === "import" || proxyDialerProxy.trim() !== ""
+                      ? t("proxies.requiresCoreTestHint")
+                      : undefined
+                  }
+                  onClick={() => void handleTestProxy()}
+                >
                   {t("proxies.testBtn")}
                 </Button>
                 <Button type="submit" variant="primary">
@@ -949,11 +1326,15 @@ export function ProxiesPage({
                   adminLocked && isRuleBound
                     ? t("proxies.boundToRuleAdminTip")
                     : undefined;
-                const iconTone = hasTestError
-                  ? "danger"
-                  : effectiveLatency != null || mihomoRunning
-                    ? "accent"
-                    : "neutral";
+                const brokenReason = brokenCustomProxyReasons.get(p.id.toLowerCase()) ?? null;
+                const requiresCore =
+                  p.protocol === "mihomo_node" || Boolean(p.dialer_proxy?.trim());
+                const iconTone =
+                  brokenReason || hasTestError
+                    ? "danger"
+                    : effectiveLatency != null || mihomoRunning
+                      ? "accent"
+                      : "neutral";
                 return (
                   <SettingRow
                     key={p.id}
@@ -962,12 +1343,29 @@ export function ProxiesPage({
                     title={
                       <>
                         <span>{p.name}</span>
-                        <Badge tone="info">{p.protocol.toUpperCase()}</Badge>
-                        {p.tls && <Badge tone="info">{t("proxies.tlsBadge")}</Badge>}
+                        <Badge tone="info">{formatProxyProtocolLabel(p)}</Badge>
+                        {p.mihomo_node_summary && (
+                          <Badge tone="neutral">{p.mihomo_node_summary}</Badge>
+                        )}
+                        {p.tls && !p.mihomo_node_summary && (
+                          <Badge tone="info">{t("proxies.tlsBadge")}</Badge>
+                        )}
                         {p.protocol === "socks5" && (
                           <Badge tone="neutral">
                             {p.udp_enabled ? t("proxies.udpOn") : t("proxies.tcpOnly")}
                           </Badge>
+                        )}
+                        {p.dialer_proxy && p.dialer_proxy.trim() !== "" && (
+                          <Badge tone="neutral">
+                            {t("proxies.relayBadge", {
+                              target: resolveDialerProxyLabel(p.dialer_proxy),
+                            })}
+                          </Badge>
+                        )}
+                        {brokenReason && (
+                          <span title={brokenReason}>
+                            <Badge tone="danger">{t("proxies.brokenBadge")}</Badge>
+                          </span>
                         )}
                         {isRuleBound && (
                           <Badge tone="warn">{t("proxies.boundToRuleBadge")}</Badge>
@@ -1007,8 +1405,16 @@ export function ProxiesPage({
                         <button
                           type="button"
                           className="rule-icon-btn"
-                          disabled={serviceOffline || isTestingRow}
-                          title={t("proxies.rowTestTitle")}
+                          disabled={
+                            serviceOffline ||
+                            isTestingRow ||
+                            (requiresCore && !mihomoRunning)
+                          }
+                          title={
+                            requiresCore && !mihomoRunning
+                              ? t("proxies.requiresCoreStoppedErr")
+                              : t("proxies.rowTestTitle")
+                          }
                           aria-label={t("proxies.rowTestTitle")}
                           onClick={() => void handleTestRowProxy(p)}
                         >

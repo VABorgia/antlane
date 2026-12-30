@@ -38,6 +38,7 @@ import {
   PASSWORD_MASK,
   crossProfileNodeMihomoName,
   customProxyMihomoName,
+  formatProxyProtocolLabel,
   isCrossProfileMihomoName,
   parseCrossProfileNodeMihomoName,
   parseCustomProxyMihomoName,
@@ -652,7 +653,7 @@ export function RulesPage({
       ...proxies.map((p) => ({
         value: customProxyMihomoName(p.id),
         group: t("rules.customProxyOptGroup"),
-        label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+        label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
       })),
       ...groups.map((g) => ({
         value: g.name,
@@ -1017,7 +1018,7 @@ export function RulesPage({
       ...proxies.map((p) => ({
         value: customProxyMihomoName(p.id),
         group: t("rules.customProxyOptGroup"),
-        label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+        label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
       })),
       ...groups.map((g) => ({
         value: g.name,
@@ -2907,7 +2908,7 @@ export function RulesPage({
             ...proxies.map((p) => ({
               value: customProxyMihomoName(p.id),
               group: t("rules.customProxyOptGroup"),
-              label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+              label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
             })),
             ...groups.map((g) => ({
               value: g.name,
@@ -3929,7 +3930,7 @@ export function RulesPage({
                         ...proxies.map((p) => ({
                           value: customProxyMihomoName(p.id),
                           group: t("rules.customProxyOptGroup"),
-                          label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+                          label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
                         })),
                         ...groups.map((g) => ({
                           value: g.name,
@@ -4577,7 +4578,7 @@ export function RulesPage({
                         ...proxies.map((p) => ({
                           value: customProxyMihomoName(p.id),
                           group: t("rules.customProxyOptGroup"),
-                          label: `${p.name} (${p.protocol.toUpperCase()} ${p.host}:${p.port})`,
+                          label: `${p.name} (${formatProxyProtocolLabel(p)} ${p.host}:${p.port})`,
                         })),
                         ...groups.map((g) => ({
                           value: g.name,

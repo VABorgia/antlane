@@ -654,6 +654,26 @@ pub struct RuleDirectBlockInfo {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenCustomProxyInfo {
+    pub id: Uuid,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedCustomProxyPreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_name: Option<String>,
+    pub mihomo_type: String,
+    pub host: String,
+    pub port: u16,
+    pub udp_enabled: bool,
+    pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub normalized_yaml: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MihomoStatus {
     pub enabled: bool,
@@ -704,6 +724,8 @@ pub struct MihomoStatus {
     pub last_error: Option<String>,
     #[serde(default)]
     pub stale_rule_bindings: Vec<Uuid>,
+    #[serde(default)]
+    pub broken_custom_proxies: Vec<BrokenCustomProxyInfo>,
     #[serde(default)]
     pub direct_blocked_rules: Vec<RuleDirectBlockInfo>,
     #[serde(default)]
@@ -928,6 +950,12 @@ pub struct UserProxyInfo {
     pub tls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_node_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer_proxy: Option<String>,
     #[serde(default)]
     pub privileged_bound: bool,
 }
@@ -963,6 +991,8 @@ pub struct UserMihomoStatus {
     #[serde(default)]
     pub internal_dns_ready: bool,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub broken_custom_proxies: Vec<BrokenCustomProxyInfo>,
     #[serde(default)]
     pub telemetry: MihomoTelemetry,
     pub mode: MihomoMode,
@@ -1155,6 +1185,14 @@ impl EngineStatus {
                     probe_target: p.probe_target,
                     tls: p.tls,
                     tls_server_name: p.tls_server_name,
+                    mihomo_type: p.mihomo_type,
+                    mihomo_node_yaml: if p.protocol == ProxyProtocol::MihomoNode {
+                        Some(PASSWORD_MASK.to_string())
+                    } else {
+                        None
+                    },
+                    mihomo_node_summary: p.mihomo_node_summary,
+                    dialer_proxy: p.dialer_proxy,
                 }
             })
             .collect();
@@ -1277,6 +1315,7 @@ impl EngineStatus {
                 internal_dns_port: None,
                 internal_dns_ready: mihomo.internal_dns_ready,
                 nrpt_synced_policies: Vec::new(),
+                broken_custom_proxies: mihomo.broken_custom_proxies,
                 controller_port: None,
                 mixed_port: mihomo.mixed_port,
                 mixed_listen_addr: mihomo.mixed_listen_addr,
@@ -1728,9 +1767,12 @@ pub enum IpcRequest {
     SetEngineEnabled { enabled: bool },
     SaveProxy { proxy: ProxyServerConfig },
     SaveProxyV2 { proxy: ProxyServerConfig },
+    SaveProxyV3 { proxy: ProxyServerConfig },
     DeleteProxy { proxy_id: Uuid },
+    ParseCustomProxyNode { input: String },
     TestProxy { proxy: ProxyServerConfig },
     TestProxyV2 { proxy: ProxyServerConfig },
+    TestProxyV3 { proxy: ProxyServerConfig },
     SaveRule {
         rule: AppRule,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2035,6 +2077,7 @@ impl IpcRequest {
             // Subscriptions & Profiles
             | Self::ListMihomoProfiles
             | Self::ListProfileBindableNodes
+            | Self::ParseCustomProxyNode { .. }
             | Self::AddRemoteMihomoProfile { .. }
             | Self::UpdateMihomoProfileMeta { .. }
             | Self::RefreshMihomoProfile { .. }
@@ -2073,9 +2116,11 @@ impl IpcRequest {
             // Custom standalone proxies (engine additionally guards rule-bound updates/deletes)
             | Self::SaveProxy { .. }
             | Self::SaveProxyV2 { .. }
+            | Self::SaveProxyV3 { .. }
             | Self::DeleteProxy { .. }
             | Self::TestProxy { .. }
             | Self::TestProxyV2 { .. }
+            | Self::TestProxyV3 { .. }
             // Non-privileged mihomo settings patch (atomically merged inside lifecycle_lock)
             | Self::SaveUserMihomoConfig { .. }
             // Scoped read-only telemetry (engine restricts events to Mixed Port and redacts AppRule details in traffic stats)
@@ -2146,6 +2191,7 @@ pub enum IpcResponse {
     Status { data: Box<EngineStatus> },
     UserStatus { data: Box<UserEngineStatus> },
     Events { items: Vec<ConnectionEvent> },
+    ParsedCustomProxyNode(ParsedCustomProxyPreview),
     ProxyTested { result: ProxyHealthStatus },
     RunningProcesses { items: Vec<RunningProcessInfo> },
     ProcessLineageSnapshot { snapshot: ProcessLineageSnapshot },
@@ -2314,6 +2360,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let dummy_rule = AppRule {
             id: dummy_id,

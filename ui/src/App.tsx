@@ -1293,7 +1293,7 @@ export default function App() {
   }, [page, Boolean(status), serviceOffline]);
 
   useEffect(() => {
-    if (serviceOffline || !status || page !== "rules") {
+    if (serviceOffline || !status || (page !== "rules" && page !== "proxies")) {
       return;
     }
     if (profileBindableNodesLoadedKeyRef.current === profileBindableNodesKey) {
@@ -1486,7 +1486,7 @@ export default function App() {
           (p) => p.id === status.config.default_proxy_id,
         ) ?? status.config.proxies[0];
       if (targetProxy) {
-        exitIpTriggerKey = `proxy:${targetProxy.id}:${targetProxy.protocol}:${targetProxy.host}:${targetProxy.port}:${targetProxy.username ?? ""}:${targetProxy.tls}:${targetProxy.tls_server_name ?? ""}`;
+        exitIpTriggerKey = `proxy:${targetProxy.id}:${targetProxy.protocol}:${targetProxy.mihomo_type ?? ""}:${targetProxy.host}:${targetProxy.port}:${targetProxy.username ?? ""}:${targetProxy.tls}:${targetProxy.tls_server_name ?? ""}:${targetProxy.dialer_proxy ?? ""}:${targetProxy.mihomo_node_summary ?? ""}`;
       }
     }
   }
@@ -4104,6 +4104,8 @@ export default function App() {
               onGoProfiles={() => setPage("profiles")}
               onScrollTop={scrollWorkspaceTop}
               onError={setErrorMsg}
+              mihomoProfiles={mihomoProfiles}
+              profileBindableNodes={profileBindableNodes}
             />
           )}
 

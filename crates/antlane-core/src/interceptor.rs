@@ -4272,57 +4272,116 @@ impl SharedInterceptorState {
     ) -> Option<u64> {
         let target = mihomo_target.map(str::trim).filter(|s| !s.is_empty())?;
         let custom_id = parse_custom_proxy_mihomo_name(target)?;
-        let proxy = cfg.find_proxy(custom_id)?;
-
         let mut hasher = Sha256::new();
-        let proto_byte = match proxy.protocol {
-            ProxyProtocol::Socks5 => 1u8,
-            ProxyProtocol::Http => 2u8,
-        };
-        hasher.update([proto_byte]);
+        let mut visited = std::collections::HashSet::new();
+        let mut current_id = Some(custom_id);
+        let mut depth = 0usize;
+        const MAX_DIALER_DEPTH: usize = 8;
 
-        let host_norm = proxy.host.trim().to_ascii_lowercase();
-        hasher.update((host_norm.len() as u64).to_le_bytes());
-        hasher.update(host_norm.as_bytes());
+        while let Some(cid) = current_id {
+            if depth > MAX_DIALER_DEPTH || !visited.insert(cid) {
+                hasher.update([0xFFu8]);
+                break;
+            }
+            let Some(proxy) = cfg.find_proxy(cid) else {
+                if depth == 0 {
+                    return None;
+                }
+                hasher.update([0xFEu8]);
+                hasher.update(cid.as_bytes());
+                break;
+            };
+            hasher.update([0x01u8]);
+            hasher.update(proxy.id.as_bytes());
+            let proto_byte = match proxy.protocol {
+                ProxyProtocol::Socks5 => 1u8,
+                ProxyProtocol::Http => 2u8,
+                ProxyProtocol::MihomoNode => 3u8,
+            };
+            hasher.update([proto_byte]);
 
-        hasher.update(proxy.port.to_le_bytes());
-        hasher.update([u8::from(proxy.udp_enabled), u8::from(proxy.tls)]);
+            let host_norm = proxy.host.trim().to_ascii_lowercase();
+            hasher.update((host_norm.len() as u64).to_le_bytes());
+            hasher.update(host_norm.as_bytes());
 
-        let norm_sni = if proxy.tls && proxy.protocol == ProxyProtocol::Http {
-            proxy
-                .tls_server_name
+            hasher.update(proxy.port.to_le_bytes());
+            hasher.update([u8::from(proxy.udp_enabled), u8::from(proxy.tls)]);
+
+            let norm_sni = if proxy.tls && proxy.protocol == ProxyProtocol::Http {
+                proxy
+                    .tls_server_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+            } else {
+                None
+            };
+            match norm_sni.as_deref() {
+                Some(sni) => {
+                    hasher.update([1u8]);
+                    hasher.update((sni.len() as u64).to_le_bytes());
+                    hasher.update(sni.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+
+            match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                Some(user) => {
+                    hasher.update([1u8]);
+                    hasher.update((user.len() as u64).to_le_bytes());
+                    hasher.update(user.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+
+            match proxy.password.as_deref().filter(|p| !p.is_empty()) {
+                Some(pass) => {
+                    hasher.update([1u8]);
+                    hasher.update((pass.len() as u64).to_le_bytes());
+                    hasher.update(pass.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+
+            match proxy
+                .mihomo_type
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase)
-        } else {
-            None
-        };
-        match norm_sni.as_deref() {
-            Some(sni) => {
-                hasher.update([1u8]);
-                hasher.update((sni.len() as u64).to_le_bytes());
-                hasher.update(sni.as_bytes());
+            {
+                Some(mt) => {
+                    let lower = mt.to_ascii_lowercase();
+                    hasher.update([1u8]);
+                    hasher.update((lower.len() as u64).to_le_bytes());
+                    hasher.update(lower.as_bytes());
+                }
+                None => hasher.update([0u8]),
             }
-            None => hasher.update([0u8]),
-        }
 
-        match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-            Some(user) => {
-                hasher.update([1u8]);
-                hasher.update((user.len() as u64).to_le_bytes());
-                hasher.update(user.as_bytes());
+            match proxy.mihomo_node_yaml.as_deref().filter(|s| !s.is_empty()) {
+                Some(yaml) => {
+                    hasher.update([1u8]);
+                    hasher.update((yaml.len() as u64).to_le_bytes());
+                    hasher.update(yaml.as_bytes());
+                }
+                None => hasher.update([0u8]),
             }
-            None => hasher.update([0u8]),
-        }
 
-        match proxy.password.as_deref().filter(|p| !p.is_empty()) {
-            Some(pass) => {
-                hasher.update([1u8]);
-                hasher.update((pass.len() as u64).to_le_bytes());
-                hasher.update(pass.as_bytes());
+            // Preserve raw whitespace on dialer_proxy.
+            match proxy.dialer_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(dp) => {
+                    hasher.update([1u8]);
+                    hasher.update((dp.len() as u64).to_le_bytes());
+                    hasher.update(dp.as_bytes());
+                    current_id = parse_custom_proxy_mihomo_name(dp);
+                    depth += 1;
+                }
+                None => {
+                    hasher.update([0u8]);
+                    current_id = None;
+                }
             }
-            None => hasher.update([0u8]),
         }
 
         let digest = hasher.finalize();
@@ -14240,6 +14299,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             },
             ProxyServerConfig {
                 id: socks_tcp_only_id,
@@ -14253,6 +14316,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             },
             ProxyServerConfig {
                 id: socks_udp_id,
@@ -14266,6 +14333,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             },
         ];
 
@@ -14412,6 +14483,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let rule = AppRule {
             id: rule_id,
@@ -14569,6 +14644,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let custom_proxy = ProxyServerConfig {
             id: custom_id,
@@ -14582,6 +14661,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let rule = AppRule {
             id: rule_id,
@@ -14780,6 +14863,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let mut cfg = AppConfig::default();
         cfg.system_updater.enabled = true;
@@ -14992,6 +15079,10 @@ mod tests {
                     probe_target: None,
                     tls: false,
                     tls_server_name: None,
+                    mihomo_type: None,
+                    mihomo_node_yaml: None,
+                    mihomo_node_summary: None,
+                    dialer_proxy: None,
                 },
                 ProxyServerConfig {
                     id: p2_id,
@@ -15005,6 +15096,10 @@ mod tests {
                     probe_target: None,
                     tls: false,
                     tls_server_name: None,
+                    mihomo_type: None,
+                    mihomo_node_yaml: None,
+                    mihomo_node_summary: None,
+                    dialer_proxy: None,
                 },
             ],
             ..AppConfig::default()
@@ -15436,6 +15531,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         cfg.proxies.push(builtin.clone());
 
@@ -15634,6 +15733,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let state = SharedInterceptorState {
@@ -16584,6 +16687,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         let state = SharedInterceptorState {
@@ -16762,6 +16869,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let mut rule = AppRule {
             id: rule_id,
@@ -20499,6 +20610,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         *state.mihomo_quic_rules_port.write().unwrap() = Some(17895);
         state
@@ -20935,6 +21050,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         {
             let mut c = state.config.write().unwrap();
@@ -22523,6 +22642,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         *state.mihomo_proxy.write().unwrap() = Some(base_proxy);
         *state.mihomo_split_direct_port.write().unwrap() = Some(31050);
@@ -22770,6 +22893,10 @@ mod tests {
             tls: false,
             tls_server_name: None,
             probe_target: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         });
         state.health.write().unwrap().insert(
             BUILTIN_MIHOMO_PROXY_ID,
@@ -23119,6 +23246,10 @@ mod tests {
                 probe_target: None,
                 tls: false,
                 tls_server_name: None,
+                mihomo_type: None,
+                mihomo_node_yaml: None,
+                mihomo_node_summary: None,
+                dialer_proxy: None,
             })),
             mihomo_target_ports: RwLock::new(std::collections::HashMap::from([
                 ("US-Primary".to_string(), 30001),
@@ -25230,6 +25361,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let http_proxy = ProxyServerConfig {
             id: http_id,
@@ -25243,6 +25378,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let socks_no_udp = ProxyServerConfig {
             id: socks_no_udp_id,
@@ -25256,6 +25395,10 @@ mod tests {
             probe_target: None,
             tls: false,
             tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
         };
         let mut cfg = AppConfig::default();
         cfg.proxies = vec![http_proxy.clone(), socks_no_udp];
@@ -26389,5 +26532,66 @@ mod tests {
         assert_eq!(bypass_cache.reverse_index_len(), 0);
         assert_eq!(relay_cache.len(), 0);
         assert_eq!(relay_cache.reverse_index_len(), 0);
+    }
+
+    #[test]
+    fn p1_interceptor_fingerprint_and_udp_for_mihomo_node_and_dialer_chain() {
+        use antlane_common::custom_proxy_mihomo_name;
+        let relay_id = Uuid::new_v4();
+        let node_id = Uuid::new_v4();
+        let node_target = custom_proxy_mihomo_name(node_id);
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(ProxyServerConfig {
+            id: relay_id,
+            name: "Relay".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        });
+        cfg.proxies.push(ProxyServerConfig {
+            id: node_id,
+            name: "Vless".into(),
+            protocol: ProxyProtocol::MihomoNode,
+            host: "vless.example.com".into(),
+            port: 443,
+            username: None,
+            password: None,
+            udp_enabled: false,
+            probe_target: None,
+            tls: true,
+            tls_server_name: None,
+            mihomo_type: Some("vless".into()),
+            mihomo_node_yaml: Some("type: vless\nserver: vless.example.com\nport: 443\n".into()),
+            mihomo_node_summary: Some("TLS".into()),
+            dialer_proxy: Some(custom_proxy_mihomo_name(relay_id)),
+        });
+
+        assert!(custom_target_disallows_udp(Some(&node_target), &cfg));
+        cfg.proxies[1].udp_enabled = true;
+        assert!(!custom_target_disallows_udp(Some(&node_target), &cfg));
+
+        let fp1 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        // Changing upstream relay port changes downstream fingerprint transitively
+        cfg.proxies[0].port = 2080;
+        let fp2 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp1, fp2);
+
+        // Whitespace change on dialer_proxy changes fingerprint
+        cfg.proxies[1].dialer_proxy = Some("Relay".into());
+        let fp3 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        cfg.proxies[1].dialer_proxy = Some(" Relay ".into());
+        let fp4 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp3, fp4);
     }
 }
