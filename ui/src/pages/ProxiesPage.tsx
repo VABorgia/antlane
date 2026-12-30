@@ -1748,6 +1748,7 @@ export function ProxiesPage({
                     <label htmlFor="custom-group-name">{t("customGroups.nameLabel")}</label>
                     <input
                       id="custom-group-name"
+                      className="input"
                       type="text"
                       value={groupName}
                       onChange={(e) => setGroupName(e.target.value)}
@@ -1758,7 +1759,6 @@ export function ProxiesPage({
                   <div className="field">
                     <label>{t("customGroups.typeLabel")}</label>
                     <SegmentedControl<CustomProxyGroupType>
-                      size="sm"
                       value={groupType}
                       onChange={setGroupType}
                       options={[
@@ -1773,12 +1773,12 @@ export function ProxiesPage({
                   <label>{t("customGroups.membersLabel")}</label>
                   <div className="custom-group-member-picker">
                     <CustomSelect<string>
+                      fullWidth
                       value={pendingMember}
                       options={groupMemberOptions}
                       onChange={setPendingMember}
                     />
                     <Button
-                      size="sm"
                       disabled={!pendingMember}
                       onClick={() => {
                         if (!pendingMember || groupMembers.includes(pendingMember)) return;
@@ -1848,13 +1848,14 @@ export function ProxiesPage({
                       </label>
                       <input
                         id="custom-group-interval"
+                        className="input mono"
                         type="number"
                         min={60}
                         max={3600}
                         value={groupInterval}
                         onChange={(e) => setGroupInterval(e.target.value)}
                       />
-                      <span className="field-hint">{t("customGroups.intervalDesc")}</span>
+                      <span className="inline-hint">{t("customGroups.intervalDesc")}</span>
                     </div>
                     {groupType === "url_test" && (
                       <div className="field">
@@ -1863,13 +1864,14 @@ export function ProxiesPage({
                         </label>
                         <input
                           id="custom-group-tolerance"
+                          className="input mono"
                           type="number"
                           min={0}
                           max={1000}
                           value={groupTolerance}
                           onChange={(e) => setGroupTolerance(e.target.value)}
                         />
-                        <span className="field-hint">{t("customGroups.toleranceDesc")}</span>
+                        <span className="inline-hint">{t("customGroups.toleranceDesc")}</span>
                       </div>
                     )}
                   </div>
