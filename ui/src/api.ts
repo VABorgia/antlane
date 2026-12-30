@@ -13,6 +13,7 @@ import type {
   ConfigPresetInput,
   ConnectionEvent,
   CustomListenerConfig,
+  CustomProxyGroupConfig,
   DefaultAppPolicy,
   DirectBypassConfig,
   EngineStatus,
@@ -144,6 +145,10 @@ export const api = {
   parseCustomProxyNode: (input: string) =>
     invoke<ParsedCustomProxyPreview>("parse_custom_proxy_node", { input }),
   deleteProxy: (proxyId: string) => invoke<void>("delete_proxy", { proxyId }),
+  saveCustomProxyGroup: (group: CustomProxyGroupConfig) =>
+    invoke<void>("save_custom_proxy_group", { group }),
+  deleteCustomProxyGroup: (groupId: string) =>
+    invoke<void>("delete_custom_proxy_group", { groupId }),
   testProxy: (proxy: ProxyServerConfig) =>
     invoke<ProxyHealthStatus>("test_proxy", { proxy }),
   saveRule: (rule: AppRule, token?: PresetConcurrencyToken) =>

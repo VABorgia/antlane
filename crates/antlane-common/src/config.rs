@@ -2849,6 +2849,29 @@ pub struct AutomationRuntimeSummary {
     pub network_context_revision: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomProxyGroupType {
+    #[default]
+    Select,
+    Fallback,
+    UrlTest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProxyGroupConfig {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub group_type: CustomProxyGroupType,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_ms: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_true")]
@@ -2859,6 +2882,8 @@ pub struct AppConfig {
     pub default_app_policy: DefaultAppPolicy,
     #[serde(default)]
     pub proxies: Vec<ProxyServerConfig>,
+    #[serde(default)]
+    pub custom_proxy_groups: Vec<CustomProxyGroupConfig>,
     #[serde(default)]
     pub rules: Vec<AppRule>,
     #[serde(default = "default_true")]
@@ -2882,6 +2907,7 @@ impl Default for AppConfig {
             default_proxy_id: None,
             default_app_policy: DefaultAppPolicy::default(),
             proxies: Vec::new(),
+            custom_proxy_groups: Vec::new(),
             rules: Vec::new(),
             block_ipv6_on_proxy: true,
             scan_app_dir_for_kill_switch: true,
@@ -2913,6 +2939,14 @@ impl AppConfig {
 
     pub fn find_proxy(&self, id: Uuid) -> Option<&ProxyServerConfig> {
         self.proxies.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_custom_proxy_group(&self, id: Uuid) -> Option<&CustomProxyGroupConfig> {
+        self.custom_proxy_groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn find_custom_proxy_group_by_name(&self, name: &str) -> Option<&CustomProxyGroupConfig> {
+        self.custom_proxy_groups.iter().find(|g| g.name == name)
     }
 }
 

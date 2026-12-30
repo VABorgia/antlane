@@ -4273,113 +4273,169 @@ impl SharedInterceptorState {
         let target = mihomo_target.map(str::trim).filter(|s| !s.is_empty())?;
         let custom_id = parse_custom_proxy_mihomo_name(target)?;
         let mut hasher = Sha256::new();
-        let mut visited = std::collections::HashSet::new();
-        let mut current_id = Some(custom_id);
-        let mut depth = 0usize;
+        let mut visited_proxies = std::collections::HashSet::new();
+        let mut visited_groups = std::collections::HashSet::new();
         const MAX_DIALER_DEPTH: usize = 8;
 
-        while let Some(cid) = current_id {
-            if depth > MAX_DIALER_DEPTH || !visited.insert(cid) {
-                hasher.update([0xFFu8]);
-                break;
-            }
-            let Some(proxy) = cfg.find_proxy(cid) else {
-                if depth == 0 {
-                    return None;
+        enum Work {
+            Proxy(Uuid, usize),
+            Group(Uuid, usize),
+        }
+
+        let mut stack = vec![Work::Proxy(custom_id, 0)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Work::Proxy(cid, depth) => {
+                    if depth > MAX_DIALER_DEPTH || !visited_proxies.insert(cid) {
+                        hasher.update([0xFFu8]);
+                        continue;
+                    }
+                    let Some(proxy) = cfg.find_proxy(cid) else {
+                        if depth == 0 {
+                            return None;
+                        }
+                        hasher.update([0xFEu8]);
+                        hasher.update(cid.as_bytes());
+                        continue;
+                    };
+                    hasher.update([0x01u8]);
+                    hasher.update(proxy.id.as_bytes());
+                    let proto_byte = match proxy.protocol {
+                        ProxyProtocol::Socks5 => 1u8,
+                        ProxyProtocol::Http => 2u8,
+                        ProxyProtocol::MihomoNode => 3u8,
+                    };
+                    hasher.update([proto_byte]);
+
+                    let host_norm = proxy.host.trim().to_ascii_lowercase();
+                    hasher.update((host_norm.len() as u64).to_le_bytes());
+                    hasher.update(host_norm.as_bytes());
+
+                    hasher.update(proxy.port.to_le_bytes());
+                    hasher.update([u8::from(proxy.udp_enabled), u8::from(proxy.tls)]);
+
+                    let norm_sni = if proxy.tls && proxy.protocol == ProxyProtocol::Http {
+                        proxy
+                            .tls_server_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_ascii_lowercase)
+                    } else {
+                        None
+                    };
+                    match norm_sni.as_deref() {
+                        Some(sni) => {
+                            hasher.update([1u8]);
+                            hasher.update((sni.len() as u64).to_le_bytes());
+                            hasher.update(sni.as_bytes());
+                        }
+                        None => hasher.update([0u8]),
+                    }
+
+                    match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                        Some(user) => {
+                            hasher.update([1u8]);
+                            hasher.update((user.len() as u64).to_le_bytes());
+                            hasher.update(user.as_bytes());
+                        }
+                        None => hasher.update([0u8]),
+                    }
+
+                    match proxy.password.as_deref().filter(|p| !p.is_empty()) {
+                        Some(pass) => {
+                            hasher.update([1u8]);
+                            hasher.update((pass.len() as u64).to_le_bytes());
+                            hasher.update(pass.as_bytes());
+                        }
+                        None => hasher.update([0u8]),
+                    }
+
+                    match proxy
+                        .mihomo_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(mt) => {
+                            let lower = mt.to_ascii_lowercase();
+                            hasher.update([1u8]);
+                            hasher.update((lower.len() as u64).to_le_bytes());
+                            hasher.update(lower.as_bytes());
+                        }
+                        None => hasher.update([0u8]),
+                    }
+
+                    match proxy.mihomo_node_yaml.as_deref().filter(|s| !s.is_empty()) {
+                        Some(yaml) => {
+                            hasher.update([1u8]);
+                            hasher.update((yaml.len() as u64).to_le_bytes());
+                            hasher.update(yaml.as_bytes());
+                        }
+                        None => hasher.update([0u8]),
+                    }
+
+                    // Preserve raw whitespace on dialer_proxy.
+                    match proxy.dialer_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(dp) => {
+                            hasher.update([1u8]);
+                            hasher.update((dp.len() as u64).to_le_bytes());
+                            hasher.update(dp.as_bytes());
+                            if let Some(next_cid) = parse_custom_proxy_mihomo_name(dp) {
+                                stack.push(Work::Proxy(next_cid, depth + 1));
+                            } else if let Some(group) = cfg.find_custom_proxy_group_by_name(dp) {
+                                stack.push(Work::Group(group.id, depth + 1));
+                            }
+                        }
+                        None => {
+                            hasher.update([0u8]);
+                        }
+                    }
                 }
-                hasher.update([0xFEu8]);
-                hasher.update(cid.as_bytes());
-                break;
-            };
-            hasher.update([0x01u8]);
-            hasher.update(proxy.id.as_bytes());
-            let proto_byte = match proxy.protocol {
-                ProxyProtocol::Socks5 => 1u8,
-                ProxyProtocol::Http => 2u8,
-                ProxyProtocol::MihomoNode => 3u8,
-            };
-            hasher.update([proto_byte]);
-
-            let host_norm = proxy.host.trim().to_ascii_lowercase();
-            hasher.update((host_norm.len() as u64).to_le_bytes());
-            hasher.update(host_norm.as_bytes());
-
-            hasher.update(proxy.port.to_le_bytes());
-            hasher.update([u8::from(proxy.udp_enabled), u8::from(proxy.tls)]);
-
-            let norm_sni = if proxy.tls && proxy.protocol == ProxyProtocol::Http {
-                proxy
-                    .tls_server_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase)
-            } else {
-                None
-            };
-            match norm_sni.as_deref() {
-                Some(sni) => {
-                    hasher.update([1u8]);
-                    hasher.update((sni.len() as u64).to_le_bytes());
-                    hasher.update(sni.as_bytes());
-                }
-                None => hasher.update([0u8]),
-            }
-
-            match proxy.username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-                Some(user) => {
-                    hasher.update([1u8]);
-                    hasher.update((user.len() as u64).to_le_bytes());
-                    hasher.update(user.as_bytes());
-                }
-                None => hasher.update([0u8]),
-            }
-
-            match proxy.password.as_deref().filter(|p| !p.is_empty()) {
-                Some(pass) => {
-                    hasher.update([1u8]);
-                    hasher.update((pass.len() as u64).to_le_bytes());
-                    hasher.update(pass.as_bytes());
-                }
-                None => hasher.update([0u8]),
-            }
-
-            match proxy
-                .mihomo_type
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(mt) => {
-                    let lower = mt.to_ascii_lowercase();
-                    hasher.update([1u8]);
-                    hasher.update((lower.len() as u64).to_le_bytes());
-                    hasher.update(lower.as_bytes());
-                }
-                None => hasher.update([0u8]),
-            }
-
-            match proxy.mihomo_node_yaml.as_deref().filter(|s| !s.is_empty()) {
-                Some(yaml) => {
-                    hasher.update([1u8]);
-                    hasher.update((yaml.len() as u64).to_le_bytes());
-                    hasher.update(yaml.as_bytes());
-                }
-                None => hasher.update([0u8]),
-            }
-
-            // Preserve raw whitespace on dialer_proxy.
-            match proxy.dialer_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(dp) => {
-                    hasher.update([1u8]);
-                    hasher.update((dp.len() as u64).to_le_bytes());
-                    hasher.update(dp.as_bytes());
-                    current_id = parse_custom_proxy_mihomo_name(dp);
-                    depth += 1;
-                }
-                None => {
-                    hasher.update([0u8]);
-                    current_id = None;
+                Work::Group(gid, depth) => {
+                    if depth > MAX_DIALER_DEPTH || !visited_groups.insert(gid) {
+                        hasher.update([0xFDu8]);
+                        continue;
+                    }
+                    let Some(group) = cfg.find_custom_proxy_group(gid) else {
+                        hasher.update([0xFCu8]);
+                        hasher.update(gid.as_bytes());
+                        continue;
+                    };
+                    hasher.update([0x02u8]);
+                    hasher.update(group.id.as_bytes());
+                    hasher.update((group.name.len() as u64).to_le_bytes());
+                    hasher.update(group.name.as_bytes());
+                    let ty_byte = match group.group_type {
+                        antlane_common::CustomProxyGroupType::Select => 1u8,
+                        antlane_common::CustomProxyGroupType::Fallback => 2u8,
+                        antlane_common::CustomProxyGroupType::UrlTest => 3u8,
+                    };
+                    hasher.update([ty_byte]);
+                    match group.interval_secs {
+                        Some(v) => {
+                            hasher.update([1u8]);
+                            hasher.update(v.to_le_bytes());
+                        }
+                        None => hasher.update([0u8]),
+                    }
+                    match group.tolerance_ms {
+                        Some(v) => {
+                            hasher.update([1u8]);
+                            hasher.update(v.to_le_bytes());
+                        }
+                        None => hasher.update([0u8]),
+                    }
+                    hasher.update((group.members.len() as u64).to_le_bytes());
+                    for member in group.members.iter().rev() {
+                        hasher.update((member.len() as u64).to_le_bytes());
+                        hasher.update(member.as_bytes());
+                        if let Some(mcid) = parse_custom_proxy_mihomo_name(member) {
+                            stack.push(Work::Proxy(mcid, depth + 1));
+                        } else if let Some(mgroup) = cfg.find_custom_proxy_group_by_name(member) {
+                            stack.push(Work::Group(mgroup.id, depth + 1));
+                        }
+                    }
                 }
             }
         }
@@ -26591,6 +26647,73 @@ mod tests {
         cfg.proxies[1].dialer_proxy = Some("Relay".into());
         let fp3 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
         cfg.proxies[1].dialer_proxy = Some(" Relay ".into());
+        let fp4 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp3, fp4);
+    }
+
+    #[test]
+    fn p2_interceptor_fingerprint_changes_on_custom_proxy_group_edits() {
+        use antlane_common::{custom_proxy_mihomo_name, CustomProxyGroupConfig, CustomProxyGroupType};
+        let relay_id = Uuid::new_v4();
+        let node_id = Uuid::new_v4();
+        let node_target = custom_proxy_mihomo_name(node_id);
+
+        let mut cfg = AppConfig::default();
+        cfg.proxies.push(ProxyServerConfig {
+            id: relay_id,
+            name: "HK-Relay".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        });
+        cfg.proxies.push(ProxyServerConfig {
+            id: node_id,
+            name: "US-Res".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.2".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: Some("RelayGroup".into()),
+        });
+        cfg.custom_proxy_groups.push(CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "RelayGroup".into(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(relay_id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        });
+
+        let fp1 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        cfg.custom_proxy_groups[0].interval_secs = Some(120);
+        let fp2 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp1, fp2);
+
+        cfg.custom_proxy_groups[0].group_type = CustomProxyGroupType::UrlTest;
+        cfg.custom_proxy_groups[0].tolerance_ms = Some(80);
+        let fp3 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
+        assert_ne!(fp2, fp3);
+
+        // Transitive change on antlane-custom-* member updates fingerprint
+        cfg.proxies[0].port = 2080;
         let fp4 = SharedInterceptorState::custom_proxy_fingerprint_for_target(Some(&node_target), &cfg).unwrap();
         assert_ne!(fp3, fp4);
     }

@@ -620,6 +620,13 @@ async fn save_proxy(proxy: ProxyServerConfig) -> Result<(), String> {
     }
 }
 
+fn is_unknown_custom_proxy_group_variant_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unknown variant")
+        && (lower.contains("save_custom_proxy_group")
+            || lower.contains("delete_custom_proxy_group"))
+}
+
 #[tauri::command]
 async fn delete_proxy(proxy_id: Uuid) -> Result<(), String> {
     match ipc_client::request(IpcRequest::DeleteProxy { proxy_id })
@@ -628,6 +635,44 @@ async fn delete_proxy(proxy_id: Uuid) -> Result<(), String> {
     {
         IpcResponse::Ok => Ok(()),
         IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_custom_proxy_group(
+    group: antlane_common::CustomProxyGroupConfig,
+) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::SaveCustomProxyGroup { group })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => {
+            if is_unknown_custom_proxy_group_variant_error(&message) {
+                Err("当前后台服务版本过旧，不支持自定义代理组，请更新并重启 Antlane 服务后重试".into())
+            } else {
+                Err(message)
+            }
+        }
+        _ => Err("Unexpected IPC response".into()),
+    }
+}
+
+#[tauri::command]
+async fn delete_custom_proxy_group(group_id: Uuid) -> Result<(), String> {
+    match ipc_client::request(IpcRequest::DeleteCustomProxyGroup { group_id })
+        .await
+        .map_err(map_err)?
+    {
+        IpcResponse::Ok => Ok(()),
+        IpcResponse::Error { message } => {
+            if is_unknown_custom_proxy_group_variant_error(&message) {
+                Err("当前后台服务版本过旧，不支持自定义代理组，请更新并重启 Antlane 服务后重试".into())
+            } else {
+                Err(message)
+            }
+        }
         _ => Err("Unexpected IPC response".into()),
     }
 }
@@ -2864,6 +2909,8 @@ pub fn run() {
             save_proxy,
             parse_custom_proxy_node,
             delete_proxy,
+            save_custom_proxy_group,
+            delete_custom_proxy_group,
             test_proxy,
             save_rule,
             delete_rule,

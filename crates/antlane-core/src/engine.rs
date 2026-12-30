@@ -53,7 +53,8 @@ use antlane_common::{
     parse_cross_profile_node_mihomo_name, parse_custom_proxy_mihomo_name, AiServiceProbeResult,
     AppConfig, AppRule, AutomationConfig, AutomationRuntimeSummary, BackupEnvelopeInfo,
     BackupImportResult, BackupPreview, BackupUiPrefs, BackupWarning, ConfigPreset,
-    ConfigPresetInput, ConnectionEvent, CustomListenerConfig, DefaultAppPolicy,
+    ConfigPresetInput, ConnectionEvent, CustomListenerConfig, CustomProxyGroupConfig,
+    CustomProxyGroupType, DefaultAppPolicy,
     DiagnosticsSnapshot, DirectBypassConfig, DnsProxyScope, EngineStatus, ExitGuardAction,
     ExitIpInfo, GeoAssetInfo, GroupSelectionsState, InboundListenScope, InboundListenerProtocol,
     LanGuardReason, LiveLaneOutboundKind, MatchMode, MihomoConfig, MihomoCoreChannel,
@@ -66,7 +67,8 @@ use antlane_common::{
     RedactedCustomListenerInfo, RoutingTemplate, RoutingTemplateDetail, RuleAction,
     RuleDeleteResult, RuleDirectBlockInfo, RuleExitGuardPhase, RuleExitGuardStatus, RuleSaveResult,
     RunSessionPolicy, RunningProcessInfo, SplitLaneTarget, SubscriptionRoutingSummary,
-    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserEngineStatus,
+    SystemUpdaterProxyConfig, TrafficBucketWindow, TrafficStatsSnapshot, UserCustomProxyGroupInfo,
+    UserEngineStatus,
     UserMihomoConfigPatch, UserMihomoStatus, UserProxyInfo, WfpFilterRecord, WslProxyConfig,
     BUILTIN_MIHOMO_PROXY_ID, CUSTOM_LISTENER_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
     DEFAULT_POLICY_RULE_ID, DEFAULT_PRESET_ID, KS_AUTO_GROUP_PREFIX, MAX_PRESETS,
@@ -1248,6 +1250,7 @@ fn startup_reconcile_config_and_presets(
 
 fn initialize_mihomo_startup_policies(mihomo: &MihomoManager, config: &AppConfig) {
     mihomo.set_initial_custom_proxies(config.proxies.clone());
+    mihomo.set_initial_custom_proxy_groups(config.custom_proxy_groups.clone());
     mihomo.set_initial_rule_policies_with_split_direct(
         extract_mihomo_rule_bindings_with_default(&config.rules, &config.default_app_policy),
         extract_mihomo_kill_switch_rules(&config.rules),
@@ -3335,6 +3338,10 @@ impl AntlaneEngine {
             })
             .map(|l| l.id)
             .collect();
+        let privileged_custom_proxy_group_ids: Vec<Uuid> = self
+            .collect_effective_privileged_custom_proxy_group_ids(&cfg)
+            .into_iter()
+            .collect();
         let redacted_cfg = redact_config_passwords(cfg);
         let health = self.state.health.read().unwrap().clone();
         let wfp_filters = self.wfp_filters.read().unwrap().clone();
@@ -3424,6 +3431,7 @@ impl AntlaneEngine {
             total_proxied: Some(total_proxied),
             total_blocked: Some(total_blocked),
             privileged_proxy_ids,
+            privileged_custom_proxy_group_ids,
             custom_listener_auth_ids,
             user_scoped: false,
             detected_default_gateways,
@@ -3501,6 +3509,8 @@ impl AntlaneEngine {
         };
 
         let privileged_ids = self.collect_effective_privileged_proxy_ids(&cfg_snapshot);
+        let privileged_group_ids =
+            self.collect_effective_privileged_custom_proxy_group_ids(&cfg_snapshot);
         let engine_enabled = cfg_snapshot.engine_enabled;
         let block_ipv6_on_proxy = cfg_snapshot.block_ipv6_on_proxy;
         let system_updater_enabled = cfg_snapshot.system_updater.enabled;
@@ -3525,6 +3535,22 @@ impl AntlaneEngine {
             .map(CustomListenerConfig::to_redacted)
             .collect();
         let raw_proxies = cfg_snapshot.proxies;
+        let custom_proxy_groups: Vec<UserCustomProxyGroupInfo> = cfg_snapshot
+            .custom_proxy_groups
+            .into_iter()
+            .map(|g| {
+                let privileged_bound = privileged_group_ids.contains(&g.id);
+                UserCustomProxyGroupInfo {
+                    id: g.id,
+                    name: g.name,
+                    group_type: g.group_type,
+                    members: g.members,
+                    interval_secs: g.interval_secs,
+                    tolerance_ms: g.tolerance_ms,
+                    privileged_bound,
+                }
+            })
+            .collect();
 
         let proxies: Vec<UserProxyInfo> = raw_proxies
             .into_iter()
@@ -3599,6 +3625,7 @@ impl AntlaneEngine {
             total_blocked: self.state.counters.total_blocked.load(Ordering::Relaxed),
             default_proxy_id,
             proxies,
+            custom_proxy_groups,
             upstream_health,
             started_at_ms: self.started_at_ms,
             wsl_proxy_enabled,
@@ -3630,6 +3657,7 @@ impl AntlaneEngine {
                 internal_dns_ready: mihomo.internal_dns_ready,
                 last_error: mihomo.last_error,
                 broken_custom_proxies: mihomo.broken_custom_proxies,
+                custom_proxy_group_statuses: mihomo.custom_proxy_group_statuses,
                 telemetry: mihomo.telemetry,
                 mode: mihomo.config.mode,
                 mixed_port_enabled: mihomo.config.mixed_port_enabled,
@@ -5875,10 +5903,18 @@ impl AntlaneEngine {
                             ));
                         }
                         let mut preset_priv_ids = refs.all_ids.clone();
-                        expand_privileged_proxy_ids_via_dialer(&mut preset_priv_ids, &cfg.proxies);
-                        if preset_priv_ids.contains(&proxy.id) {
+                        expand_privileged_proxy_ids_via_dialer_and_groups(
+                            &mut preset_priv_ids,
+                            &cfg.proxies,
+                            &cfg.custom_proxy_groups,
+                        );
+                        if preset_priv_ids.contains(&proxy.id)
+                            || self
+                                .collect_effective_privileged_proxy_ids(&cfg)
+                                .contains(&proxy.id)
+                        {
                             return Err(anyhow!(
-                                "该独立代理正被管理员策略或预设规则经由前置中转（dialer-proxy）间接引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
+                                "该独立代理正被管理员策略或预设规则经由前置中转（dialer-proxy）或自定义代理组间接引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
                             ));
                         }
                     }
@@ -6082,10 +6118,18 @@ impl AntlaneEngine {
                         ));
                     }
                     let mut preset_priv_ids = refs.all_ids.clone();
-                    expand_privileged_proxy_ids_via_dialer(&mut preset_priv_ids, &cfg.proxies);
-                    if preset_priv_ids.contains(&proxy_id) {
+                    expand_privileged_proxy_ids_via_dialer_and_groups(
+                        &mut preset_priv_ids,
+                        &cfg.proxies,
+                        &cfg.custom_proxy_groups,
+                    );
+                    if preset_priv_ids.contains(&proxy_id)
+                        || self
+                            .collect_effective_privileged_proxy_ids(&cfg)
+                            .contains(&proxy_id)
+                    {
                         return Err(anyhow!(
-                            "该独立代理正被管理员策略或预设规则经由前置中转（dialer-proxy）间接引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
+                            "该独立代理正被管理员策略或预设规则经由前置中转（dialer-proxy）或自定义代理组间接引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
                         ));
                     }
                 }
@@ -6205,6 +6249,16 @@ impl AntlaneEngine {
                     dependent.name
                 ));
             }
+            if let Some(group) = cfg.custom_proxy_groups.iter().find(|g| {
+                g.members
+                    .iter()
+                    .any(|m| parse_custom_proxy_mihomo_name(m) == Some(proxy_id))
+            }) {
+                return Err(anyhow!(
+                    "无法删除该代理：自定义代理组「{}」正在引用它，请先从该代理组移除此成员",
+                    group.name
+                ));
+            }
             let prev = cfg.proxies.clone();
             let mut next = prev.clone();
             next.retain(|p| p.id != proxy_id);
@@ -6277,6 +6331,419 @@ impl AntlaneEngine {
             let rb_reloaded = self
                 .mihomo
                 .set_custom_proxies(prev_proxies, block_ipv6)
+                .await
+                .unwrap_or(false);
+            if reloaded || rb_reloaded {
+                self.sync_mihomo_runtime_to_state().await;
+            }
+            return Err(e);
+        }
+
+        self.state.clear_caches();
+        if reloaded {
+            self.sync_mihomo_runtime_to_state().await;
+        }
+        let _ = self.refresh_wsl_status().await;
+        Ok(())
+    }
+
+    fn custom_proxy_group_reference_reason(
+        cfg: &AppConfig,
+        presets_reg: &PresetRegistry,
+        mihomo_cfg: &MihomoConfig,
+        group_name: &str,
+        exclude_group_id: Option<Uuid>,
+    ) -> Option<String> {
+        let lower = group_name.trim().to_ascii_lowercase();
+        let matches_name = |opt: Option<&str>| -> bool {
+            opt.map(str::trim)
+                .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
+        };
+        if let DefaultAppPolicy::Proxy { ref mihomo_target, .. } = cfg.default_app_policy {
+            if matches_name(mihomo_target.as_deref()) {
+                return Some("默认应用策略正在引用它".to_string());
+            }
+        }
+        for r in &cfg.rules {
+            if matches_name(r.mihomo_target.as_deref()) {
+                return Some(format!("规则「{}」正在引用它", r.name));
+            }
+            for lane in &r.split_lanes {
+                if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                    if matches_name(Some(mihomo_target.as_str())) {
+                        return Some(format!("规则「{}」的分流通道正在引用它", r.name));
+                    }
+                }
+            }
+            if let Some(ref eg) = r.exit_guard {
+                if let ExitGuardAction::Failover { ref fallback_target, .. } = eg.action {
+                    if matches_name(Some(fallback_target.as_str())) {
+                        return Some(format!("规则「{}」的出口守护故障转移正在引用它", r.name));
+                    }
+                }
+            }
+        }
+        for preset in &presets_reg.presets {
+            if let DefaultAppPolicy::Proxy { ref mihomo_target, .. } = preset.default_app_policy {
+                if matches_name(mihomo_target.as_deref()) {
+                    return Some(format!("预设「{}」的默认应用策略正在引用它", preset.name));
+                }
+            }
+            for r in &preset.rules {
+                if matches_name(r.mihomo_target.as_deref()) {
+                    return Some(format!("预设「{}」中的规则「{}」正在引用它", preset.name, r.name));
+                }
+                for lane in &r.split_lanes {
+                    if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                        if matches_name(Some(mihomo_target.as_str())) {
+                            return Some(format!(
+                                "预设「{}」中的规则「{}」分流通道正在引用它",
+                                preset.name, r.name
+                            ));
+                        }
+                    }
+                }
+                if let Some(ref eg) = r.exit_guard {
+                    if let ExitGuardAction::Failover { ref fallback_target, .. } = eg.action {
+                        if matches_name(Some(fallback_target.as_str())) {
+                            return Some(format!(
+                                "预设「{}」中的规则「{}」出口守护故障转移正在引用它",
+                                preset.name, r.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for p in &cfg.proxies {
+            if matches_name(p.dialer_proxy.as_deref()) {
+                return Some(format!("独立代理「{}」的前置中转正在引用它", p.name));
+            }
+        }
+        for g in &cfg.custom_proxy_groups {
+            if exclude_group_id == Some(g.id) {
+                continue;
+            }
+            if g.members.iter().any(|m| matches_name(Some(m.as_str()))) {
+                return Some(format!("自定义代理组「{}」正在引用它", g.name));
+            }
+        }
+        for rule in &mihomo_cfg.custom_rules {
+            if let Some(target) = crate::mihomo::extract_custom_rule_target(rule) {
+                if matches_name(Some(target)) {
+                    return Some(format!("自定义分流规则「{rule}」正在引用它"));
+                }
+            }
+        }
+        if matches_name(cfg.system_updater.target_override.as_deref()) {
+            return Some("「系统应用更新通道」正在引用它".to_string());
+        }
+        if matches_name(cfg.wsl_proxy.target_override.as_deref()) {
+            return Some("「WSL 代理」正在引用它".to_string());
+        }
+        for l in &cfg.custom_listeners {
+            if l.enabled && matches_name(l.target_override.as_deref()) {
+                return Some(format!("自定义入站监听器「{}」正在引用它", l.name));
+            }
+        }
+        None
+    }
+
+    fn validate_custom_proxy_group_graph_no_cycles(
+        proxies: &[ProxyServerConfig],
+        groups: &[CustomProxyGroupConfig],
+    ) -> Result<()> {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum Node {
+            Proxy(Uuid),
+            Group(Uuid),
+        }
+        fn dfs(
+            node: Node,
+            proxies: &[ProxyServerConfig],
+            groups: &[CustomProxyGroupConfig],
+            visiting: &mut HashSet<Node>,
+            done: &mut HashSet<Node>,
+        ) -> Result<()> {
+            if done.contains(&node) {
+                return Ok(());
+            }
+            if !visiting.insert(node) {
+                let label = match node {
+                    Node::Proxy(id) => proxies
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| format!("独立代理「{}」", p.name))
+                        .unwrap_or_else(|| id.to_string()),
+                    Node::Group(id) => groups
+                        .iter()
+                        .find(|g| g.id == id)
+                        .map(|g| format!("自定义代理组「{}」", g.name))
+                        .unwrap_or_else(|| id.to_string()),
+                };
+                return Err(anyhow!("检测到代理组或前置中转循环依赖: {label}"));
+            }
+            match node {
+                Node::Proxy(pid) => {
+                    if let Some(dp) = proxies
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .and_then(|p| p.dialer_proxy.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        if let Some(next_pid) = parse_custom_proxy_mihomo_name(dp) {
+                            dfs(Node::Proxy(next_pid), proxies, groups, visiting, done)?;
+                        } else if let Some(next_g) = groups.iter().find(|g| g.name == dp) {
+                            dfs(Node::Group(next_g.id), proxies, groups, visiting, done)?;
+                        }
+                    }
+                }
+                Node::Group(gid) => {
+                    if let Some(g) = groups.iter().find(|g| g.id == gid) {
+                        for m in &g.members {
+                            if let Some(mpid) = parse_custom_proxy_mihomo_name(m) {
+                                dfs(Node::Proxy(mpid), proxies, groups, visiting, done)?;
+                            } else if let Some(ng) = groups.iter().find(|og| og.name == *m) {
+                                dfs(Node::Group(ng.id), proxies, groups, visiting, done)?;
+                            }
+                        }
+                    }
+                }
+            }
+            visiting.remove(&node);
+            done.insert(node);
+            Ok(())
+        }
+
+        let mut visiting = HashSet::new();
+        let mut done = HashSet::new();
+        for g in groups {
+            dfs(Node::Group(g.id), proxies, groups, &mut visiting, &mut done)?;
+        }
+        Ok(())
+    }
+
+    pub async fn save_custom_proxy_group_for_caller(
+        &self,
+        mut group: CustomProxyGroupConfig,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.ensure_config_writable()?;
+        let name_trimmed = group.name.trim().to_string();
+        if !crate::mihomo::is_valid_custom_proxy_group_name_syntax(&name_trimmed) {
+            return Err(anyhow!(
+                "自定义代理组名称不合法（不能为空、超过 120 字符、包含控制字符/逗号或使用保留名称/前缀）"
+            ));
+        }
+        group.name = name_trimmed;
+        if group.members.is_empty() || group.members.len() > 64 {
+            return Err(anyhow!("自定义代理组成员数量必须在 1 到 64 个之间"));
+        }
+        let mut seen_members = HashSet::new();
+        for m in &group.members {
+            if m.trim().is_empty() {
+                return Err(anyhow!("自定义代理组成员名称不能为空"));
+            }
+            if m.chars().any(|c| c.is_control()) {
+                return Err(anyhow!("自定义代理组成员名称包含非法控制字符"));
+            }
+            let max_len = if parse_cross_profile_node_mihomo_name(m).is_some() {
+                512
+            } else {
+                256
+            };
+            if m.chars().count() > max_len {
+                return Err(anyhow!("自定义代理组成员名称过长"));
+            }
+            let lower = m.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "direct" | "reject" | "reject-drop" | "pass" | "compatible" | "global"
+            ) {
+                return Err(anyhow!(
+                    "自定义代理组成员不能为内置保留出站: {}",
+                    m.trim()
+                ));
+            }
+            if m == &group.name {
+                return Err(anyhow!("自定义代理组不能包含自身作为成员"));
+            }
+            if !seen_members.insert(m.clone()) {
+                return Err(anyhow!("自定义代理组成员不能重复: {m}"));
+            }
+        }
+        match group.group_type {
+            CustomProxyGroupType::Select => {
+                group.interval_secs = None;
+                group.tolerance_ms = None;
+            }
+            CustomProxyGroupType::Fallback => {
+                if let Some(iv) = group.interval_secs {
+                    if !(60..=3600).contains(&iv) {
+                        return Err(anyhow!("探测间隔（interval_secs）必须在 60 到 3600 秒之间"));
+                    }
+                }
+                group.tolerance_ms = None;
+            }
+            CustomProxyGroupType::UrlTest => {
+                if let Some(iv) = group.interval_secs {
+                    if !(60..=3600).contains(&iv) {
+                        return Err(anyhow!("探测间隔（interval_secs）必须在 60 到 3600 秒之间"));
+                    }
+                }
+                if let Some(tol) = group.tolerance_ms {
+                    if tol > 1000 {
+                        return Err(anyhow!("测速容差（tolerance_ms）必须在 0 到 1000 毫秒之间"));
+                    }
+                }
+            }
+        }
+
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+        let (prev_groups, next_groups, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
+            let existing = cfg.custom_proxy_groups.iter().find(|g| g.id == group.id);
+            if let Some(prev_g) = existing {
+                if !caller_elevated {
+                    let priv_ids = self.collect_effective_privileged_custom_proxy_group_ids(&cfg);
+                    if priv_ids.contains(&group.id) {
+                        return Err(anyhow!(
+                            "该自定义代理组正被管理员策略、应用规则、系统更新、WSL 或监听器引用，非管理员模式禁止修改，请以管理员身份重启 Antlane 后修改"
+                        ));
+                    }
+                }
+                if prev_g.name != group.name {
+                    let presets_reg = self.presets.read().unwrap();
+                    let mihomo_cfg = self.mihomo.config();
+                    if let Some(reason) = Self::custom_proxy_group_reference_reason(
+                        &cfg,
+                        &presets_reg,
+                        &mihomo_cfg,
+                        &prev_g.name,
+                        None,
+                    ) {
+                        return Err(anyhow!(
+                            "无法重命名自定义代理组「{}」：{}，请先解除引用后再改名",
+                            prev_g.name,
+                            reason
+                        ));
+                    }
+                }
+            }
+            if cfg.custom_proxy_groups.iter().any(|g| {
+                g.id != group.id && g.name.eq_ignore_ascii_case(&group.name)
+            }) {
+                return Err(anyhow!(
+                    "已存在同名的自定义代理组「{}」（不区分大小写）",
+                    group.name
+                ));
+            }
+            let prev = cfg.custom_proxy_groups.clone();
+            let mut next = prev.clone();
+            if let Some(slot) = next.iter_mut().find(|g| g.id == group.id) {
+                *slot = group.clone();
+            } else {
+                next.push(group.clone());
+            }
+            Self::validate_custom_proxy_group_graph_no_cycles(&cfg.proxies, &next)?;
+            (prev, next, cfg.block_ipv6_on_proxy)
+        };
+
+        let reloaded = self
+            .mihomo
+            .set_custom_proxy_groups(next_groups.clone(), block_ipv6)
+            .await?;
+
+        let save_res = {
+            let mut cfg = self.state.config.write().unwrap();
+            cfg.custom_proxy_groups = next_groups;
+            save_config(&self.config_path, &cfg)
+        };
+        if let Err(e) = save_res {
+            {
+                let mut cfg = self.state.config.write().unwrap();
+                cfg.custom_proxy_groups = prev_groups.clone();
+            }
+            let rb_reloaded = self
+                .mihomo
+                .set_custom_proxy_groups(prev_groups, block_ipv6)
+                .await
+                .unwrap_or(false);
+            if reloaded || rb_reloaded {
+                self.sync_mihomo_runtime_to_state().await;
+            }
+            return Err(e);
+        }
+
+        self.state.clear_caches();
+        if reloaded {
+            self.sync_mihomo_runtime_to_state().await;
+        }
+        let _ = self.refresh_wsl_status().await;
+        Ok(())
+    }
+
+    pub async fn delete_custom_proxy_group_for_caller(
+        &self,
+        group_id: Uuid,
+        caller_elevated: bool,
+    ) -> Result<()> {
+        self.ensure_config_writable()?;
+        let _rule_guard = self.rule_mutation_lock.lock().await;
+        self.ensure_mutation_preconditions_locked()?;
+        let (prev_groups, next_groups, block_ipv6) = {
+            let cfg = self.state.config.read().unwrap();
+            let Some(existing) = cfg.custom_proxy_groups.iter().find(|g| g.id == group_id) else {
+                return Ok(());
+            };
+            if !caller_elevated {
+                let priv_ids = self.collect_effective_privileged_custom_proxy_group_ids(&cfg);
+                if priv_ids.contains(&group_id) {
+                    return Err(anyhow!(
+                        "该自定义代理组正被管理员策略、应用规则、系统更新、WSL 或监听器引用，非管理员模式禁止删除，请以管理员身份重启 Antlane 后删除"
+                    ));
+                }
+            }
+            let presets_reg = self.presets.read().unwrap();
+            let mihomo_cfg = self.mihomo.config();
+            if let Some(reason) = Self::custom_proxy_group_reference_reason(
+                &cfg,
+                &presets_reg,
+                &mihomo_cfg,
+                &existing.name,
+                Some(group_id),
+            ) {
+                return Err(anyhow!(
+                    "无法删除自定义代理组「{}」：{}，请先修改或删除对应引用",
+                    existing.name,
+                    reason
+                ));
+            }
+            let prev = cfg.custom_proxy_groups.clone();
+            let mut next = prev.clone();
+            next.retain(|g| g.id != group_id);
+            (prev, next, cfg.block_ipv6_on_proxy)
+        };
+
+        let reloaded = self
+            .mihomo
+            .set_custom_proxy_groups(next_groups.clone(), block_ipv6)
+            .await?;
+
+        let save_res = {
+            let mut cfg = self.state.config.write().unwrap();
+            cfg.custom_proxy_groups = next_groups;
+            save_config(&self.config_path, &cfg)
+        };
+        if let Err(e) = save_res {
+            {
+                let mut cfg = self.state.config.write().unwrap();
+                cfg.custom_proxy_groups = prev_groups.clone();
+            }
+            let rb_reloaded = self
+                .mihomo
+                .set_custom_proxy_groups(prev_groups, block_ipv6)
                 .await
                 .unwrap_or(false);
             if reloaded || rb_reloaded {
@@ -12608,6 +13075,9 @@ impl AntlaneEngine {
         let incoming_lan_guard_override = (prepared.automation.lan_guard.enabled
             && !prev_lan_guard_desired.0)
             .then_some((true, Some(LanGuardReason::Initializing)));
+        let prev_custom_proxy_groups = prev_app_config.custom_proxy_groups.clone();
+        self.mihomo
+            .set_initial_custom_proxy_groups(prepared.app_config.custom_proxy_groups.clone());
         let mihomo_restore_warnings = match self
             .mihomo
             .restore_from_backup_with_split_direct_locked(
@@ -12635,6 +13105,8 @@ impl AntlaneEngine {
                 w
             }
             Err(e) => {
+                self.mihomo
+                    .set_initial_custom_proxy_groups(prev_custom_proxy_groups);
                 self.sync_mihomo_runtime_to_state().await;
                 self.traffic_stats.update_custom_listener_names(
                     custom_listener_names_map(&self.state.config.read().unwrap().custom_listeners),
@@ -12792,6 +13264,10 @@ impl AntlaneEngine {
                                 prev_lan_guard_desired.0,
                                 prev_lan_guard_desired.1,
                             );
+                            self.mihomo
+                                .set_initial_custom_proxy_groups(
+                                    prev_app_config.custom_proxy_groups.clone(),
+                                );
                             self.mihomo
                                 .set_custom_listeners(prev_app_config.custom_listeners.clone());
                             self.mihomo
@@ -13038,11 +13514,166 @@ impl AntlaneEngine {
         ))
     }
 
+    fn collect_effective_privileged_custom_proxy_group_ids(
+        &self,
+        cfg: &AppConfig,
+    ) -> HashSet<Uuid> {
+        let mut group_ids: HashSet<Uuid> = HashSet::new();
+        if cfg.custom_proxy_groups.is_empty() {
+            return group_ids;
+        }
+        let by_name_ci: HashMap<String, Uuid> = cfg
+            .custom_proxy_groups
+            .iter()
+            .map(|g| (g.name.trim().to_ascii_lowercase(), g.id))
+            .collect();
+        let mark_target = |target: Option<&str>, out: &mut HashSet<Uuid>| {
+            if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(&gid) = by_name_ci.get(&t.to_ascii_lowercase()) {
+                    out.insert(gid);
+                }
+            }
+        };
+
+        if let DefaultAppPolicy::Proxy { ref mihomo_target, .. } = cfg.default_app_policy {
+            mark_target(mihomo_target.as_deref(), &mut group_ids);
+        }
+        for r in &cfg.rules {
+            mark_target(r.mihomo_target.as_deref(), &mut group_ids);
+            for lane in &r.split_lanes {
+                if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                    mark_target(Some(mihomo_target.as_str()), &mut group_ids);
+                }
+            }
+            if let Some(ref eg) = r.exit_guard {
+                if let ExitGuardAction::Failover { ref fallback_target, .. } = eg.action {
+                    mark_target(Some(fallback_target.as_str()), &mut group_ids);
+                }
+            }
+        }
+        mark_target(cfg.system_updater.target_override.as_deref(), &mut group_ids);
+        mark_target(cfg.wsl_proxy.target_override.as_deref(), &mut group_ids);
+        for l in &cfg.custom_listeners {
+            if l.enabled {
+                mark_target(l.target_override.as_deref(), &mut group_ids);
+            }
+        }
+
+        {
+            let presets_reg = self.presets.read().unwrap();
+            for preset in &presets_reg.presets {
+                if let DefaultAppPolicy::Proxy { ref mihomo_target, .. } = preset.default_app_policy {
+                    mark_target(mihomo_target.as_deref(), &mut group_ids);
+                }
+                for r in &preset.rules {
+                    mark_target(r.mihomo_target.as_deref(), &mut group_ids);
+                    for lane in &r.split_lanes {
+                        if let SplitLaneTarget::Proxy { ref mihomo_target } = lane.target {
+                            mark_target(Some(mihomo_target.as_str()), &mut group_ids);
+                        }
+                    }
+                    if let Some(ref eg) = r.exit_guard {
+                        if let ExitGuardAction::Failover { ref fallback_target, .. } = eg.action {
+                            mark_target(Some(fallback_target.as_str()), &mut group_ids);
+                        }
+                    }
+                }
+            }
+        }
+        let mihomo_cfg = self.mihomo.config();
+        for rule in &mihomo_cfg.custom_rules {
+            if let Some(target) = crate::mihomo::extract_custom_rule_target(rule) {
+                mark_target(Some(target), &mut group_ids);
+            }
+        }
+
+        let (all_upd_g, upd_gids) = self
+            .mihomo
+            .collect_system_updater_reachable_custom_proxy_group_ids(&cfg.system_updater);
+        let (all_wsl_g, wsl_gids) = self
+            .mihomo
+            .collect_wsl_reachable_custom_proxy_group_ids(&cfg.wsl_proxy);
+        if all_upd_g || all_wsl_g {
+            group_ids.extend(cfg.custom_proxy_groups.iter().map(|g| g.id));
+        } else {
+            group_ids.extend(upd_gids);
+            group_ids.extend(wsl_gids);
+        }
+
+        let mut priv_proxy_ids = collect_privileged_proxy_ids(cfg);
+        {
+            let presets_reg = self.presets.read().unwrap();
+            let refs = collect_custom_proxy_references(cfg, &mihomo_cfg, Some(&presets_reg));
+            priv_proxy_ids.extend(refs.all_ids);
+        }
+        let (all_upd_p, upd_pids) = self
+            .mihomo
+            .collect_system_updater_reachable_custom_proxy_ids(&cfg.system_updater);
+        let (all_wsl_p, wsl_pids) = self
+            .mihomo
+            .collect_wsl_reachable_custom_proxy_ids(&cfg.wsl_proxy);
+        if all_upd_p || all_wsl_p {
+            priv_proxy_ids.extend(cfg.proxies.iter().map(|p| p.id));
+        } else {
+            priv_proxy_ids.extend(upd_pids);
+            priv_proxy_ids.extend(wsl_pids);
+        }
+
+        let mut proxy_queue: std::collections::VecDeque<Uuid> =
+            priv_proxy_ids.iter().copied().collect();
+        let mut group_queue: std::collections::VecDeque<Uuid> =
+            group_ids.iter().copied().collect();
+        loop {
+            let mut progressed = false;
+            while let Some(pid) = proxy_queue.pop_front() {
+                if let Some(dp) = cfg
+                    .find_proxy(pid)
+                    .and_then(|p| p.dialer_proxy.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(next_pid) = parse_custom_proxy_mihomo_name(dp) {
+                        if priv_proxy_ids.insert(next_pid) {
+                            proxy_queue.push_back(next_pid);
+                            progressed = true;
+                        }
+                    } else if let Some(&gid) = by_name_ci.get(&dp.trim().to_ascii_lowercase()) {
+                        if group_ids.insert(gid) {
+                            group_queue.push_back(gid);
+                            progressed = true;
+                        }
+                    }
+                }
+            }
+            while let Some(gid) = group_queue.pop_front() {
+                if let Some(g) = cfg.find_custom_proxy_group(gid) {
+                    for m in &g.members {
+                        if let Some(mpid) = parse_custom_proxy_mihomo_name(m) {
+                            if priv_proxy_ids.insert(mpid) {
+                                proxy_queue.push_back(mpid);
+                                progressed = true;
+                            }
+                        } else if let Some(&mgid) = by_name_ci.get(&m.trim().to_ascii_lowercase()) {
+                            if group_ids.insert(mgid) {
+                                group_queue.push_back(mgid);
+                                progressed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        group_ids
+    }
+
     fn collect_effective_privileged_proxy_ids(&self, cfg: &AppConfig) -> HashSet<Uuid> {
         let mut ids = collect_privileged_proxy_ids(cfg);
         let presets_reg = self.presets.read().unwrap();
         let mihomo_cfg = self.mihomo.config();
         let refs = collect_custom_proxy_references(&cfg, &mihomo_cfg, Some(&presets_reg));
+        drop(presets_reg);
         ids.extend(refs.all_ids);
         let (all_updater_custom_protected, updater_reachable_ids) = self
             .mihomo
@@ -13070,7 +13701,21 @@ impl AntlaneEngine {
         if let Some(fb) = cfg.wsl_proxy.fallback_proxy_id {
             ids.insert(fb);
         }
-        expand_privileged_proxy_ids_via_dialer(&mut ids, &cfg.proxies);
+        let priv_groups = self.collect_effective_privileged_custom_proxy_group_ids(cfg);
+        for gid in priv_groups {
+            if let Some(g) = cfg.find_custom_proxy_group(gid) {
+                for m in &g.members {
+                    if let Some(mpid) = parse_custom_proxy_mihomo_name(m) {
+                        ids.insert(mpid);
+                    }
+                }
+            }
+        }
+        expand_privileged_proxy_ids_via_dialer_and_groups(
+            &mut ids,
+            &cfg.proxies,
+            &cfg.custom_proxy_groups,
+        );
         ids
     }
 
@@ -13323,21 +13968,57 @@ pub(crate) fn collect_privileged_proxy_ids(cfg: &AppConfig) -> HashSet<Uuid> {
             ids.insert(id);
         }
     }
-    expand_privileged_proxy_ids_via_dialer(&mut ids, &cfg.proxies);
+    expand_privileged_proxy_ids_via_dialer_and_groups(
+        &mut ids,
+        &cfg.proxies,
+        &cfg.custom_proxy_groups,
+    );
     ids
 }
 
-fn expand_privileged_proxy_ids_via_dialer(ids: &mut HashSet<Uuid>, proxies: &[ProxyServerConfig]) {
-    let mut queue: std::collections::VecDeque<Uuid> = ids.iter().copied().collect();
-    while let Some(cur) = queue.pop_front() {
-        if let Some(dp_id) = proxies
+fn expand_privileged_proxy_ids_via_dialer_and_groups(
+    ids: &mut HashSet<Uuid>,
+    proxies: &[ProxyServerConfig],
+    custom_proxy_groups: &[CustomProxyGroupConfig],
+) {
+    let mut proxy_queue: std::collections::VecDeque<Uuid> = ids.iter().copied().collect();
+    let mut visited_groups: HashSet<Uuid> = HashSet::new();
+    while let Some(cur) = proxy_queue.pop_front() {
+        let Some(dp) = proxies
             .iter()
             .find(|p| p.id == cur)
             .and_then(|p| p.dialer_proxy.as_deref())
-            .and_then(parse_custom_proxy_mihomo_name)
-        {
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if let Some(dp_id) = parse_custom_proxy_mihomo_name(dp) {
             if ids.insert(dp_id) {
-                queue.push_back(dp_id);
+                proxy_queue.push_back(dp_id);
+            }
+        } else if let Some(g) = custom_proxy_groups
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(dp.trim()))
+        {
+            let mut gstack = vec![g.id];
+            while let Some(gid) = gstack.pop() {
+                if !visited_groups.insert(gid) {
+                    continue;
+                }
+                if let Some(cur_g) = custom_proxy_groups.iter().find(|x| x.id == gid) {
+                    for m in &cur_g.members {
+                        if let Some(mpid) = parse_custom_proxy_mihomo_name(m) {
+                            if ids.insert(mpid) {
+                                proxy_queue.push_back(mpid);
+                            }
+                        } else if let Some(ng) = custom_proxy_groups
+                            .iter()
+                            .find(|x| x.name.eq_ignore_ascii_case(m.trim()))
+                        {
+                            gstack.push(ng.id);
+                        }
+                    }
+                }
             }
         }
     }
@@ -36812,6 +37493,114 @@ rules:
             )
             .await
             .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_custom_proxy_group_crud_privilege_deletion_and_rename_guards() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-p2-eng-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let hk = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Self-HK".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.1".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        engine
+            .save_proxy_with_ipc_version_for_caller(
+                hk.clone(),
+                ProxyIpcVersion::V3MultiProtocol,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Standard user can create a non-privileged custom proxy group
+        let group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "RelayEntry".into(),
+            group_type: CustomProxyGroupType::Fallback,
+            members: vec![custom_proxy_mihomo_name(hk.id)],
+            interval_secs: Some(300),
+            tolerance_ms: None,
+        };
+        engine
+            .save_custom_proxy_group_for_caller(group.clone(), false)
+            .await
+            .unwrap();
+
+        // Validation rejections: reserved name, out-of-range interval, duplicate CI name
+        let mut bad = group.clone();
+        bad.id = Uuid::new_v4();
+        bad.name = "DIRECT".into();
+        assert!(engine.save_custom_proxy_group_for_caller(bad, true).await.is_err());
+
+        let mut bad_iv = group.clone();
+        bad_iv.interval_secs = Some(30);
+        assert!(engine.save_custom_proxy_group_for_caller(bad_iv, true).await.is_err());
+
+        let mut dup = group.clone();
+        dup.id = Uuid::new_v4();
+        dup.name = "relayentry".into();
+        assert!(engine.save_custom_proxy_group_for_caller(dup, true).await.is_err());
+
+        // Deletion guard: cannot delete custom proxy referenced by group
+        assert!(engine.delete_proxy_for_caller(hk.id, true).await.is_err());
+
+        // Unreferenced group can be renamed cleanly
+        let mut renamed = group.clone();
+        renamed.name = "RelayEntry2".into();
+        engine
+            .save_custom_proxy_group_for_caller(renamed.clone(), false)
+            .await
+            .unwrap();
+
+        // Bind SystemUpdater to the custom group -> becomes privileged & referenced
+        engine
+            .save_system_updater_config(SystemUpdaterProxyConfig {
+                enabled: true,
+                target_override: Some("RelayEntry2".into()),
+                fallback_proxy_id: None,
+                bypass_microsoft_update: true,
+            })
+            .await
+            .unwrap();
+
+        // Standard user blocked from editing/deleting privileged group AND editing/deleting proxy inside it
+        assert!(engine.save_custom_proxy_group_for_caller(renamed.clone(), false).await.is_err());
+        assert!(engine.delete_custom_proxy_group_for_caller(renamed.id, false).await.is_err());
+        assert!(engine.save_proxy_with_ipc_version_for_caller(hk.clone(), ProxyIpcVersion::V3MultiProtocol, false).await.is_err());
+        assert!(engine.delete_proxy_for_caller(hk.id, false).await.is_err());
+
+        // Even admin cannot rename or delete a referenced custom proxy group
+        let mut bad_rename = renamed.clone();
+        bad_rename.name = "RelayEntry3".into();
+        assert!(engine.save_custom_proxy_group_for_caller(bad_rename, true).await.is_err());
+        assert!(engine.delete_custom_proxy_group_for_caller(renamed.id, true).await.is_err());
+
+        // Cycle rejection across custom proxy -> custom group -> custom proxy
+        let mut cyc_hk = hk.clone();
+        cyc_hk.dialer_proxy = Some("RelayEntry2".into());
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies[0] = cyc_hk;
+        }
+        assert!(engine.save_custom_proxy_group_for_caller(renamed.clone(), true).await.is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

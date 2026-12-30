@@ -59,10 +59,11 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::Zeroizing;
 
 pub const BACKUP_FORMAT_ID: &str = "antlane-backup";
-pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 5;
 pub const MIN_READER_SCHEMA_VERSION: u32 = 1;
 pub const TLS_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 2;
 pub const MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 4;
+pub const CUSTOM_PROXY_GROUP_MIN_READER_SCHEMA_VERSION: u32 = 5;
 pub const BACKUP_PBKDF2_ITERATIONS: u32 = 310_000;
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
@@ -721,7 +722,9 @@ pub fn build_backup_json_v3(
         ui_prefs,
     };
 
-    let min_reader_schema = if payload
+    let min_reader_schema = if !payload.app_config.custom_proxy_groups.is_empty() {
+        CUSTOM_PROXY_GROUP_MIN_READER_SCHEMA_VERSION
+    } else if payload
         .app_config
         .proxies
         .iter()
@@ -1004,6 +1007,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 "default_proxy_id",
                 "default_app_policy",
                 "proxies",
+                "custom_proxy_groups",
                 "rules",
                 "block_ipv6_on_proxy",
                 "scan_app_dir_for_kill_switch",
@@ -1014,6 +1018,23 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
             ],
             &mut out,
         );
+        if let Some(groups) = app_cfg.get("custom_proxy_groups").and_then(Value::as_array) {
+            for (idx, item) in groups.iter().enumerate() {
+                collect_unknown_object_keys(
+                    item,
+                    &format!("app_config.custom_proxy_groups[{idx}]"),
+                    &[
+                        "id",
+                        "name",
+                        "group_type",
+                        "members",
+                        "interval_secs",
+                        "tolerance_ms",
+                    ],
+                    &mut out,
+                );
+            }
+        }
         if let Some(listeners) = app_cfg.get("custom_listeners").and_then(Value::as_array) {
             for (idx, item) in listeners.iter().enumerate() {
                 collect_unknown_object_keys(
@@ -1374,6 +1395,8 @@ struct TolerantAppConfigShell {
     #[serde(default)]
     proxies: Vec<Value>,
     #[serde(default)]
+    custom_proxy_groups: Vec<Value>,
+    #[serde(default)]
     rules: Vec<Value>,
     #[serde(default = "default_true_fn")]
     block_ipv6_on_proxy: bool,
@@ -1493,6 +1516,17 @@ fn parse_tolerant_app_config(
         }
     }
 
+    let mut custom_proxy_groups = Vec::with_capacity(shell.custom_proxy_groups.len());
+    for (idx, item) in shell.custom_proxy_groups.into_iter().enumerate() {
+        let label = item_label(&item, &format!("custom_proxy_group#{idx}"));
+        match serde_json::from_value::<antlane_common::CustomProxyGroupConfig>(item) {
+            Ok(g) => custom_proxy_groups.push(g),
+            Err(e) => {
+                skipped_items.push(format!("自定义代理组「{label}」({e})"));
+            }
+        }
+    }
+
     let mut rules = Vec::with_capacity(shell.rules.len());
     for (idx, item) in shell.rules.into_iter().enumerate() {
         let label = item_label(&item, &format!("rule#{idx}"));
@@ -1544,6 +1578,7 @@ fn parse_tolerant_app_config(
             default_proxy_id: shell.default_proxy_id,
             default_app_policy,
             proxies,
+            custom_proxy_groups,
             rules,
             block_ipv6_on_proxy: shell.block_ipv6_on_proxy,
             scan_app_dir_for_kill_switch: shell.scan_app_dir_for_kill_switch,
@@ -3413,6 +3448,7 @@ mod tests {
                 mihomo_node_summary: None,
                 dialer_proxy: None,
             }],
+            custom_proxy_groups: Vec::new(),
             rules: vec![AppRule {
                 id: Uuid::new_v4(),
                 name: "curl.exe".to_string(),
@@ -6773,9 +6809,10 @@ mod tests {
         assert_eq!(restored.mihomo_type.as_deref(), Some("vless"));
         assert!(restored.mihomo_node_yaml.as_deref().unwrap().contains("11111111-1111-1111-1111-111111111111"));
         assert_eq!(restored.dialer_proxy.as_deref(), Some(" Relay Group "));
-        assert_eq!(enc_info.schema_version, 4);
-        assert_eq!(CURRENT_BACKUP_SCHEMA_VERSION, 4);
+        assert_eq!(enc_info.schema_version, 5);
+        assert_eq!(CURRENT_BACKUP_SCHEMA_VERSION, 5);
         assert_eq!(MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION, 4);
+        assert_eq!(CUSTOM_PROXY_GROUP_MIN_READER_SCHEMA_VERSION, 5);
 
         // Plain Socks5 without dialer_proxy keeps min_reader_schema == 1 (readable by older releases)
         let mut simple_cfg = AppConfig::default();
@@ -6798,14 +6835,14 @@ mod tests {
         });
         let simple_json = build_backup_json(&simple_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
         let simple_info = inspect_backup_json(&simple_json).unwrap();
-        assert_eq!(simple_info.schema_version, 4);
+        assert_eq!(simple_info.schema_version, 5);
         assert!(simple_info.min_reader_schema < 4);
 
         // Socks5 WITH dialer_proxy bumps min_reader_schema to 4 so v1.8.0 schema-3 readers reject it
         simple_cfg.proxies[0].dialer_proxy = Some("Relay".into());
         let dp_json = build_backup_json(&simple_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
         let dp_info = inspect_backup_json(&dp_json).unwrap();
-        assert_eq!(dp_info.schema_version, 4);
+        assert_eq!(dp_info.schema_version, 5);
         assert_eq!(dp_info.min_reader_schema, 4);
 
         // Hysteria 1 plaintext backup export must NOT leak obfs secret via mihomo_node_summary
@@ -6831,5 +6868,53 @@ mod tests {
         });
         let hy1_plain = build_backup_json(&hy1_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
         assert!(!hy1_plain.contains("super-secret-obfs-pw"), "plaintext backup leaked Hysteria 1 obfs secret");
+    }
+
+    #[test]
+    fn p2_backup_schema_v5_custom_proxy_groups_roundtrip() {
+        use antlane_common::{CustomProxyGroupConfig, CustomProxyGroupType};
+        let mihomo_cfg = MihomoConfig::default();
+
+        // Empty custom_proxy_groups stays below schema v5
+        let empty_cfg = AppConfig::default();
+        let empty_json =
+            build_backup_json(&empty_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let empty_info = inspect_backup_json(&empty_json).unwrap();
+        assert_eq!(empty_info.schema_version, 5);
+        assert!(empty_info.min_reader_schema < 5);
+
+        // Non-empty custom_proxy_groups bumps min_reader_schema to 5
+        let mut cfg = AppConfig::default();
+        let group = CustomProxyGroupConfig {
+            id: Uuid::new_v4(),
+            name: "中转入口".into(),
+            group_type: CustomProxyGroupType::UrlTest,
+            members: vec!["SubHK".into(), "SubJP".into()],
+            interval_secs: Some(180),
+            tolerance_ms: Some(40),
+        };
+        cfg.custom_proxy_groups.push(group.clone());
+
+        // Plaintext roundtrip
+        let plain_json =
+            build_backup_json(&cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let plain_info = inspect_backup_json(&plain_json).unwrap();
+        assert_eq!(plain_info.schema_version, 5);
+        assert_eq!(plain_info.min_reader_schema, 5);
+        let plain_prepared =
+            prepare_backup_import(&plain_json, None, 19080, &[], None).unwrap();
+        assert!(plain_prepared.preview.unknown_fields.is_empty());
+        assert_eq!(plain_prepared.app_config.custom_proxy_groups, vec![group.clone()]);
+
+        // Encrypted roundtrip
+        let enc_json =
+            build_backup_json(&cfg, &mihomo_cfg, None, None, None, true, Some("strong-pass")).unwrap();
+        let enc_info = inspect_backup_json(&enc_json).unwrap();
+        assert_eq!(enc_info.schema_version, 5);
+        assert_eq!(enc_info.min_reader_schema, 5);
+        let enc_prepared =
+            prepare_backup_import(&enc_json, Some("strong-pass"), 19080, &[], None).unwrap();
+        assert!(enc_prepared.preview.unknown_fields.is_empty());
+        assert_eq!(enc_prepared.app_config.custom_proxy_groups, vec![group]);
     }
 }

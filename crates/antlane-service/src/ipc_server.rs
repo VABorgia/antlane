@@ -499,6 +499,28 @@ impl RequestHandler for AntlaneEngine {
                         },
                     }
                 }
+                IpcRequest::SaveCustomProxyGroup { group } => {
+                    match self
+                        .save_custom_proxy_group_for_caller(group, client_elevated)
+                        .await
+                    {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::DeleteCustomProxyGroup { group_id } => {
+                    match self
+                        .delete_custom_proxy_group_for_caller(group_id, client_elevated)
+                        .await
+                    {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
                 IpcRequest::TestProxy { proxy } => {
                     match self
                         .test_proxy_with_ipc_version(&proxy, antlane_core::ProxyIpcVersion::V1Legacy)

@@ -25,6 +25,7 @@ import {
 import {
   customProxyMihomoName,
   isCrossProfileMihomoName,
+  type CustomProxyGroupConfig,
   type MihomoConfig,
   type MihomoMode,
   type MihomoProxiesSnapshot,
@@ -55,6 +56,7 @@ interface MihomoProxiesPanelProps {
   presetToken?: PresetConcurrencyToken;
   snapshot: MihomoProxiesSnapshot | null;
   customProxies?: ProxyServerConfig[];
+  customProxyGroups?: CustomProxyGroupConfig[];
   loading: boolean;
   serviceOffline: boolean;
   adminUnavailable: boolean;
@@ -113,6 +115,7 @@ export function MihomoProxiesPanel({
   presetToken,
   snapshot,
   customProxies,
+  customProxyGroups,
   loading,
   serviceOffline,
   adminUnavailable,
@@ -146,6 +149,14 @@ export function MihomoProxiesPanel({
     }
     return map;
   }, [customProxies]);
+
+  const customGroupNameSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of customProxyGroups ?? []) {
+      set.add(g.name);
+    }
+    return set;
+  }, [customProxyGroups]);
 
   const resolveDisplayNodeName = (memberName: string): string =>
     customProxyByMihomoName.get(memberName)?.name ?? memberName;
@@ -475,6 +486,9 @@ export function MihomoProxiesPanel({
                       <ChevronDownIcon width={15} height={15} />
                     </span>
                     <span className="proxy-group-name">{group.name}</span>
+                    {customGroupNameSet.has(group.name) && (
+                      <Badge tone="info">{t("mihomoProxies.customGroupBadge")}</Badge>
+                    )}
                     <Badge tone="neutral" mono>
                       {group.group_type}
                     </Badge>

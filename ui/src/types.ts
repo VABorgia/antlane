@@ -521,6 +521,37 @@ export interface BrokenCustomProxyInfo {
   reason: string;
 }
 
+export type CustomProxyGroupType = "select" | "fallback" | "url_test";
+
+export interface CustomProxyGroupConfig {
+  id: string;
+  name: string;
+  group_type: CustomProxyGroupType;
+  members: string[];
+  interval_secs?: number | null;
+  tolerance_ms?: number | null;
+}
+
+export type CustomProxyGroupRuntimeState = "healthy" | "degraded" | "broken";
+
+export interface CustomProxyGroupRuntimeStatus {
+  id: string;
+  name: string;
+  state: CustomProxyGroupRuntimeState;
+  missing_members: string[];
+  reason?: string | null;
+}
+
+export interface UserCustomProxyGroupInfo {
+  id: string;
+  name: string;
+  group_type: CustomProxyGroupType;
+  members: string[];
+  interval_secs?: number | null;
+  tolerance_ms?: number | null;
+  privileged_bound: boolean;
+}
+
 export interface ParsedCustomProxyPreview {
   suggested_name?: string | null;
   mihomo_type: string;
@@ -564,6 +595,7 @@ export interface MihomoStatus {
   last_error?: string | null;
   stale_rule_bindings?: string[];
   broken_custom_proxies?: BrokenCustomProxyInfo[];
+  custom_proxy_group_statuses?: CustomProxyGroupRuntimeStatus[];
   direct_blocked_rules?: RuleDirectBlockInfo[];
   system_updater_target_stale?: boolean;
   has_custom_binary?: boolean;
@@ -1052,6 +1084,7 @@ export interface AppConfig {
   default_proxy_id?: string | null;
   default_app_policy?: DefaultAppPolicy;
   proxies: ProxyServerConfig[];
+  custom_proxy_groups?: CustomProxyGroupConfig[];
   rules: AppRule[];
   block_ipv6_on_proxy: boolean;
   scan_app_dir_for_kill_switch: boolean;
@@ -1222,6 +1255,7 @@ export interface EngineStatus {
   total_proxied?: number | null;
   total_blocked?: number | null;
   privileged_proxy_ids?: string[];
+  privileged_custom_proxy_group_ids?: string[];
   custom_listener_auth_ids?: string[];
   detected_default_gateways?: string[];
   user_scoped?: boolean;

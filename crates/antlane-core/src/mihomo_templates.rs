@@ -7,7 +7,8 @@ use crate::mihomo_profiles::{redact_url_for_display, sanitize_error_message_urls
 use antlane_common::{
     RoutingTemplate, RoutingTemplateKind, SubscriptionRoutingState, SubscriptionRoutingSummary,
     SubscriptionRoutingUnavailableReason, BUILTIN_TEMPLATE_CLASH_FILTER_ID,
-    BUILTIN_TEMPLATE_CLASH_MINIMAL_ID, CUSTOM_PROXY_MIHOMO_PREFIX, KS_AUTO_GROUP_PREFIX,
+    BUILTIN_TEMPLATE_CLASH_MINIMAL_ID, CROSS_PROFILE_NODE_PREFIX, CUSTOM_PROXY_MIHOMO_PREFIX,
+    KS_AUTO_GROUP_PREFIX,
     KS_QUIC_RULES_LISTENER_NAME, KS_QUIC_SUBRULE_NAME, KS_QUIC_SUBRULE_PREFIX,
     KS_RULES_LISTENER_NAME, KS_SUBRULE_NAME, KS_SUBRULE_PREFIX, MIXED_PORT_LISTENER_NAME,
     PASSWORD_MASK, QUIC_RULES_LISTENER_NAME, QUIC_SUBRULE_NAME, QUIC_SUBRULE_PREFIX,
@@ -311,7 +312,7 @@ fn validate_template_rule_line(raw_line: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_reserved_builtin_proxy_group_name(name: &str) -> bool {
+pub(crate) fn is_reserved_builtin_proxy_group_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -329,6 +330,8 @@ fn is_reserved_builtin_proxy_group_name(name: &str) -> bool {
         || lower.starts_with(QUIC_SUBRULE_PREFIX)
         || lower.starts_with(KS_QUIC_SUBRULE_PREFIX)
         || lower.starts_with(CUSTOM_PROXY_MIHOMO_PREFIX)
+        || lower.starts_with(CROSS_PROFILE_NODE_PREFIX)
+        || lower.starts_with("antlane-ks-")
         || lower.starts_with("antlane-r-")
 }
 
