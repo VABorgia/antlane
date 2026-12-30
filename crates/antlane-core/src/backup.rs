@@ -59,10 +59,10 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::Zeroizing;
 
 pub const BACKUP_FORMAT_ID: &str = "antlane-backup";
-pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_BACKUP_SCHEMA_VERSION: u32 = 4;
 pub const MIN_READER_SCHEMA_VERSION: u32 = 1;
 pub const TLS_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 2;
-pub const MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 3;
+pub const MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION: u32 = 4;
 pub const BACKUP_PBKDF2_ITERATIONS: u32 = 310_000;
 pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
@@ -6759,5 +6759,63 @@ mod tests {
         assert_eq!(restored.mihomo_type.as_deref(), Some("vless"));
         assert!(restored.mihomo_node_yaml.as_deref().unwrap().contains("11111111-1111-1111-1111-111111111111"));
         assert_eq!(restored.dialer_proxy.as_deref(), Some(" Relay Group "));
+        assert_eq!(enc_info.schema_version, 4);
+        assert_eq!(CURRENT_BACKUP_SCHEMA_VERSION, 4);
+        assert_eq!(MULTI_PROTOCOL_PROXY_MIN_READER_SCHEMA_VERSION, 4);
+
+        // Plain Socks5 without dialer_proxy keeps min_reader_schema == 1 (readable by older releases)
+        let mut simple_cfg = AppConfig::default();
+        simple_cfg.proxies.push(ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "PlainSocks".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.2".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        });
+        let simple_json = build_backup_json(&simple_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let simple_info = inspect_backup_json(&simple_json).unwrap();
+        assert_eq!(simple_info.schema_version, 4);
+        assert!(simple_info.min_reader_schema < 4);
+
+        // Socks5 WITH dialer_proxy bumps min_reader_schema to 4 so v1.8.0 schema-3 readers reject it
+        simple_cfg.proxies[0].dialer_proxy = Some("Relay".into());
+        let dp_json = build_backup_json(&simple_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        let dp_info = inspect_backup_json(&dp_json).unwrap();
+        assert_eq!(dp_info.schema_version, 4);
+        assert_eq!(dp_info.min_reader_schema, 4);
+
+        // Hysteria 1 plaintext backup export must NOT leak obfs secret via mihomo_node_summary
+        let hy1_yaml = "name: Hy1\ntype: hysteria\nserver: hy1.example.com\nport: 443\nobfs: super-secret-obfs-pw\n";
+        let hy1_preview = crate::mihomo_uri::parse_single_custom_proxy_input(hy1_yaml).unwrap();
+        let mut hy1_cfg = AppConfig::default();
+        hy1_cfg.proxies.push(ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "Hy1".into(),
+            protocol: ProxyProtocol::MihomoNode,
+            host: hy1_preview.host,
+            port: hy1_preview.port,
+            username: None,
+            password: None,
+            udp_enabled: hy1_preview.udp_enabled,
+            probe_target: None,
+            tls: hy1_preview.tls,
+            tls_server_name: None,
+            mihomo_type: Some(hy1_preview.mihomo_type),
+            mihomo_node_yaml: Some(hy1_preview.normalized_yaml),
+            mihomo_node_summary: hy1_preview.summary,
+            dialer_proxy: None,
+        });
+        let hy1_plain = build_backup_json(&hy1_cfg, &mihomo_cfg, None, None, None, false, None).unwrap();
+        assert!(!hy1_plain.contains("super-secret-obfs-pw"), "plaintext backup leaked Hysteria 1 obfs secret");
     }
 }

@@ -854,6 +854,13 @@ struct PendingRoutingFollowupTask {
     close_connections: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyIpcVersion {
+    V1Legacy,
+    V2Tls,
+    V3MultiProtocol,
+}
+
 pub struct AntlaneEngine {
     config_path: PathBuf,
     state: Arc<SharedInterceptorState>,
@@ -4040,8 +4047,14 @@ impl AntlaneEngine {
         if let Some(proxy) = mihomo_runtime_proxy {
             return Some((BUILTIN_MIHOMO_PROXY_ID, "Built-in Core".to_string(), proxy));
         }
+        // When built-in Mihomo is offline, only plain standalone proxies (no MihomoNode /
+        // no dialer_proxy) are eligible for direct GitHub update fallback.
         if let Some(default_id) = cfg.default_proxy_id {
-            if let Some(default_proxy) = cfg.proxies.iter().find(|p| p.id == default_id) {
+            if let Some(default_proxy) = cfg
+                .proxies
+                .iter()
+                .find(|p| p.id == default_id && !p.requires_mihomo_core())
+            {
                 return Some((
                     default_proxy.id,
                     default_proxy.name.clone(),
@@ -4050,7 +4063,8 @@ impl AntlaneEngine {
             }
         }
         cfg.proxies
-            .first()
+            .iter()
+            .find(|p| !p.requires_mihomo_core())
             .map(|p| (p.id, p.name.clone(), p.clone()))
     }
 
@@ -4059,6 +4073,11 @@ impl AntlaneEngine {
         proxy_id: Uuid,
         proxy: ProxyServerConfig,
     ) -> Result<(u16, String)> {
+        if proxy_id != BUILTIN_MIHOMO_PROXY_ID && proxy.requires_mihomo_core() {
+            return Err(anyhow!(
+                "该独立代理使用了多协议节点或前置中转（dialer-proxy），禁止直连桥接，请通过内置 Mihomo 内核转发"
+            ));
+        }
         let mut bridges = self.github_bridges.lock().await;
         let now = std::time::Instant::now();
         bridges.retain(|_, b| b.expires_at > now);
@@ -4099,6 +4118,11 @@ impl AntlaneEngine {
             }
             .ok_or_else(|| anyhow!("未找到 ID 为 {proxy_id} 的上游代理"))?
         };
+        if proxy_id != BUILTIN_MIHOMO_PROXY_ID && proxy.requires_mihomo_core() {
+            return Err(anyhow!(
+                "该独立代理使用了多协议节点或前置中转（dialer-proxy），禁止直连桥接，请通过内置 Mihomo 内核转发"
+            ));
+        }
         self.open_or_reuse_github_proxy_bridge(proxy_id, proxy)
             .await
     }
@@ -4148,6 +4172,11 @@ impl AntlaneEngine {
         };
         let proxy = custom_proxy
             .ok_or_else(|| anyhow!("未配置可用的代理服务器，请先启用内置内核或添加独立代理"))?;
+        if proxy.requires_mihomo_core() {
+            return Err(anyhow!(
+                "当前独立代理使用了多协议节点或前置中转，请先启用内置代理内核后再探测出口"
+            ));
+        }
         let via_label = proxy.name.clone();
         Ok((proxy, "custom_proxy".to_string(), via_label, None))
     }
@@ -5709,8 +5738,12 @@ impl AntlaneEngine {
     }
 
     pub async fn save_proxy(&self, proxy: ProxyServerConfig) -> Result<()> {
-        self.save_proxy_with_tls_policy_for_caller(proxy, true, true)
-            .await
+        self.save_proxy_with_ipc_version_for_caller(
+            proxy,
+            ProxyIpcVersion::V3MultiProtocol,
+            true,
+        )
+        .await
     }
 
     pub async fn save_proxy_with_tls_policy(
@@ -5718,7 +5751,12 @@ impl AntlaneEngine {
         proxy: ProxyServerConfig,
         allow_tls_mutation: bool,
     ) -> Result<()> {
-        self.save_proxy_with_tls_policy_for_caller(proxy, allow_tls_mutation, true)
+        let ver = if allow_tls_mutation {
+            ProxyIpcVersion::V3MultiProtocol
+        } else {
+            ProxyIpcVersion::V1Legacy
+        };
+        self.save_proxy_with_ipc_version_for_caller(proxy, ver, true)
             .await
     }
 
@@ -5730,12 +5768,27 @@ impl AntlaneEngine {
 
     pub async fn save_proxy_with_tls_policy_for_caller(
         &self,
-        mut proxy: ProxyServerConfig,
+        proxy: ProxyServerConfig,
         allow_tls_mutation: bool,
         caller_elevated: bool,
     ) -> Result<()> {
+        let ver = if allow_tls_mutation {
+            ProxyIpcVersion::V3MultiProtocol
+        } else {
+            ProxyIpcVersion::V1Legacy
+        };
+        self.save_proxy_with_ipc_version_for_caller(proxy, ver, caller_elevated)
+            .await
+    }
+
+    pub async fn save_proxy_with_ipc_version_for_caller(
+        &self,
+        mut proxy: ProxyServerConfig,
+        ipc_version: ProxyIpcVersion,
+        caller_elevated: bool,
+    ) -> Result<()> {
         self.ensure_config_writable()?;
-        if !allow_tls_mutation && (proxy.is_mihomo_node() || proxy.has_dialer_proxy()) {
+        if ipc_version != ProxyIpcVersion::V3MultiProtocol && proxy.requires_mihomo_core() {
             return Err(anyhow!(
                 "拒绝保存：多协议节点或前置中转（dialer-proxy）需要使用新版 Antlane 界面保存"
             ));
@@ -5894,15 +5947,30 @@ impl AntlaneEngine {
                     }
                 }
             }
-            if !allow_tls_mutation
-                && cfg
-                    .proxies
-                    .iter()
-                    .any(|p| p.id == proxy.id && (p.tls || p.requires_mihomo_core()))
-            {
-                return Err(anyhow!(
-                    "拒绝保存：该代理已启用 TLS、多协议节点或前置中转（dialer-proxy），旧版客户端请求不包含新字段，为防止配置降级已拒绝操作，请使用新版 Antlane 界面保存"
-                ));
+            match ipc_version {
+                ProxyIpcVersion::V1Legacy => {
+                    if cfg
+                        .proxies
+                        .iter()
+                        .any(|p| p.id == proxy.id && (p.tls || p.requires_mihomo_core()))
+                    {
+                        return Err(anyhow!(
+                            "拒绝保存：该代理已启用 TLS、多协议节点或前置中转（dialer-proxy），旧版客户端请求不包含新字段，为防止配置降级已拒绝操作，请使用新版 Antlane 界面保存"
+                        ));
+                    }
+                }
+                ProxyIpcVersion::V2Tls => {
+                    if cfg
+                        .proxies
+                        .iter()
+                        .any(|p| p.id == proxy.id && p.requires_mihomo_core())
+                    {
+                        return Err(anyhow!(
+                            "拒绝保存：该代理已配置多协议节点或前置中转（dialer-proxy），V2 客户端请求不包含相关字段，为防止静默丢失配置已拒绝操作，请使用新版 Antlane 界面保存"
+                        ));
+                    }
+                }
+                ProxyIpcVersion::V3MultiProtocol => {}
             }
             resolve_masked_credentials(&mut proxy, &cfg.proxies)?;
             validate_custom_proxy_fields(&proxy)?;
@@ -6226,7 +6294,8 @@ impl AntlaneEngine {
     }
 
     pub async fn test_proxy(&self, proxy: &ProxyServerConfig) -> Result<ProxyHealthStatus> {
-        self.test_proxy_with_tls_policy(proxy, true).await
+        self.test_proxy_with_ipc_version(proxy, ProxyIpcVersion::V3MultiProtocol)
+            .await
     }
 
     pub async fn test_proxy_with_tls_policy(
@@ -6234,7 +6303,20 @@ impl AntlaneEngine {
         proxy: &ProxyServerConfig,
         allow_tls_mutation: bool,
     ) -> Result<ProxyHealthStatus> {
-        if !allow_tls_mutation && proxy.requires_mihomo_core() {
+        let ver = if allow_tls_mutation {
+            ProxyIpcVersion::V3MultiProtocol
+        } else {
+            ProxyIpcVersion::V1Legacy
+        };
+        self.test_proxy_with_ipc_version(proxy, ver).await
+    }
+
+    pub async fn test_proxy_with_ipc_version(
+        &self,
+        proxy: &ProxyServerConfig,
+        ipc_version: ProxyIpcVersion,
+    ) -> Result<ProxyHealthStatus> {
+        if ipc_version != ProxyIpcVersion::V3MultiProtocol && proxy.requires_mihomo_core() {
             return Err(anyhow!(
                 "多协议节点或配置了前置中转（dialer-proxy）的独立代理请使用新版 Antlane 界面保存并通过内置 Mihomo 内核测速"
             ));
@@ -6263,15 +6345,30 @@ impl AntlaneEngine {
         self.validate_custom_proxy_loopback_conflict(&resolved.host, resolved.port, relay_port)?;
         {
             let cfg = self.state.config.read().unwrap();
-            if !allow_tls_mutation
-                && cfg
-                    .proxies
-                    .iter()
-                    .any(|p| p.id == resolved.id && (p.tls || p.requires_mihomo_core()))
-            {
-                return Err(anyhow!(
-                    "拒绝测试：该代理已启用 TLS、多协议节点或前置中转（dialer-proxy），旧版客户端请求不包含新字段，为防止通过降级链路发起测试已拒绝操作，请使用新版 Antlane 界面测试"
-                ));
+            match ipc_version {
+                ProxyIpcVersion::V1Legacy => {
+                    if cfg
+                        .proxies
+                        .iter()
+                        .any(|p| p.id == resolved.id && (p.tls || p.requires_mihomo_core()))
+                    {
+                        return Err(anyhow!(
+                            "拒绝测试：该代理已启用 TLS、多协议节点或前置中转（dialer-proxy），旧版客户端请求不包含新字段，为防止通过降级链路发起测试已拒绝操作，请使用新版 Antlane 界面测试"
+                        ));
+                    }
+                }
+                ProxyIpcVersion::V2Tls => {
+                    if cfg
+                        .proxies
+                        .iter()
+                        .any(|p| p.id == resolved.id && p.requires_mihomo_core())
+                    {
+                        return Err(anyhow!(
+                            "拒绝测试：该代理已配置多协议节点或前置中转（dialer-proxy），V2 客户端请求不包含相关字段，为防止绕过前置中转发起测试已拒绝操作，请使用新版 Antlane 界面测试"
+                        ));
+                    }
+                }
+                ProxyIpcVersion::V3MultiProtocol => {}
             }
             resolve_masked_credentials(&mut resolved, &cfg.proxies)?;
             validate_custom_proxy_fields(&resolved)?;
@@ -15148,8 +15245,13 @@ fn validate_custom_proxy_fields(proxy: &ProxyServerConfig) -> Result<()> {
             if dp.chars().any(|c| c.is_control()) {
                 return Err(anyhow!("前置中转目标不能包含控制字符"));
             }
-            if dp.chars().count() > 256 {
-                return Err(anyhow!("前置中转目标名称长度不能超过 256 字符"));
+            let max_len = if parse_cross_profile_node_mihomo_name(dp).is_some() {
+                512
+            } else {
+                256
+            };
+            if dp.chars().count() > max_len {
+                return Err(anyhow!("前置中转目标名称长度不能超过 {max_len} 字符"));
             }
             let lower = dp.trim().to_ascii_lowercase();
             if matches!(
@@ -36521,6 +36623,193 @@ rules:
         cyc_relay.dialer_proxy = Some(custom_proxy_mihomo_name(node_id));
         let cyc_err = engine.save_proxy_with_tls_policy_for_caller(cyc_relay, true, true).await.unwrap_err().to_string();
         assert!(cyc_err.contains("循环"), "expected cycle error, got: {cyc_err}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn p1_1_requires_mihomo_core_refuses_direct_connect_probe_exit_and_bridge() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_clone = accepted.clone();
+        let accept_task = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                accepted_clone.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-p1-1-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let vless_yaml = format!(
+            "type: vless\nserver: 127.0.0.1\nport: {listen_port}\nuuid: 11111111-1111-1111-1111-111111111111\n"
+        );
+        let mihomo_node = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "VlessLocal".into(),
+            protocol: ProxyProtocol::MihomoNode,
+            host: "127.0.0.1".into(),
+            port: listen_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: Some("vless".into()),
+            mihomo_node_yaml: Some(vless_yaml),
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        let socks_dp = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "SocksDialerLocal".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: listen_port,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: Some("RelayGroup".into()),
+        };
+
+        let target = crate::proxy_client::TargetAddr::Domain("example.com".into(), 443);
+        for p in [&mihomo_node, &socks_dp] {
+            assert!(crate::proxy_client::connect_via_proxy(p, &target, Duration::from_secs(2)).await.is_err());
+            let probed = crate::proxy_client::probe_proxy(p).await;
+            assert!(!probed.healthy);
+            assert!(crate::proxy_client::spawn_github_proxy_bridge(p.clone()).await.is_err());
+        }
+
+        // Engine checks with Mihomo disabled/offline
+        {
+            let mut cfg = engine.state.config.write().unwrap();
+            cfg.proxies = vec![mihomo_node.clone(), socks_dp.clone()];
+            cfg.default_proxy_id = Some(socks_dp.id);
+        }
+        assert!(AntlaneEngine::select_update_proxy(None, &engine.state.config.read().unwrap()).is_none());
+        assert!(engine.open_github_proxy_bridge(mihomo_node.id).await.is_err());
+        assert!(engine.open_github_proxy_bridge(socks_dp.id).await.is_err());
+        assert!(engine.open_update_github_proxy_bridge().await.unwrap().is_none());
+        assert!(engine.check_exit_ip().await.is_err());
+        assert!(engine.check_ai_exit_probes().await.is_err());
+
+        // Give event loop a brief tick to verify no connection arrived
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        accept_task.abort();
+        assert!(!accepted.load(Ordering::SeqCst), "no direct TCP connection may be attempted!");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn p1_4_v2_ipc_rejects_dialer_proxy_and_p2_8_allows_512_char_cross_profile_target() {
+        let tmp_dir = std::env::temp_dir().join(format!("antlane-p1-4-p2-8-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("config.json");
+        let engine = AntlaneEngine::new_offline_for_test(cfg_path);
+
+        let socks_dp = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "SocksDP".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.10".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: false,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: Some("RelayGroup".into()),
+        };
+        engine
+            .save_proxy_with_ipc_version_for_caller(
+                socks_dp.clone(),
+                ProxyIpcVersion::V3MultiProtocol,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // V2Tls must refuse mutating or testing an existing Socks5 + dialer_proxy
+        let mut stripped_v2 = socks_dp.clone();
+        stripped_v2.dialer_proxy = None;
+        assert!(engine
+            .save_proxy_with_ipc_version_for_caller(
+                stripped_v2.clone(),
+                ProxyIpcVersion::V2Tls,
+                true,
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .test_proxy_with_ipc_version(&stripped_v2, ProxyIpcVersion::V2Tls)
+            .await
+            .is_err());
+
+        // Plain Socks5 + TLS still allowed over V2Tls
+        let tls_only = ProxyServerConfig {
+            id: Uuid::new_v4(),
+            name: "SocksTLS".into(),
+            protocol: ProxyProtocol::Socks5,
+            host: "198.51.100.11".into(),
+            port: 1080,
+            username: None,
+            password: None,
+            udp_enabled: true,
+            probe_target: None,
+            tls: true,
+            tls_server_name: None,
+            mihomo_type: None,
+            mihomo_node_yaml: None,
+            mihomo_node_summary: None,
+            dialer_proxy: None,
+        };
+        engine
+            .save_proxy_with_ipc_version_for_caller(tls_only, ProxyIpcVersion::V2Tls, true)
+            .await
+            .unwrap();
+
+        // P2-8: Cross-profile target between 257 and 512 chars succeeds; > 512 rejected
+        let prof_id = Uuid::new_v4();
+        let long_cn_name = "中".repeat(65); // UTF-8 195 bytes -> base64url 260 chars -> total ~306 chars
+        let xp_long = antlane_common::cross_profile_node_mihomo_name(prof_id, &long_cn_name).unwrap();
+        assert!(xp_long.chars().count() > 256 && xp_long.chars().count() <= 512);
+        let mut long_dp_proxy = socks_dp.clone();
+        long_dp_proxy.id = Uuid::new_v4();
+        long_dp_proxy.name = "LongXP".into();
+        long_dp_proxy.dialer_proxy = Some(xp_long);
+        engine
+            .save_proxy_with_ipc_version_for_caller(
+                long_dp_proxy.clone(),
+                ProxyIpcVersion::V3MultiProtocol,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let mut too_long = long_dp_proxy;
+        too_long.dialer_proxy = Some(format!("antlane-xp-n-{}-{}", prof_id.simple(), "A".repeat(470)));
+        assert!(engine
+            .save_proxy_with_ipc_version_for_caller(
+                too_long,
+                ProxyIpcVersion::V3MultiProtocol,
+                true,
+            )
+            .await
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

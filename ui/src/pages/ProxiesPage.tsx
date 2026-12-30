@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useMemo,
   useState,
   type Dispatch,
@@ -289,6 +290,21 @@ export function ProxiesPage({
     return map;
   }, [status?.mihomo?.broken_custom_proxies]);
 
+  const resolveDialerProxyLabel = useCallback(
+    (target: string): string => {
+      const cid = parseCustomProxyMihomoName(target);
+      if (cid) {
+        const found = proxies.find((item) => item.id.toLowerCase() === cid.toLowerCase());
+        return found?.name ?? target;
+      }
+      if (parseCrossProfileNodeMihomoName(target)) {
+        return formatCrossProfileTargetDisplay(target, mihomoProfiles) ?? target;
+      }
+      return target;
+    },
+    [proxies, mihomoProfiles],
+  );
+
   const dialerProxyOptions = useMemo<SelectOption<string>[]>(() => {
     const options: SelectOption<string>[] = [
       { value: "", label: t("proxies.dialerProxyNone") },
@@ -349,7 +365,6 @@ export function ProxiesPage({
       });
     }
     return options;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     proxies,
     proxyId,
@@ -357,20 +372,9 @@ export function ProxiesPage({
     profileBindableNodes,
     status?.mihomo?.active_profile_id,
     proxyDialerProxy,
+    resolveDialerProxyLabel,
     t,
   ]);
-
-  const resolveDialerProxyLabel = (target: string): string => {
-    const cid = parseCustomProxyMihomoName(target);
-    if (cid) {
-      const found = proxies.find((item) => item.id.toLowerCase() === cid.toLowerCase());
-      return found?.name ?? target;
-    }
-    if (parseCrossProfileNodeMihomoName(target)) {
-      return formatCrossProfileTargetDisplay(target, mihomoProfiles) ?? target;
-    }
-    return target;
-  };
 
   const resetProxyForm = () => {
     setProxyId(crypto.randomUUID());

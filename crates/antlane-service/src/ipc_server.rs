@@ -440,7 +440,11 @@ impl RequestHandler for AntlaneEngine {
                 }
                 IpcRequest::SaveProxy { proxy } => {
                     match self
-                        .save_proxy_with_tls_policy_for_caller(proxy, false, client_elevated)
+                        .save_proxy_with_ipc_version_for_caller(
+                            proxy,
+                            antlane_core::ProxyIpcVersion::V1Legacy,
+                            client_elevated,
+                        )
                         .await
                     {
                         Ok(()) => IpcResponse::Ok,
@@ -459,7 +463,26 @@ impl RequestHandler for AntlaneEngine {
                 }
                 IpcRequest::SaveProxyV2 { proxy } => {
                     match self
-                        .save_proxy_with_tls_policy_for_caller(proxy, true, client_elevated)
+                        .save_proxy_with_ipc_version_for_caller(
+                            proxy,
+                            antlane_core::ProxyIpcVersion::V2Tls,
+                            client_elevated,
+                        )
+                        .await
+                    {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SaveProxyV3 { proxy } => {
+                    match self
+                        .save_proxy_with_ipc_version_for_caller(
+                            proxy,
+                            antlane_core::ProxyIpcVersion::V3MultiProtocol,
+                            client_elevated,
+                        )
                         .await
                     {
                         Ok(()) => IpcResponse::Ok,
@@ -477,7 +500,10 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::TestProxy { proxy } => {
-                    match self.test_proxy_with_tls_policy(&proxy, false).await {
+                    match self
+                        .test_proxy_with_ipc_version(&proxy, antlane_core::ProxyIpcVersion::V1Legacy)
+                        .await
+                    {
                         Ok(result) => IpcResponse::ProxyTested { result },
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),
@@ -485,7 +511,24 @@ impl RequestHandler for AntlaneEngine {
                     }
                 }
                 IpcRequest::TestProxyV2 { proxy } => {
-                    match self.test_proxy_with_tls_policy(&proxy, true).await {
+                    match self
+                        .test_proxy_with_ipc_version(&proxy, antlane_core::ProxyIpcVersion::V2Tls)
+                        .await
+                    {
+                        Ok(result) => IpcResponse::ProxyTested { result },
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::TestProxyV3 { proxy } => {
+                    match self
+                        .test_proxy_with_ipc_version(
+                            &proxy,
+                            antlane_core::ProxyIpcVersion::V3MultiProtocol,
+                        )
+                        .await
+                    {
                         Ok(result) => IpcResponse::ProxyTested { result },
                         Err(e) => IpcResponse::Error {
                             message: e.to_string(),

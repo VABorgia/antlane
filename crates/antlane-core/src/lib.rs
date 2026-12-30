@@ -26,4 +26,4 @@ pub mod wifi_watcher;
 pub mod windivert_ffi;
 pub mod wsl;
 
-pub use engine::AntlaneEngine;
+pub use engine::{AntlaneEngine, ProxyIpcVersion};

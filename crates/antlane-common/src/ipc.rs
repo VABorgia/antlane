@@ -1767,10 +1767,12 @@ pub enum IpcRequest {
     SetEngineEnabled { enabled: bool },
     SaveProxy { proxy: ProxyServerConfig },
     SaveProxyV2 { proxy: ProxyServerConfig },
+    SaveProxyV3 { proxy: ProxyServerConfig },
     DeleteProxy { proxy_id: Uuid },
     ParseCustomProxyNode { input: String },
     TestProxy { proxy: ProxyServerConfig },
     TestProxyV2 { proxy: ProxyServerConfig },
+    TestProxyV3 { proxy: ProxyServerConfig },
     SaveRule {
         rule: AppRule,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2114,9 +2116,11 @@ impl IpcRequest {
             // Custom standalone proxies (engine additionally guards rule-bound updates/deletes)
             | Self::SaveProxy { .. }
             | Self::SaveProxyV2 { .. }
+            | Self::SaveProxyV3 { .. }
             | Self::DeleteProxy { .. }
             | Self::TestProxy { .. }
             | Self::TestProxyV2 { .. }
+            | Self::TestProxyV3 { .. }
             // Non-privileged mihomo settings patch (atomically merged inside lifecycle_lock)
             | Self::SaveUserMihomoConfig { .. }
             // Scoped read-only telemetry (engine restricts events to Mixed Port and redacts AppRule details in traffic stats)

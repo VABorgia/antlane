@@ -857,15 +857,17 @@ fn build_custom_node_summary(map: &Mapping, mihomo_type: &str, tls: bool) -> Opt
         .filter(|s| !s.is_empty() && s != "tcp")
     {
         let label = match net.as_str() {
-            "ws" => "WS".to_string(),
-            "grpc" => "gRPC".to_string(),
-            "h2" => "H2".to_string(),
-            "http" => "HTTP".to_string(),
-            "httpupgrade" => "HTTPUpgrade".to_string(),
-            "xhttp" => "xHTTP".to_string(),
-            other => other.to_ascii_uppercase(),
+            "ws" => Some("WS"),
+            "grpc" => Some("gRPC"),
+            "h2" => Some("H2"),
+            "http" => Some("HTTP"),
+            "httpupgrade" => Some("HTTPUpgrade"),
+            "xhttp" => Some("xHTTP"),
+            _ => None,
         };
-        parts.push(label);
+        if let Some(l) = label {
+            parts.push(l.to_string());
+        }
     }
 
     if let Some(flow) = mapping_get_ci_val(map, "flow")
@@ -883,7 +885,25 @@ fn build_custom_node_summary(map: &Mapping, mihomo_type: &str, tls: bool) -> Opt
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
     {
-        parts.push(obfs.to_string());
+        // Never copy raw `obfs` values into non-sensitive summaries (Hysteria 1 uses `obfs`
+        // as a secret obfuscation password).
+        let label = if mihomo_type == "hysteria" {
+            "OBFS"
+        } else if mihomo_type == "hysteria2" {
+            if obfs.eq_ignore_ascii_case("salamander") {
+                "Salamander"
+            } else {
+                "OBFS"
+            }
+        } else {
+            match obfs.to_ascii_lowercase().as_str() {
+                "tls" => "TLS",
+                "http" => "HTTP",
+                "salamander" => "Salamander",
+                _ => "OBFS",
+            }
+        };
+        parts.push(label.to_string());
     }
 
     if parts.is_empty() {
@@ -1848,6 +1868,37 @@ ws-opts:
         let wg_bad = "name: WG\ntype: wireguard\nserver: 1.1.1.1\nport: 51820\nprivate-key: C:\\Windows\\secret.key\n";
         let p_wg_bad = parse_single_custom_proxy_input(wg_bad).unwrap();
         assert!(!p_wg_bad.normalized_yaml.contains("secret.key"));
+    }
+
+    #[test]
+    fn p1_3_summary_uses_fixed_allowlist_and_never_leaks_hysteria1_obfs_secret() {
+        let hy1_yaml = r#"
+name: Hy1Secret
+type: hysteria
+server: hy1.example.com
+port: 443
+auth-str: secret-auth
+obfs: super-secret-obfs-pw
+network: custom-secret-net
+"#;
+        let preview = parse_single_custom_proxy_input(hy1_yaml).unwrap();
+        assert_eq!(preview.mihomo_type, "hysteria");
+        let summary = preview.summary.as_deref().unwrap_or("");
+        assert!(summary.contains("OBFS"), "expected static OBFS label, got: {summary}");
+        assert!(!summary.contains("super-secret-obfs-pw"), "summary leaked Hysteria 1 obfs secret: {summary}");
+        assert!(!summary.contains("custom-secret-net"), "summary leaked unrecognized network value: {summary}");
+
+        let hy2_yaml = r#"
+name: Hy2Salamander
+type: hysteria2
+server: hy2.example.com
+port: 443
+password: secret-pw
+obfs: salamander
+obfs-password: secret-salamander-pw
+"#;
+        let p2 = parse_single_custom_proxy_input(hy2_yaml).unwrap();
+        assert_eq!(p2.summary.as_deref(), Some("QUIC · Salamander"));
     }
 
     fn encode_test_b64(bytes: &[u8]) -> String {
