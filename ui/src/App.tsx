@@ -101,7 +101,7 @@ import {
   type PostCompletionPoller,
   type SingleFlightRunner,
 } from "./pollingHelpers";
-import { useTheme } from "./theme";
+import { isThemePalette, useTheme } from "./theme";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MIN_WIDTH,
@@ -285,7 +285,7 @@ function resolveSubTabKeyForView(
 export default function App() {
   const [page, setPage] = useState<NavPage>("dashboard");
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
-  const { themeMode, setThemeMode } = useTheme();
+  const { themeMode, setThemeMode, themePalette, setThemePalette } = useTheme();
   const { locale, setLocale, t } = useI18n();
 
   useEffect(() => {
@@ -2503,6 +2503,9 @@ export default function App() {
       ) {
         setThemeMode(prefs.theme_mode);
       }
+      if (isThemePalette(prefs.theme_palette)) {
+        setThemePalette(prefs.theme_palette);
+      }
       if (typeof prefs.auto_check_update === "boolean") {
         handleToggleAutoCheckUpdate(prefs.auto_check_update);
       }
@@ -4339,6 +4342,8 @@ export default function App() {
               setLocale={setLocale}
               themeMode={themeMode}
               setThemeMode={setThemeMode}
+              themePalette={themePalette}
+              setThemePalette={setThemePalette}
               workspaceWidth={workspaceWidth}
               onSetWorkspaceWidth={handleSetWorkspaceWidth}
               mihomoPending={mihomoPending}

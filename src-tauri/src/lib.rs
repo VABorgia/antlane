@@ -2303,6 +2303,11 @@ fn set_window_theme(app: tauri::AppHandle, mode: String) -> Result<String, Strin
 }
 
 #[tauri::command]
+fn set_window_theme_palette(app: tauri::AppHandle, palette: String) -> String {
+    tray::set_window_theme_palette(&app, &palette)
+}
+
+#[tauri::command]
 fn is_window_mica_active(app: tauri::AppHandle) -> bool {
     app.state::<tray::AppLifecycleState>().is_mica_active()
 }
@@ -2431,6 +2436,7 @@ struct UiPrefsSummary {
     lightweight_mode: bool,
     locale: String,
     theme_mode: String,
+    theme_palette: String,
 }
 
 #[tauri::command]
@@ -2441,6 +2447,7 @@ fn get_ui_prefs(app: tauri::AppHandle) -> UiPrefsSummary {
         lightweight_mode: lifecycle.lightweight_mode(),
         locale: lifecycle.locale().as_tag().to_string(),
         theme_mode: lifecycle.theme_mode(),
+        theme_palette: lifecycle.theme_palette(),
     }
 }
 
@@ -2985,6 +2992,7 @@ pub fn run() {
             install_service_elevated,
             uninstall_service_elevated,
             set_window_theme,
+            set_window_theme_palette,
             is_window_mica_active,
             window_start_dragging,
             window_minimize,

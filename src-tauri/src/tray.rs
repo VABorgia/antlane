@@ -861,6 +861,7 @@ pub struct AppLifecycleState {
     window_generation: AtomicU64,
     locale: Mutex<AppLocale>,
     theme_mode: Mutex<String>,
+    theme_palette: Mutex<String>,
     window_bounds: Mutex<Option<SavedWindowBounds>>,
     last_saved_prefs: Mutex<Option<DesktopUiPrefs>>,
     prefs_save_lock: Mutex<()>,
@@ -888,6 +889,7 @@ impl AppLifecycleState {
             window_generation: AtomicU64::new(0),
             locale: Mutex::new(AppLocale::En),
             theme_mode: Mutex::new("system".to_string()),
+            theme_palette: Mutex::new(ui_prefs::DEFAULT_THEME_PALETTE.to_string()),
             window_bounds: Mutex::new(None),
             last_saved_prefs: Mutex::new(None),
             prefs_save_lock: Mutex::new(()),
@@ -950,6 +952,13 @@ impl AppLifecycleState {
             .unwrap_or("system")
             .to_string();
         self.set_theme_mode(theme);
+        let palette = prefs
+            .theme_palette
+            .as_deref()
+            .map(ui_prefs::normalize_theme_palette)
+            .unwrap_or(ui_prefs::DEFAULT_THEME_PALETTE)
+            .to_string();
+        self.set_theme_palette(palette);
         self.set_lightweight_mode(prefs.lightweight_mode.unwrap_or(true));
         self.set_desktop_notifications_enabled(prefs.desktop_notifications_enabled.unwrap_or(true));
 
@@ -959,6 +968,7 @@ impl AppLifecycleState {
         if let Ok(mut guard) = self.last_saved_prefs.lock() {
             let has_persisted = prefs.locale.is_some()
                 || prefs.theme_mode.is_some()
+                || prefs.theme_palette.is_some()
                 || prefs.window_bounds.is_some()
                 || prefs.lightweight_mode.is_some()
                 || prefs.desktop_notifications_enabled.is_some();
@@ -1074,6 +1084,20 @@ impl AppLifecycleState {
         }
     }
 
+    pub fn theme_palette(&self) -> String {
+        self.theme_palette
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| ui_prefs::DEFAULT_THEME_PALETTE.to_string())
+    }
+
+    pub fn set_theme_palette(&self, palette: String) {
+        let normalized = ui_prefs::normalize_theme_palette(&palette).to_string();
+        if let Ok(mut guard) = self.theme_palette.lock() {
+            *guard = normalized;
+        }
+    }
+
     pub fn reset_nav_listener(&self) {
         if let Ok(mut guard) = self.nav_state.lock() {
             guard.listener_ready = false;
@@ -1140,6 +1164,7 @@ impl AppLifecycleState {
         DesktopUiPrefs {
             locale: Some(self.locale().as_tag().to_string()),
             theme_mode: Some(self.theme_mode()),
+            theme_palette: Some(self.theme_palette()),
             window_bounds,
             lightweight_mode: Some(self.lightweight_mode()),
             desktop_notifications_enabled: Some(self.desktop_notifications_enabled()),
@@ -1347,6 +1372,7 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
 
     let locale = lifecycle.locale();
     let theme_mode = lifecycle.theme_mode();
+    let theme_palette = lifecycle.theme_palette();
     let saved_bounds = lifecycle.window_bounds.lock().ok().and_then(|g| *g);
     let use_mica = ui_prefs::supports_windows_mica();
     lifecycle.set_mica_active(use_mica);
@@ -1379,10 +1405,15 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
         if use_mica {
             builder = builder
                 .transparent(true)
-                .effects(ui_prefs::resolve_mica_effects(&theme_mode))
-                .initialization_script(ui_prefs::MICA_INIT_SCRIPT);
+                .effects(ui_prefs::resolve_mica_effects(&theme_mode));
         } else {
-            builder = builder.background_color(ui_prefs::resolve_background_color(&theme_mode));
+            builder = builder.background_color(ui_prefs::resolve_background_color_for_palette(
+                &theme_mode,
+                &theme_palette,
+            ));
+        }
+        if let Some(init_script) = ui_prefs::build_window_init_script(use_mica, &theme_palette) {
+            builder = builder.initialization_script(init_script);
         }
         match builder.build() {
             Ok(win) => {
@@ -1517,9 +1548,29 @@ pub fn set_window_theme_mode(app: &AppHandle, mode: &str) {
         if lifecycle.is_mica_active() {
             let _ = win.set_effects(ui_prefs::resolve_mica_effects(normalized));
         } else {
-            let _ = win.set_background_color(Some(ui_prefs::resolve_background_color(normalized)));
+            let _ = win.set_background_color(Some(ui_prefs::resolve_background_color_for_palette(
+                normalized,
+                &lifecycle.theme_palette(),
+            )));
         }
     }
+}
+
+pub fn set_window_theme_palette(app: &AppHandle, palette: &str) -> String {
+    let normalized = ui_prefs::normalize_theme_palette(palette);
+    let lifecycle = app.state::<AppLifecycleState>();
+    lifecycle.set_theme_palette(normalized.to_string());
+    persist_prefs_if_changed(app, &lifecycle);
+
+    if let Some(win) = app.get_webview_window("main") {
+        if !lifecycle.is_mica_active() {
+            let _ = win.set_background_color(Some(ui_prefs::resolve_background_color_for_palette(
+                &lifecycle.theme_mode(),
+                normalized,
+            )));
+        }
+    }
+    normalized.to_string()
 }
 
 pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> Result<bool, String> {
@@ -3531,6 +3582,7 @@ mod tests {
         let initial = DesktopUiPrefs {
             locale: Some("zh-CN".to_string()),
             theme_mode: Some("dark".to_string()),
+            theme_palette: Some("default".to_string()),
             window_bounds: Some(SavedWindowBounds {
                 x: 100,
                 y: 100,
@@ -3568,19 +3620,31 @@ mod tests {
         assert_eq!(dirty_lw.lightweight_mode, Some(false));
         state.mark_prefs_saved(dirty_lw);
         assert_eq!(state.dirty_prefs(), None);
+
+        state.set_theme_palette("atelier".to_string());
+        assert_eq!(state.theme_palette(), "atelier");
+        let dirty_palette = state
+            .dirty_prefs()
+            .expect("theme_palette change should be dirty");
+        assert_eq!(dirty_palette.theme_palette.as_deref(), Some("atelier"));
+        state.mark_prefs_saved(dirty_palette);
+        assert_eq!(state.dirty_prefs(), None);
     }
 
     #[test]
     fn lightweight_mode_defaults_to_true_for_fresh_and_legacy_prefs() {
         let fresh = AppLifecycleState::new();
         assert!(fresh.lightweight_mode());
+        assert_eq!(fresh.theme_palette(), "default");
 
         fresh.init_from_prefs(&DesktopUiPrefs::default());
         assert!(fresh.lightweight_mode());
+        assert_eq!(fresh.theme_palette(), "default");
 
         let legacy = DesktopUiPrefs {
             locale: Some("en".to_string()),
             theme_mode: Some("system".to_string()),
+            theme_palette: None,
             window_bounds: None,
             lightweight_mode: None,
             desktop_notifications_enabled: None,
@@ -3588,6 +3652,7 @@ mod tests {
         fresh.init_from_prefs(&legacy);
         assert!(fresh.lightweight_mode());
         assert!(fresh.desktop_notifications_enabled());
+        assert_eq!(fresh.theme_palette(), "default");
 
         let disabled = DesktopUiPrefs {
             lightweight_mode: Some(false),
@@ -3639,6 +3704,7 @@ mod tests {
         let initial = DesktopUiPrefs {
             locale: Some("zh-CN".to_string()),
             theme_mode: Some("system".to_string()),
+            theme_palette: Some("default".to_string()),
             window_bounds: None,
             lightweight_mode: Some(true),
             desktop_notifications_enabled: Some(true),

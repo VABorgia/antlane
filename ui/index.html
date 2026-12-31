@@ -21,6 +21,15 @@
                 : "light";
           document.documentElement.dataset.theme = resolved;
           document.documentElement.style.colorScheme = resolved;
+          var savedPalette =
+            localStorage.getItem("antlane.theme_palette") ||
+            window.__ANTLANE_PALETTE__ ||
+            "default";
+          if (savedPalette === "atelier") {
+            document.documentElement.dataset.palette = "atelier";
+          } else {
+            delete document.documentElement.dataset.palette;
+          }
           var savedWidth = localStorage.getItem("antlane.workspace_width");
           if (
             savedWidth === "narrow" ||
