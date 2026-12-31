@@ -14,7 +14,7 @@ import {
   SIDEBAR_MIN_WIDTH,
   clampSidebarWidthToRange,
   resolveSidebarResizeEnd,
-  resolveSidebarResizeKeyboardWidth,
+  resolveSidebarResizeKeyboardAction,
   type SidebarResizeEndReason,
   type SidebarResizeSession,
 } from "../sidebarState";
@@ -309,7 +309,15 @@ export function Sidebar({
   const canResize = Boolean(onResizeWidth || onCommitWidth || onResetWidth);
 
   const handleResizePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (collapsed || !onResizeWidth || e.button !== 0) return;
+    if (
+      collapsed ||
+      !onResizeWidth ||
+      e.button !== 0 ||
+      e.isPrimary === false ||
+      dragRef.current
+    ) {
+      return;
+    }
     e.preventDefault();
     e.currentTarget.setPointerCapture?.(e.pointerId);
     const renderedWidth = asideRef.current?.getBoundingClientRect().width;
@@ -351,19 +359,23 @@ export function Sidebar({
   };
 
   const handleResizeKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const next = resolveSidebarResizeKeyboardWidth(
+    const result = resolveSidebarResizeKeyboardAction(
       e.key,
       width,
       minWidth,
       maxWidth,
       e.shiftKey,
     );
-    if (next === null) return;
+    if (result === null) return;
     e.preventDefault();
-    if (e.key === "Home" && onResetWidth) {
-      onResetWidth();
-    } else {
-      (onCommitWidth ?? onResizeWidth)?.(next);
+    if (result.action === "reset") {
+      if (onResetWidth) {
+        onResetWidth();
+      } else {
+        (onCommitWidth ?? onResizeWidth)?.(minWidth);
+      }
+    } else if (result.action === "commit") {
+      (onCommitWidth ?? onResizeWidth)?.(result.width);
     }
   };
 

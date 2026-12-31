@@ -150,6 +150,35 @@ export function resolveSidebarResizeKeyboardWidth(
   }
 }
 
+export type SidebarResizeKeyboardAction =
+  | { action: "commit"; width: number }
+  | { action: "reset" }
+  | { action: "noop" };
+
+export function resolveSidebarResizeKeyboardAction(
+  key: string,
+  currentWidth: number,
+  minWidth: number,
+  maxWidth: number,
+  shiftKey = false,
+): SidebarResizeKeyboardAction | null {
+  const next = resolveSidebarResizeKeyboardWidth(
+    key,
+    currentWidth,
+    minWidth,
+    maxWidth,
+    shiftKey,
+  );
+  if (next === null) return null;
+  if (key === "Home") {
+    return { action: "reset" };
+  }
+  if (next === Math.round(currentWidth)) {
+    return { action: "noop" };
+  }
+  return { action: "commit", width: next };
+}
+
 export function readStoredSidebarCollapsed(
   storage?: Pick<Storage, "getItem"> | null,
 ): boolean {

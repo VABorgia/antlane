@@ -46,6 +46,7 @@ before(async () => {
           readStoredSidebarWidth,
           resolveMaxSidebarWidth,
           resolveSidebarResizeEnd,
+          resolveSidebarResizeKeyboardAction,
           resolveSidebarResizeKeyboardWidth,
           shouldHandleSidebarToggleShortcut,
           writeStoredSidebarCollapsed,
@@ -350,6 +351,42 @@ describe("sidebarState helpers", () => {
     assert.equal(mod.resolveSidebarResizeKeyboardWidth("Home", 300, 232, 360, false), 232);
     assert.equal(mod.resolveSidebarResizeKeyboardWidth("End", 250, 232, 360, false), 360);
     assert.equal(mod.resolveSidebarResizeKeyboardWidth("Enter", 250, 232, 360, false), null);
+  });
+
+  it("avoids overwriting stored width on keyboard no-op in narrow viewports and guards concurrent pointers", () => {
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("ArrowRight", 292, 232, 292, false),
+      { action: "noop" },
+    );
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("End", 292, 232, 292, false),
+      { action: "noop" },
+    );
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("Home", 292, 232, 292, false),
+      { action: "reset" },
+    );
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("ArrowLeft", 292, 232, 292, false),
+      { action: "commit", width: 276 },
+    );
+    assert.equal(
+      mod.resolveSidebarResizeKeyboardAction("Enter", 292, 232, 292, false),
+      null,
+    );
+
+    const sidebarSource = fs.readFileSync(
+      path.join(uiRoot, "src", "components", "Sidebar.tsx"),
+      "utf8",
+    );
+    assert.match(
+      sidebarSource,
+      /const handleResizePointerDown[\s\S]*?dragRef\.current/,
+    );
+    assert.match(
+      sidebarSource,
+      /const handleResizePointerDown[\s\S]*?e\.isPrimary\s*===\s*false/,
+    );
   });
 
   it("matches Ctrl+B / Cmd+B only outside editable elements", () => {
