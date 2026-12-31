@@ -8418,6 +8418,11 @@ html[data-theme="light"][data-mica="on"] .titlebar-sidebar-toggle:hover {
   color: var(--lane-block);
 }
 
+.lane-card-split-item.is-unknown {
+  color: var(--muted);
+  font-weight: 500;
+}
+
 .lane-card-row dd.is-lane {
   color: var(--lane-c);
 }

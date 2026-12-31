@@ -1944,7 +1944,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(/class="lane-node is-direct[\s\S]*?>RealDirectApp</.test(html));
   });
 
-  it("resolveLiveLaneConnectionSplit attributes unknown counts and respects overrides", () => {
+  it("resolveLiveLaneConnectionSplit preserves unknown on modern payloads and falls back for legacy", () => {
     const baseLane = {
       id: "r1",
       rule_key: "r1",
@@ -1959,32 +1959,78 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       outbound_kind: "proxy",
     };
 
-    // Mixed proxy + direct + unknown -> unknown goes to target ("proxy").
+    // Modern payload: unknown stays separate (NOT folded into proxy/direct/block).
     assert.deepEqual(
       mod.resolveLiveLaneConnectionSplit({
         lane: {
           ...baseLane,
-          proxied_connections: 5,
-          direct_connections: 2,
+          active_connections: 5,
+          proxied_connections: 2,
+          direct_connections: 1,
           blocked_connections: 1,
+          outbound_kind: "direct",
+        },
+        active: true,
+        target: "direct",
+      }),
+      { total: 5, proxied: 2, direct: 1, blocked: 1, unknown: 1 },
+    );
+
+    // Modern payload: blocked + unknown stays distinct.
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: {
+          ...baseLane,
+          active_connections: 5,
+          proxied_connections: 0,
+          direct_connections: 0,
+          blocked_connections: 1,
+          outbound_kind: "block",
+        },
+        active: true,
+        target: "block",
+      }),
+      { total: 5, proxied: 0, direct: 0, blocked: 1, unknown: 4 },
+    );
+
+    // Modern stale snapshot: all 5 remain unknown (NOT inferred as proxy).
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: {
+          ...baseLane,
+          active_connections: 5,
+          proxied_connections: 0,
+          direct_connections: 0,
+          blocked_connections: 0,
+          outbound: null,
+          outbound_kind: "unknown",
         },
         active: true,
         target: "proxy",
       }),
-      { total: 10, proxied: 7, direct: 2, blocked: 1 },
+      { total: 5, proxied: 0, direct: 0, blocked: 0, unknown: 5 },
     );
 
-    // Legacy payload without split fields falls back to target.
+    // Legacy payload without split fields falls back to target with unknown: 0.
     assert.deepEqual(
       mod.resolveLiveLaneConnectionSplit({
         lane: { ...baseLane, active_connections: 4 },
         active: true,
         target: "direct",
       }),
-      { total: 4, proxied: 0, direct: 4, blocked: 0 },
+      { total: 4, proxied: 0, direct: 4, blocked: 0, unknown: 0 },
     );
 
-    // forceBlocked / forceDirect override live counts.
+    // forceProxied / forceBlocked / forceDirect override live counts.
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: { ...baseLane, proxied_connections: 0, direct_connections: 0 },
+        active: true,
+        target: "proxy",
+        forceProxied: true,
+      }),
+      { total: 10, proxied: 10, direct: 0, blocked: 0, unknown: 0 },
+    );
     assert.deepEqual(
       mod.resolveLiveLaneConnectionSplit({
         lane: { ...baseLane, proxied_connections: 8, direct_connections: 2 },
@@ -1992,7 +2038,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         target: "block",
         forceBlocked: true,
       }),
-      { total: 10, proxied: 0, direct: 0, blocked: 10 },
+      { total: 10, proxied: 0, direct: 0, blocked: 10, unknown: 0 },
     );
     assert.deepEqual(
       mod.resolveLiveLaneConnectionSplit({
@@ -2001,7 +2047,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         target: "direct",
         forceDirect: true,
       }),
-      { total: 10, proxied: 0, direct: 10, blocked: 0 },
+      { total: 10, proxied: 0, direct: 10, blocked: 0, unknown: 0 },
     );
 
     // Inactive held lane returns all zeros.
@@ -2011,7 +2057,7 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
         active: false,
         target: "proxy",
       }),
-      { total: 0, proxied: 0, direct: 0, blocked: 0 },
+      { total: 0, proxied: 0, direct: 0, blocked: 0, unknown: 0 },
     );
   });
 
@@ -2196,6 +2242,157 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(!pureBlockHtml.includes('lane-sub-count is-proxy'));
     assert.ok(!pureBlockHtml.includes('lane-sub-count is-direct'));
     assert.ok(pureBlockHtml.includes("2 条连接 · 拦截"));
+
+    // Mixed confirmed + unknown renders only confirmed counts (does NOT inflate direct to 2).
+    const mixedWithUnknownHtml = renderDash(
+      [
+        {
+          id: "r-mu",
+          rule_key: "r-mu",
+          rule_name: "MixedUnknown",
+          app_name: "MixedUnknown",
+          exe_path: "C:\\MixedUnknown.exe",
+          kill_switch: false,
+          active_connections: 5,
+          proxied_connections: 2,
+          direct_connections: 1,
+          blocked_connections: 1,
+          upload_bytes: 10,
+          download_bytes: 20,
+          outbound: "HK-01",
+          outbound_kind: "direct",
+        },
+      ],
+      [mkRule("r-mu", "MixedUnknown")],
+    );
+    assert.ok(mixedWithUnknownHtml.includes('lane-sub-count is-proxy"><span class="lane-sub-dot is-proxy" aria-hidden="true"></span><span class="mono">2</span>'));
+    assert.ok(mixedWithUnknownHtml.includes('lane-sub-count is-direct"><span class="lane-sub-dot is-direct" aria-hidden="true"></span><span class="mono">1</span>'));
+    assert.ok(mixedWithUnknownHtml.includes('<span class="lane-sub-target">HK-01</span>'));
+
+    // Blocked + unknown falls back to neutral "5 条连接" (NOT "5 条连接 · 拦截").
+    const blockedWithUnknownHtml = renderDash(
+      [
+        {
+          id: "r-bu",
+          rule_key: "r-bu",
+          rule_name: "BlockUnknown",
+          app_name: "BlockUnknown",
+          exe_path: "C:\\BlockUnknown.exe",
+          kill_switch: false,
+          active_connections: 5,
+          proxied_connections: 0,
+          direct_connections: 0,
+          blocked_connections: 1,
+          upload_bytes: 0,
+          download_bytes: 0,
+          outbound: null,
+          outbound_kind: "block",
+        },
+      ],
+      [mkRule("r-bu", "BlockUnknown")],
+    );
+    assert.ok(!blockedWithUnknownHtml.includes("lane-sub-count is-proxy"));
+    assert.ok(!blockedWithUnknownHtml.includes("lane-sub-count is-direct"));
+    assert.ok(blockedWithUnknownHtml.includes("5 条连接"));
+    assert.ok(!blockedWithUnknownHtml.includes("5 条连接 · 拦截"));
+
+    // Stale snapshot (all unknown) renders neutral "5 条连接 · ProxyGroup" without green dot.
+    const staleHtml = renderDash(
+      [
+        {
+          id: "r-stale",
+          rule_key: "r-stale",
+          rule_name: "StaleApp",
+          app_name: "StaleApp",
+          exe_path: "C:\\StaleApp.exe",
+          kill_switch: false,
+          active_connections: 5,
+          proxied_connections: 0,
+          direct_connections: 0,
+          blocked_connections: 0,
+          upload_bytes: 10,
+          download_bytes: 20,
+          outbound: null,
+          outbound_kind: "unknown",
+        },
+      ],
+      [mkRule("r-stale", "StaleApp")],
+    );
+    assert.ok(!staleHtml.includes("lane-sub-count is-proxy"));
+    assert.ok(!staleHtml.includes("lane-sub-count is-direct"));
+    assert.ok(staleHtml.includes("5 条连接 · ProxyGroup"));
+
+    // External custom proxy rule renders confirmed green dot + custom proxy name.
+    const customProxyId = "11111111-1111-4111-8111-111111111111";
+    const extHtml = renderToStaticMarkup(
+      React.createElement(mod.DashboardPage, {
+        status: makeStatus({
+          mihomo: {
+            enabled: true,
+            running: true,
+            config: { enabled: true, mode: "rule", mixed_port_enabled: false, mixed_port: 7890 },
+          },
+          config: {
+            engine_enabled: true,
+            proxies: [{ id: customProxyId, name: "MySocks5", protocol: "socks5", host: "127.0.0.1", port: 1080 }],
+            rules: [
+              {
+                id: "r-ext",
+                name: "ExtApp",
+                enabled: true,
+                match_mode: "executable_path",
+                pattern: "C:\\ExtApp.exe",
+                include_children: false,
+                kill_switch: false,
+                action: { type: "proxy", proxy_id: customProxyId },
+              },
+            ],
+          },
+          live_apps: [
+            {
+              id: "r-ext",
+              rule_key: "r-ext",
+              rule_name: "ExtApp",
+              app_name: "ExtApp",
+              exe_path: "C:\\ExtApp.exe",
+              kill_switch: false,
+              active_connections: 3,
+              proxied_connections: 0,
+              direct_connections: 0,
+              blocked_connections: 0,
+              upload_bytes: 0,
+              download_bytes: 0,
+              outbound: null,
+              outbound_kind: "unknown",
+            },
+          ],
+        }),
+        serviceOffline: false,
+        adminUnavailable: false,
+        isStartingService: false,
+        isElevated: true,
+        protectState: "ok",
+        profiles: [],
+        proxiesSnapshot: null,
+        trafficHistory: [],
+        mihomoPending: false,
+        locale: "zh-CN",
+        exitIpInfo: null,
+        exitIpLoading: false,
+        exitIpError: null,
+        aiExitProbes: null,
+        aiProbesLoading: false,
+        onRefreshExitIp: () => {},
+        t,
+        onToggleEngine: () => {},
+        onStartDaemon: () => {},
+        onSaveMihomoPatch: () => {},
+        onSetMihomoMode: () => {},
+        onNavigate: () => {},
+      }),
+    );
+    assert.ok(extHtml.includes('lane-sub-count is-proxy"><span class="lane-sub-dot is-proxy" aria-hidden="true"></span><span class="mono">3</span>'));
+    assert.ok(extHtml.includes('<span class="lane-sub-target">MySocks5</span>'));
   });
 
   it("RulesPage unifies WFP block protection labels and tooltips across outbound and kill switch columns", () => {

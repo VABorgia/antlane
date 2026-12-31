@@ -323,6 +323,63 @@ fn should_replace_best_proxy(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveFlowSummary {
+    conn_count: usize,
+    proxied_count: usize,
+    direct_count: usize,
+    blocked_count: usize,
+    best_bytes: u64,
+    best_outbound: FlowLiveOutbound,
+    best_proxy: Option<(u64, String)>,
+}
+
+impl LiveFlowSummary {
+    fn single(conn_bytes: u64, outbound: FlowLiveOutbound) -> Self {
+        let mut summary = Self {
+            conn_count: 0,
+            proxied_count: 0,
+            direct_count: 0,
+            blocked_count: 0,
+            best_bytes: 0,
+            best_outbound: FlowLiveOutbound::Unknown,
+            best_proxy: None,
+        };
+        summary.add_conn(conn_bytes, outbound);
+        summary
+    }
+
+    fn add_conn(&mut self, conn_bytes: u64, outbound: FlowLiveOutbound) {
+        let is_first = self.conn_count == 0;
+        self.conn_count += 1;
+        match &outbound {
+            FlowLiveOutbound::Proxy(name) => {
+                self.proxied_count += 1;
+                if should_replace_best_proxy(
+                    self.best_proxy.as_ref().map(|(b, n)| (*b, n.as_str())),
+                    conn_bytes,
+                    name.as_str(),
+                ) {
+                    self.best_proxy = Some((conn_bytes, name.clone()));
+                }
+            }
+            FlowLiveOutbound::Direct => self.direct_count += 1,
+            FlowLiveOutbound::Block => self.blocked_count += 1,
+            FlowLiveOutbound::Unknown => {}
+        }
+        if is_first
+            || should_replace_live_outbound(
+                Some((self.best_bytes, &self.best_outbound)),
+                conn_bytes,
+                &outbound,
+            )
+        {
+            self.best_bytes = conn_bytes;
+            self.best_outbound = outbound;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct RoutingContext {
     mihomo_mode: MihomoMode,
@@ -377,6 +434,7 @@ struct ActiveRelayFlow {
     connection_counted: AtomicBool,
     udp_seen_by_mihomo: AtomicBool,
     outbound: RwLock<Option<FlowOutbound>>,
+    external_proxy_name: RwLock<Option<String>>,
     commit_lock: Mutex<()>,
 }
 
@@ -430,6 +488,10 @@ impl FlowTrafficGuard {
     pub fn add_down(&self, bytes: u64) {
         self.flow.counters.add_down(bytes);
     }
+
+    pub fn mark_external_proxy(&self, proxy_name: impl Into<String>) {
+        *self.flow.external_proxy_name.write().unwrap() = Some(proxy_name.into());
+    }
 }
 
 impl Drop for FlowTrafficGuard {
@@ -455,7 +517,7 @@ pub struct TrafficStatsCollector {
     profile_names: RwLock<HashMap<Uuid, String>>,
     next_flow_id: AtomicU64,
     clear_epoch: AtomicU64,
-    live_outbounds: RwLock<HashMap<u64, FlowLiveOutbound>>,
+    live_outbounds: RwLock<HashMap<u64, LiveFlowSummary>>,
     dirty: AtomicBool,
     persist_state: Mutex<TrafficPersistState>,
 }
@@ -608,6 +670,7 @@ impl TrafficStatsCollector {
             connection_counted: AtomicBool::new(false),
             udp_seen_by_mihomo: AtomicBool::new(false),
             outbound: RwLock::new(None),
+            external_proxy_name: RwLock::new(None),
             commit_lock: Mutex::new(()),
         });
         self.live_flows.insert(flow_id, Arc::clone(&flow));
@@ -654,24 +717,35 @@ impl TrafficStatsCollector {
     }
 
     pub(crate) fn live_counts_at(&self, now: Instant) -> (Option<usize>, usize) {
+        let (mixed_count, live_snap_stale) = {
+            let state = self.mixed_live_state.lock().unwrap();
+            let mixed_stale = Self::is_mixed_state_stale(&state, now);
+            let snap_stale = state.last_success_at.is_some_and(|ts| {
+                now.saturating_duration_since(ts) >= MIXED_LIVE_SNAPSHOT_STALE_AFTER
+            });
+            (if mixed_stale { None } else { Some(state.count) }, snap_stale)
+        };
+        let live_outbounds = self.live_outbounds.read().unwrap();
         let mut active_relay_conns = 0usize;
         let mut apps: HashSet<String> = HashSet::new();
         for entry in self.live_flows.iter() {
-            active_relay_conns += 1;
-            let app_key = entry.value().app_key.as_str();
+            let flow = entry.value();
+            let is_external = flow.external_proxy_name.read().unwrap().is_some();
+            let count = if !is_external && !live_snap_stale {
+                live_outbounds
+                    .get(&flow.flow_id)
+                    .map(|s| s.conn_count)
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            active_relay_conns += count;
+            let app_key = flow.app_key.as_str();
             if !app_key.is_empty() {
                 apps.insert(app_key.to_string());
             }
         }
-        let mixed_count = {
-            let state = self.mixed_live_state.lock().unwrap();
-            let stale = Self::is_mixed_state_stale(&state, now);
-            if stale {
-                None
-            } else {
-                Some(state.count)
-            }
-        };
+        drop(live_outbounds);
         (mixed_count.map(|m| active_relay_conns + m), apps.len())
     }
 
@@ -726,14 +800,7 @@ impl TrafficStatsCollector {
             let up = flow.counters.up.load(Ordering::Relaxed);
             let down = flow.counters.down.load(Ordering::Relaxed);
             let flow_bytes = up.saturating_add(down);
-            let live_out = if live_snap_stale {
-                FlowLiveOutbound::Unknown
-            } else {
-                live_outbounds
-                    .get(&flow.flow_id)
-                    .cloned()
-                    .unwrap_or(FlowLiveOutbound::Unknown)
-            };
+            let external_proxy = flow.external_proxy_name.read().unwrap().clone();
 
             let (lane, best_out, best_proxy) = lanes.entry(id.clone()).or_insert_with(|| {
                 (
@@ -758,22 +825,6 @@ impl TrafficStatsCollector {
                     None,
                 )
             });
-            lane.active_connections += 1;
-            match &live_out {
-                FlowLiveOutbound::Proxy(name) => {
-                    lane.proxied_connections += 1;
-                    if should_replace_best_proxy(
-                        best_proxy.as_ref().map(|(b, n)| (*b, n.as_str())),
-                        flow_bytes,
-                        name.as_str(),
-                    ) {
-                        *best_proxy = Some((flow_bytes, name.clone()));
-                    }
-                }
-                FlowLiveOutbound::Direct => lane.direct_connections += 1,
-                FlowLiveOutbound::Block => lane.blocked_connections += 1,
-                FlowLiveOutbound::Unknown => {}
-            }
             lane.upload_bytes = lane.upload_bytes.saturating_add(up);
             lane.download_bytes = lane.download_bytes.saturating_add(down);
             lane.kill_switch |= flow.kill_switch;
@@ -786,12 +837,78 @@ impl TrafficStatsCollector {
             if lane.mihomo_target.is_none() && flow.mihomo_target.is_some() {
                 lane.mihomo_target = flow.mihomo_target.clone();
             }
-            if should_replace_live_outbound(
-                best_out.as_ref().map(|(b, v)| (*b, v)),
-                flow_bytes,
-                &live_out,
-            ) {
-                *best_out = Some((flow_bytes, live_out));
+
+            if let Some(ext_name) = external_proxy {
+                lane.active_connections += 1;
+                lane.proxied_connections += 1;
+                if should_replace_best_proxy(
+                    best_proxy.as_ref().map(|(b, n)| (*b, n.as_str())),
+                    flow_bytes,
+                    ext_name.as_str(),
+                ) {
+                    *best_proxy = Some((flow_bytes, ext_name.clone()));
+                }
+                let live_out = FlowLiveOutbound::Proxy(ext_name);
+                if should_replace_live_outbound(
+                    best_out.as_ref().map(|(b, v)| (*b, v)),
+                    flow_bytes,
+                    &live_out,
+                ) {
+                    *best_out = Some((flow_bytes, live_out));
+                }
+            } else if !live_snap_stale {
+                if let Some(summary) = live_outbounds.get(&flow.flow_id) {
+                    lane.active_connections += summary.conn_count;
+                    lane.proxied_connections += summary.proxied_count;
+                    lane.direct_connections += summary.direct_count;
+                    lane.blocked_connections += summary.blocked_count;
+                    let best_bytes = if summary.conn_count == 1 {
+                        flow_bytes
+                    } else {
+                        summary.best_bytes
+                    };
+                    if let Some((proxy_bytes, ref name)) = summary.best_proxy {
+                        let eff_proxy_bytes = if summary.conn_count == 1 {
+                            flow_bytes
+                        } else {
+                            proxy_bytes
+                        };
+                        if should_replace_best_proxy(
+                            best_proxy.as_ref().map(|(b, n)| (*b, n.as_str())),
+                            eff_proxy_bytes,
+                            name.as_str(),
+                        ) {
+                            *best_proxy = Some((eff_proxy_bytes, name.clone()));
+                        }
+                    }
+                    if should_replace_live_outbound(
+                        best_out.as_ref().map(|(b, v)| (*b, v)),
+                        best_bytes,
+                        &summary.best_outbound,
+                    ) {
+                        *best_out = Some((best_bytes, summary.best_outbound.clone()));
+                    }
+                } else {
+                    lane.active_connections += 1;
+                    let live_out = FlowLiveOutbound::Unknown;
+                    if should_replace_live_outbound(
+                        best_out.as_ref().map(|(b, v)| (*b, v)),
+                        flow_bytes,
+                        &live_out,
+                    ) {
+                        *best_out = Some((flow_bytes, live_out));
+                    }
+                }
+            } else {
+                lane.active_connections += 1;
+                let live_out = FlowLiveOutbound::Unknown;
+                if should_replace_live_outbound(
+                    best_out.as_ref().map(|(b, v)| (*b, v)),
+                    flow_bytes,
+                    &live_out,
+                ) {
+                    *best_out = Some((flow_bytes, live_out));
+                }
             }
         }
         drop(live_outbounds);
@@ -945,7 +1062,7 @@ impl TrafficStatsCollector {
         now: Instant,
     ) {
         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-        let mut next_live_outbounds: HashMap<u64, FlowLiveOutbound> = HashMap::new();
+        let mut next_live_outbounds: HashMap<u64, LiveFlowSummary> = HashMap::new();
         let proxies_snap = self.routing_context.read().unwrap().proxies_snap.clone();
         let profile_names = self.profile_names.read().unwrap().clone();
         let mut seen_mixed_ids = HashSet::new();
@@ -958,8 +1075,7 @@ impl TrafficStatsCollector {
         let mut wsl_down = 0u64;
         let mut wsl_live_best: Option<(u64, FlowLiveOutbound)> = None;
         let mut wsl_best_proxy: Option<(u64, String)> = None;
-        let mut udp_flow_best: HashMap<u64, (Arc<ActiveRelayFlow>, u64, FlowLiveOutbound)> =
-            HashMap::new();
+        let mut udp_flow_summaries: HashMap<u64, LiveFlowSummary> = HashMap::new();
         let mut pending_deltas: Vec<(
             String,
             String,
@@ -1113,20 +1229,11 @@ impl TrafficStatsCollector {
                         &profile_names,
                     );
                     let conn_bytes = conn.upload.saturating_add(conn.download);
-                    match udp_flow_best.get_mut(&flow.flow_id) {
-                        Some((_, cur_bytes, cur_out)) => {
-                            if should_replace_live_outbound(
-                                Some((*cur_bytes, cur_out)),
-                                conn_bytes,
-                                &live_out,
-                            ) {
-                                *cur_bytes = conn_bytes;
-                                *cur_out = live_out;
-                            }
-                        }
+                    match udp_flow_summaries.get_mut(&flow.flow_id) {
+                        Some(summary) => summary.add_conn(conn_bytes, live_out),
                         None => {
-                            udp_flow_best
-                                .insert(flow.flow_id, (Arc::clone(&flow), conn_bytes, live_out));
+                            udp_flow_summaries
+                                .insert(flow.flow_id, LiveFlowSummary::single(conn_bytes, live_out));
                         }
                     }
                     let Some(proxy_name) = classify_mihomo_chains_with_profiles(
@@ -1194,7 +1301,9 @@ impl TrafficStatsCollector {
                     &profile_names,
                 );
                 let _guard = flow.commit_lock.lock().unwrap();
-                next_live_outbounds.insert(flow.flow_id, live_out);
+                let conn_bytes = conn.upload.saturating_add(conn.download);
+                next_live_outbounds
+                    .insert(flow.flow_id, LiveFlowSummary::single(conn_bytes, live_out));
                 match classified {
                     Some(proxy_name) => {
                         let proxy_ref = proxy_name.as_ref();
@@ -1274,8 +1383,8 @@ impl TrafficStatsCollector {
             }
         }
 
-        for (flow_id, (_, _, live_out)) in udp_flow_best {
-            next_live_outbounds.insert(flow_id, live_out);
+        for (flow_id, summary) in udp_flow_summaries {
+            next_live_outbounds.insert(flow_id, summary);
         }
         *self.live_outbounds.write().unwrap() = next_live_outbounds;
         {
@@ -5098,6 +5207,80 @@ mod tests {
         assert_eq!(stale_mixed.blocked_connections, 0);
         assert_eq!(stale_mixed.outbound_kind, Some(LiveLaneOutboundKind::Unknown));
         assert_eq!(stale_mixed.outbound, None);
+    }
+
+    #[test]
+    fn live_app_lanes_expands_multiplexed_udp_and_tracks_external_proxy() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let udp_mux = collector.register_flow(
+            FlowProto::Udp,
+            Some(64300),
+            "rule-udp-mux".to_string(),
+            "BrowserUdp".to_string(),
+            r"c:\browser.exe".to_string(),
+            "browser.exe".to_string(),
+            r"C:\browser.exe".to_string(),
+            None,
+            false,
+            None,
+        );
+        udp_mux.add_up(100);
+        udp_mux.add_down(500);
+
+        let snap = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("u-mux-p", "udp", 64300, "tproxy", vec!["HK-01", "Proxy"], 20_000, 80_000),
+                make_conn("u-mux-d", "udp", 64300, "tproxy", vec!["DIRECT"], 100_000, 400_000),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap, &[], hour, now);
+
+        let lanes = collector.live_app_lanes_at(now);
+        let mux = lanes.iter().find(|l| l.rule_key == "rule-udp-mux").unwrap();
+        assert_eq!(mux.active_connections, 2);
+        assert_eq!(mux.proxied_connections, 1);
+        assert_eq!(mux.direct_connections, 1);
+        assert_eq!(mux.blocked_connections, 0);
+        assert_eq!(mux.outbound_kind, Some(LiveLaneOutboundKind::Direct));
+        assert_eq!(mux.outbound.as_deref(), Some("HK-01"));
+        assert_eq!(collector.live_counts_at(now), (Some(2), 1));
+
+        let stale_at = now + MIXED_LIVE_SNAPSHOT_STALE_AFTER + Duration::from_secs(1);
+        let stale_lanes = collector.live_app_lanes_at(stale_at);
+        let stale_mux = stale_lanes.iter().find(|l| l.rule_key == "rule-udp-mux").unwrap();
+        assert_eq!(stale_mux.active_connections, 1);
+        assert_eq!(stale_mux.proxied_connections, 0);
+        assert_eq!(stale_mux.direct_connections, 0);
+        assert_eq!(stale_mux.blocked_connections, 0);
+        assert_eq!(stale_mux.outbound_kind, Some(LiveLaneOutboundKind::Unknown));
+        assert_eq!(stale_mux.outbound, None);
+        assert_eq!(collector.live_counts_at(stale_at), (Some(1), 1));
+
+        // External custom proxy flows bypass Mihomo /connections and stay confirmed Proxy even when stale.
+        let ext = collector.register_flow(
+            FlowProto::Tcp,
+            Some(64301),
+            "rule-ext".to_string(),
+            "CustomSocks".to_string(),
+            r"c:\ext.exe".to_string(),
+            "ext.exe".to_string(),
+            r"C:\ext.exe".to_string(),
+            None,
+            false,
+            None,
+        );
+        ext.mark_external_proxy("MySocks5");
+        let ext_lanes = collector.live_app_lanes_at(stale_at);
+        let ext_lane = ext_lanes.iter().find(|l| l.rule_key == "rule-ext").unwrap();
+        assert_eq!(ext_lane.active_connections, 1);
+        assert_eq!(ext_lane.proxied_connections, 1);
+        assert_eq!(ext_lane.direct_connections, 0);
+        assert_eq!(ext_lane.blocked_connections, 0);
+        assert_eq!(ext_lane.outbound_kind, Some(LiveLaneOutboundKind::Proxy));
+        assert_eq!(ext_lane.outbound.as_deref(), Some("MySocks5"));
     }
 
     #[test]

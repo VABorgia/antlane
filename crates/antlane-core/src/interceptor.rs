@@ -6248,6 +6248,13 @@ fn ensure_wsl_udp_relay(
             false,
             None,
         );
+        if proxy.id != BUILTIN_MIHOMO_PROXY_ID {
+            traffic_guard.mark_external_proxy(if proxy.name.trim().is_empty() {
+                format!("{}:{}", proxy.host, proxy.port)
+            } else {
+                proxy.name.clone()
+            });
+        }
         let mut policy_rx = state_ref.policy_tx.subscribe();
         let relay = match Socks5UdpRelay::establish(&proxy, Duration::from_secs(4)).await {
             Ok(r) => r,
@@ -10214,6 +10221,13 @@ fn handle_outbound_ipv4_udp(
                     udp_kill_switch,
                     None,
                 );
+                if proxy.id != BUILTIN_MIHOMO_PROXY_ID {
+                    traffic_guard.mark_external_proxy(if proxy.name.trim().is_empty() {
+                        format!("{}:{}", proxy.host, proxy.port)
+                    } else {
+                        proxy.name.clone()
+                    });
+                }
                 let mut recv_raw_buf = vec![0u8; 65535 + SOCKS5_UDP_HEADER_MAX_LEN];
                 let mut send_scratch = Vec::with_capacity(1536);
                 let mut inject_pkt_buf = Vec::with_capacity(1536);
@@ -12180,6 +12194,13 @@ async fn handle_relayed_wsl_tcp(
                 false,
                 display_domain.clone(),
             );
+            if proxy.id != BUILTIN_MIHOMO_PROXY_ID {
+                traffic_guard.mark_external_proxy(if proxy.name.trim().is_empty() {
+                    format!("{}:{}", proxy.host, proxy.port)
+                } else {
+                    proxy.name.clone()
+                });
+            }
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;
                 traffic_guard.add_up(first_len as u64);
@@ -12620,6 +12641,13 @@ async fn handle_relayed_tcp(
                 flow.kill_switch,
                 display_domain.clone(),
             );
+            if proxy.id != BUILTIN_MIHOMO_PROXY_ID {
+                traffic_guard.mark_external_proxy(if proxy.name.trim().is_empty() {
+                    format!("{}:{}", proxy.host, proxy.port)
+                } else {
+                    proxy.name.clone()
+                });
+            }
             if first_len > 0 {
                 upstream.write_all(&first_buf[..first_len]).await?;
                 traffic_guard.add_up(first_len as u64);

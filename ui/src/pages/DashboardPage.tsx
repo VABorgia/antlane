@@ -596,6 +596,7 @@ export interface LiveLaneConnectionSplit {
   proxied: number;
   direct: number;
   blocked: number;
+  unknown: number;
 }
 
 export function resolveLiveLaneConnectionSplit(input: {
@@ -604,10 +605,18 @@ export function resolveLiveLaneConnectionSplit(input: {
   target: LaneKind;
   forceBlocked?: boolean;
   forceDirect?: boolean;
+  forceProxied?: boolean;
 }): LiveLaneConnectionSplit {
-  const { lane, active, target, forceBlocked = false, forceDirect = false } = input;
+  const {
+    lane,
+    active,
+    target,
+    forceBlocked = false,
+    forceDirect = false,
+    forceProxied = false,
+  } = input;
   if (!active || lane.active_connections <= 0) {
-    return { total: 0, proxied: 0, direct: 0, blocked: 0 };
+    return { total: 0, proxied: 0, direct: 0, blocked: 0, unknown: 0 };
   }
   if (forceBlocked) {
     return {
@@ -615,6 +624,7 @@ export function resolveLiveLaneConnectionSplit(input: {
       proxied: 0,
       direct: 0,
       blocked: lane.active_connections,
+      unknown: 0,
     };
   }
   if (forceDirect) {
@@ -623,24 +633,56 @@ export function resolveLiveLaneConnectionSplit(input: {
       proxied: 0,
       direct: lane.active_connections,
       blocked: 0,
+      unknown: 0,
     };
   }
-  let proxied = Math.max(0, lane.proxied_connections ?? 0);
-  let direct = Math.max(0, lane.direct_connections ?? 0);
-  let blocked = Math.max(0, lane.blocked_connections ?? 0);
+  if (forceProxied) {
+    return {
+      total: lane.active_connections,
+      proxied: lane.active_connections,
+      direct: 0,
+      blocked: 0,
+      unknown: 0,
+    };
+  }
+  const hasSplitFields =
+    lane.proxied_connections !== undefined ||
+    lane.direct_connections !== undefined ||
+    lane.blocked_connections !== undefined;
+  if (!hasSplitFields) {
+    if (target === "block") {
+      return {
+        total: lane.active_connections,
+        proxied: 0,
+        direct: 0,
+        blocked: lane.active_connections,
+        unknown: 0,
+      };
+    }
+    if (target === "direct") {
+      return {
+        total: lane.active_connections,
+        proxied: 0,
+        direct: lane.active_connections,
+        blocked: 0,
+        unknown: 0,
+      };
+    }
+    return {
+      total: lane.active_connections,
+      proxied: lane.active_connections,
+      direct: 0,
+      blocked: 0,
+      unknown: 0,
+    };
+  }
+  const proxied = Math.max(0, lane.proxied_connections ?? 0);
+  const direct = Math.max(0, lane.direct_connections ?? 0);
+  const blocked = Math.max(0, lane.blocked_connections ?? 0);
   const known = proxied + direct + blocked;
   const total = Math.max(lane.active_connections, known);
   const unknown = Math.max(0, total - known);
-  if (unknown > 0) {
-    if (target === "block") {
-      blocked += unknown;
-    } else if (target === "direct") {
-      direct += unknown;
-    } else {
-      proxied += unknown;
-    }
-  }
-  return { total, proxied, direct, blocked };
+  return { total, proxied, direct, blocked, unknown };
 }
 
 export type DirectLaneSubKey =
@@ -1161,12 +1203,14 @@ export function DashboardPage({
       let proxyTargetLabel: string | null;
       let forceBlocked = false;
       let forceDirect = false;
+      let forceProxied = false;
 
       if (matchedRule) {
         const builtin =
           matchedRule.action.type === "proxy" &&
           matchedRule.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
         forceDirect = matchedRule.action.type === "direct";
+        forceProxied = matchedRule.action.type === "proxy" && !builtin;
         forceBlocked =
           matchedRule.action.type === "block" ||
           (builtin && directBlockedRuleIds.has(matchedRule.id)) ||
@@ -1245,6 +1289,7 @@ export function DashboardPage({
         target,
         forceBlocked,
         forceDirect,
+        forceProxied,
       });
 
       const activeTargets: LaneKind[] = [];
@@ -1298,11 +1343,18 @@ export function DashboardPage({
             )}
           </span>
         );
-      } else {
+      } else if (split.blocked > 0 && split.unknown === 0) {
         sub = [
           t("dash.laneActiveConns", { count: split.total }),
           t("dash.laneBlock"),
         ].join(" · ");
+      } else {
+        sub = [
+          t("dash.laneActiveConns", { count: split.total }),
+          lane.outbound || proxyTargetLabel,
+        ]
+          .filter(Boolean)
+          .join(" · ");
       }
 
       const configuredKind: LaneKind = matchedRule
@@ -1361,6 +1413,11 @@ export function DashboardPage({
                 <span className="lane-card-split-item is-block">
                   <span className="lane-sub-dot is-block" aria-hidden="true" />
                   <span>{`${t("dash.laneBlock")} ${split.blocked}`}</span>
+                </span>
+              )}
+              {split.unknown > 0 && (
+                <span className="lane-card-split-item is-unknown">
+                  <span>{`${t("common.unknown")} ${split.unknown}`}</span>
                 </span>
               )}
             </span>

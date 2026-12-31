@@ -3395,12 +3395,17 @@ impl AntlaneEngine {
                             RuleExitGuardPhase::FailoverActive => {
                                 if let Some(ref fb) = st.active_target {
                                     lane.mihomo_target = Some(fb.clone());
-                                    if lane.outbound.is_none()
-                                        || lane.outbound_kind
-                                            == Some(LiveLaneOutboundKind::Unknown)
-                                    {
-                                        lane.outbound = Some(fb.clone());
-                                        lane.outbound_kind = Some(LiveLaneOutboundKind::Proxy);
+                                    match lane.outbound_kind {
+                                        None | Some(LiveLaneOutboundKind::Unknown) => {
+                                            lane.outbound = Some(fb.clone());
+                                            lane.outbound_kind = Some(LiveLaneOutboundKind::Proxy);
+                                        }
+                                        Some(LiveLaneOutboundKind::Proxy)
+                                            if lane.outbound.is_none() =>
+                                        {
+                                            lane.outbound = Some(fb.clone());
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
