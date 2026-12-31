@@ -147,16 +147,11 @@ impl Rgba {
     }
 }
 
-pub fn contrast_ratio(fg: Rgba, bg: Rgba) -> f64 {
+pub fn contrast_ratio_over(fg: Rgba, bg: Rgba, backdrop: Rgba) -> f64 {
     let base = if bg.a == 255 {
         bg
     } else {
-        bg.blend_over(Rgba {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 255,
-        })
+        bg.blend_over(backdrop)
     };
     let fg_eff = if fg.a == 255 {
         fg
@@ -849,31 +844,61 @@ fn check_variant_contrast(
     is_light: bool,
     warnings: &mut Vec<ThemeWarning>,
 ) {
-    let (d_pane, d_card, d_text, d_accent, d_accent_fg) = if is_light {
+    let (d_shell, d_pane, d_card, d_text, d_accent, d_accent_fg, root_backdrop) = if is_light {
         (
+            DEFAULT_LIGHT_SHELL,
             DEFAULT_LIGHT_PANE,
             DEFAULT_LIGHT_CARD,
             DEFAULT_LIGHT_TEXT,
             DEFAULT_LIGHT_ACCENT,
             DEFAULT_LIGHT_ACCENT_FG,
+            Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            },
         )
     } else {
         (
+            DEFAULT_DARK_SHELL,
             DEFAULT_DARK_PANE,
             DEFAULT_DARK_CARD,
             DEFAULT_DARK_TEXT,
             DEFAULT_DARK_ACCENT,
             DEFAULT_DARK_ACCENT_FG,
+            Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
         )
     };
 
-    let text = resolve_token_rgba(Some(variant), "text", d_text);
+    let shell_bg = resolve_token_rgba(Some(variant), "shell_bg", d_shell);
+    let shell_eff = if shell_bg.a == 255 {
+        shell_bg
+    } else {
+        shell_bg.blend_over(root_backdrop)
+    };
     let pane_bg = resolve_token_rgba(Some(variant), "pane_bg", d_pane);
+    let pane_eff = if pane_bg.a == 255 {
+        pane_bg
+    } else {
+        pane_bg.blend_over(shell_eff)
+    };
     let card_bg = resolve_token_rgba(Some(variant), "card_bg", d_card);
+    let card_eff = if card_bg.a == 255 {
+        card_bg
+    } else {
+        card_bg.blend_over(pane_eff)
+    };
+    let text = resolve_token_rgba(Some(variant), "text", d_text);
     let accent = resolve_token_rgba(Some(variant), "accent", d_accent);
     let accent_fg = resolve_token_rgba(Some(variant), "accent_fg", d_accent_fg);
 
-    let text_pane = contrast_ratio(text, pane_bg);
+    let text_pane = contrast_ratio_over(text, pane_eff, shell_eff);
     if text_pane < 4.5 {
         warnings.push(ThemeWarning {
             code: "low_contrast_text_pane".to_string(),
@@ -883,7 +908,7 @@ fn check_variant_contrast(
             ),
         });
     }
-    let text_card = contrast_ratio(text, card_bg);
+    let text_card = contrast_ratio_over(text, card_eff, pane_eff);
     if text_card < 4.5 {
         warnings.push(ThemeWarning {
             code: "low_contrast_text_card".to_string(),
@@ -893,7 +918,7 @@ fn check_variant_contrast(
             ),
         });
     }
-    let accent_ratio = contrast_ratio(accent_fg, accent);
+    let accent_ratio = contrast_ratio_over(accent_fg, accent, card_eff);
     if accent_ratio < 3.0 {
         warnings.push(ThemeWarning {
             code: "low_contrast_accent".to_string(),
@@ -968,8 +993,39 @@ pub fn compile_theme_css(manifest: &CustomThemeManifest) -> String {
     css.push_str(&format!(
         "@media (prefers-reduced-transparency: reduce) {{\n  {sel}[data-mica=\"on\"] body {{\n    background: var(--custom-shell);\n  }}\n}}\n"
     ));
+    if let Some(ref dark) = manifest.dark {
+        append_mica_nav_overrides(&mut css, &sel, "dark", dark);
+    }
+    if let Some(ref light) = manifest.light {
+        append_mica_nav_overrides(&mut css, &sel, "light", light);
+    }
 
     css
+}
+
+fn append_mica_nav_overrides(
+    css: &mut String,
+    sel: &str,
+    theme_attr: &str,
+    variant: &ThemeVariantManifest,
+) {
+    if variant.colors.contains_key("nav_hover_bg") {
+        css.push_str(&format!(
+            "{sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .nav-item:hover,\n\
+{sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .sidebar-protect-status:not(.is-on-dashboard):hover,\n\
+{sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,\n\
+{sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .titlebar-btn:not(.is-close):hover {{\n\
+  background: var(--nav-hover-bg);\n\
+}}\n"
+        ));
+    }
+    if variant.colors.contains_key("nav_active_bg") {
+        css.push_str(&format!(
+            "{sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .nav-item.active {{\n\
+  background: var(--nav-active-bg);\n\
+}}\n"
+        ));
+    }
 }
 
 fn append_variant_css(css: &mut String, variant: &ThemeVariantManifest, is_light: bool) {
@@ -1364,6 +1420,13 @@ fn count_existing_valid_theme_ids(dir: &Path) -> HashSet<String> {
     ids
 }
 
+fn is_retryable_rename_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1380,11 +1443,26 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(path, content)?;
+
+    const BACKOFF_MS: [u64; 4] = [15, 30, 60, 100];
+    let mut last_err = None;
+    for attempt in 0..=BACKOFF_MS.len() {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = is_retryable_rename_error(&err);
+                last_err = Some(err);
+                if !retryable || attempt == BACKOFF_MS.len() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::other("atomic rename failed without error details")
+    }))
 }
 
 pub fn preview_custom_theme_in_dir(dir: &Path, raw_json: &str) -> Result<CustomThemePreview, String> {
@@ -1932,5 +2010,106 @@ mod tests {
                 .collect();
             assert!(unknown_warnings.is_empty(), "unexpected unknown keys in {base}: {unknown_warnings:?}");
         }
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_existing_file_and_cleans_tmp_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_themes_atomic_test_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("demo.json");
+        write_file_atomic(&target, b"first").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first");
+
+        write_file_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+
+        // Replacing an existing directory must fail and leave no .tmp files behind
+        let dir_target = dir.join("occupied-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_file_atomic(&dir_target, b"payload").is_err());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mica_nav_overrides_emitted_only_when_tokens_present() {
+        let with_nav = serde_json::json!({
+            "schema_version": 1,
+            "id": "mica-nav-test",
+            "name": "Mica Nav Test",
+            "dark": {
+                "colors": {
+                    "nav_hover_bg": "#252936",
+                    "nav_active_bg": "#32384a"
+                }
+            },
+            "light": {
+                "colors": {
+                    "nav_hover_bg": "#dce2ec"
+                }
+            }
+        })
+        .to_string();
+        let validated = validate_theme_json(&with_nav).unwrap();
+        assert!(validated.css.contains(
+            r#"html[data-palette="custom:mica-nav-test"][data-theme="dark"][data-mica="on"] .sidebar .nav-item:hover"#
+        ));
+        assert!(validated.css.contains(
+            r#"html[data-palette="custom:mica-nav-test"][data-theme="dark"][data-mica="on"] .sidebar .nav-item.active"#
+        ));
+        assert!(validated.css.contains(
+            r#"html[data-palette="custom:mica-nav-test"][data-theme="light"][data-mica="on"] .sidebar .nav-item:hover"#
+        ));
+        assert!(!validated.css.contains(
+            r#"html[data-palette="custom:mica-nav-test"][data-theme="light"][data-mica="on"] .sidebar .nav-item.active"#
+        ));
+
+        let without_nav = serde_json::json!({
+            "schema_version": 1,
+            "id": "mica-no-nav",
+            "name": "Mica No Nav",
+            "dark": { "colors": { "accent": "#44aa88" } }
+        })
+        .to_string();
+        let validated_no_nav = validate_theme_json(&without_nav).unwrap();
+        assert!(!validated_no_nav.css.contains(".sidebar .nav-item:hover"));
+        assert!(!validated_no_nav.css.contains(".sidebar .nav-item.active"));
+    }
+
+    #[test]
+    fn translucent_accent_composites_over_card_bg_in_light_mode() {
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "id": "transparent-accent",
+            "name": "Transparent Accent",
+            "light": {
+                "colors": {
+                    "card_bg": "#ffffff",
+                    "accent": "rgba(0, 0, 0, 0)",
+                    "accent_fg": "#ffffff"
+                }
+            }
+        })
+        .to_string();
+        let validated = validate_theme_json(&json).unwrap();
+        let warning = validated
+            .warnings
+            .iter()
+            .find(|w| w.code == "low_contrast_accent")
+            .expect("transparent accent with white fg on white card must warn");
+        assert!(
+            warning.message.contains("1.00:1"),
+            "expected ~1.00:1 contrast warning, got: {}",
+            warning.message
+        );
     }
 }

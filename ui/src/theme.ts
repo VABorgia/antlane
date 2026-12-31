@@ -39,9 +39,22 @@ export function normalizeThemePalette(value: unknown): ThemePalette {
   return isThemePalette(value) ? value : DEFAULT_THEME_PALETTE;
 }
 
+export type CustomThemesLoadState = "loading" | "loaded" | "error";
+
+function isNativePaletteFallback(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    (window as { __ANTLANE_PALETTE_FALLBACK__?: unknown })
+      .__ANTLANE_PALETTE_FALLBACK__ === true
+  );
+}
+
 export function readStoredThemePaletteOrNull(
   storage?: Pick<Storage, "getItem"> | null,
 ): ThemePalette | null {
+  if (storage === undefined && isNativePaletteFallback()) {
+    return DEFAULT_THEME_PALETTE;
+  }
   try {
     const target =
       storage !== undefined
@@ -60,6 +73,9 @@ export function readStoredThemePaletteOrNull(
 export function getStoredThemePalette(
   storage?: Pick<Storage, "getItem"> | null,
 ): ThemePalette {
+  if (storage === undefined && isNativePaletteFallback()) {
+    return DEFAULT_THEME_PALETTE;
+  }
   const stored = readStoredThemePaletteOrNull(storage);
   if (stored !== null) return stored;
   if (typeof window !== "undefined") {
@@ -284,7 +300,8 @@ export function useTheme() {
     () => getStoredThemePalette(),
   );
   const [customThemes, setCustomThemes] = useState<InstalledCustomTheme[]>([]);
-  const [customThemesLoaded, setCustomThemesLoaded] = useState(false);
+  const [customThemesLoadState, setCustomThemesLoadState] =
+    useState<CustomThemesLoadState>("loading");
   const shouldPersistPaletteRef = useRef<boolean>(
     readStoredThemePaletteOrNull() !== null,
   );
@@ -298,11 +315,11 @@ export function useTheme() {
     try {
       const items = await api.listCustomThemes();
       setCustomThemes(items);
-      setCustomThemesLoaded(true);
+      setCustomThemesLoadState("loaded");
       return items;
     } catch {
-      setCustomThemesLoaded(true);
-      return [];
+      setCustomThemesLoadState("error");
+      return null;
     }
   }, []);
 
@@ -316,11 +333,11 @@ export function useTheme() {
       .then((items) => {
         if (cancelled) return;
         setCustomThemes(items);
-        setCustomThemesLoaded(true);
+        setCustomThemesLoadState("loaded");
       })
       .catch(() => {
         if (cancelled) return;
-        setCustomThemesLoaded(true);
+        setCustomThemesLoadState("error");
       });
     return () => {
       cancelled = true;
@@ -380,13 +397,14 @@ export function useTheme() {
           css: matched.css,
           hasTexture: matched.has_texture,
         });
-      } else if (customThemesLoaded) {
+      } else if (customThemesLoadState === "loaded") {
         cacheCustomThemeCss(null);
         shouldPersistPaletteRef.current = true;
         setThemePaletteState(DEFAULT_THEME_PALETTE);
         return;
       } else {
         applyThemePalette(themePalette);
+        return;
       }
     } else {
       cacheCustomThemeCss(null);
@@ -399,7 +417,7 @@ export function useTheme() {
       // ignore storage access issues
     }
     api.setWindowThemePalette(themePalette).catch(() => {});
-  }, [themePalette, customThemes, customThemesLoaded]);
+  }, [themePalette, customThemes, customThemesLoadState]);
 
   useEffect(() => {
     applyResolvedTheme(resolvedTheme);
@@ -444,7 +462,7 @@ export function useTheme() {
     themePalette,
     setThemePalette,
     customThemes,
-    customThemesLoaded,
+    customThemesLoadState,
     refreshCustomThemes,
   };
 }

@@ -1423,7 +1423,7 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
         }
         if let Some(init_script) = ui_prefs::build_window_init_script_with_themes_dir(
             use_mica,
-            &theme_palette,
+            &raw_theme_palette,
             themes_dir.as_deref(),
         ) {
             builder = builder.initialization_script(init_script);

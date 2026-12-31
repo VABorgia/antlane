@@ -465,6 +465,9 @@ pub fn build_window_init_script_with_themes_dir(
                 "window.__ANTLANE_CUSTOM_THEME_HAS_TEXTURE__ = {};",
                 if has_texture { "true" } else { "false" }
             ));
+        } else {
+            parts.push(r#"window.__ANTLANE_PALETTE__ = "default";"#.to_string());
+            parts.push("window.__ANTLANE_PALETTE_FALLBACK__ = true;".to_string());
         }
     }
     if parts.is_empty() {
@@ -806,10 +809,11 @@ mod tests {
         assert!(script.contains(r#"window.__ANTLANE_PALETTE__ = "custom:nord-frost";"#));
         assert!(script.contains("window.__ANTLANE_CUSTOM_THEME_CSS__ = "));
         assert!(script.contains("window.__ANTLANE_CUSTOM_THEME_HAS_TEXTURE__ = false;"));
-        assert_eq!(
-            build_window_init_script_with_themes_dir(false, "custom:missing", Some(&dir)),
-            None
-        );
+        let fallback_script =
+            build_window_init_script_with_themes_dir(false, "custom:missing", Some(&dir))
+                .expect("missing custom theme must signal fallback in init script");
+        assert!(fallback_script.contains(r#"window.__ANTLANE_PALETTE__ = "default";"#));
+        assert!(fallback_script.contains("window.__ANTLANE_PALETTE_FALLBACK__ = true;"));
 
         let _ = fs::remove_dir_all(&dir);
     }

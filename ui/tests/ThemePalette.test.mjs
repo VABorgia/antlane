@@ -275,12 +275,14 @@ describe("builtin theme palette catalog and i18n coverage", () => {
       "themeManager.newThemeBadge",
       "themeManager.overwriteBadge",
       "themeManager.overwriteWarning",
+      "themeManager.overwriteActiveWarning",
       "themeManager.textureBadge",
       "themeManager.textureBadgeShort",
       "themeManager.variantDefined",
       "themeManager.variantInherited",
       "themeManager.warningsTitle",
       "themeManager.importOnlyBtn",
+      "themeManager.overwriteAndApplyBtn",
       "themeManager.importAndApplyBtn",
       "themeManager.importedAndApplied",
       "themeManager.importedOnly",
@@ -458,6 +460,323 @@ describe("index.html pre-paint palette script parity with theme.ts", () => {
         tc.expectedStyle,
         tc.name,
       );
+    }
+  });
+
+  it("clears stale custom cache when native __ANTLANE_PALETTE_FALLBACK__ is true", () => {
+    const html = fs.readFileSync(path.join(uiRoot, "index.html"), "utf8");
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(match, "index.html inline pre-paint script must exist");
+    const inlineScript = match[1];
+
+    const data = new Map([
+      [mod.THEME_PALETTE_STORAGE_KEY, "custom:deleted"],
+      [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY, "custom:deleted"],
+      [mod.THEME_PALETTE_CSS_STORAGE_KEY, 'html[data-palette="custom:deleted"]{--accent:#fff;}'],
+      [mod.THEME_PALETTE_TEXTURE_STORAGE_KEY, "1"],
+    ]);
+    const storageApi = {
+      getItem: (key) => (data.has(key) ? data.get(key) : null),
+      setItem: (key, val) => data.set(key, String(val)),
+      removeItem: (key) => data.delete(key),
+    };
+    const htmlDoc = makeMockDocument();
+    htmlDoc.documentElement.dataset.palette = "custom:deleted";
+    htmlDoc.documentElement.dataset.paletteTexture = "on";
+    const staleStyle = htmlDoc.createElement("style");
+    staleStyle.id = mod.CUSTOM_THEME_STYLE_ID;
+    staleStyle.textContent = "stale";
+    htmlDoc.head.appendChild(staleStyle);
+
+    vm.runInNewContext(inlineScript, {
+      localStorage: storageApi,
+      document: htmlDoc,
+      window: {
+        innerWidth: 1120,
+        matchMedia: () => ({ matches: true }),
+        __ANTLANE_PALETTE__: "default",
+        __ANTLANE_PALETTE_FALLBACK__: true,
+      },
+    });
+
+    assert.equal(data.get(mod.THEME_PALETTE_STORAGE_KEY), "default");
+    assert.equal(data.has(mod.THEME_PALETTE_CSS_ID_STORAGE_KEY), false);
+    assert.equal(data.has(mod.THEME_PALETTE_CSS_STORAGE_KEY), false);
+    assert.equal(data.has(mod.THEME_PALETTE_TEXTURE_STORAGE_KEY), false);
+    assert.equal(htmlDoc.documentElement.dataset.palette, undefined);
+    assert.equal(htmlDoc.documentElement.dataset.paletteTexture, undefined);
+    assert.equal(Boolean(htmlDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID)), false);
+
+    // Also verify getStoredThemePalette() respects native fallback flag
+    const prevWin = globalThis.window;
+    globalThis.window = {
+      localStorage: {
+        getItem: () => "custom:deleted",
+      },
+      __ANTLANE_PALETTE__: "default",
+      __ANTLANE_PALETTE_FALLBACK__: true,
+    };
+    try {
+      assert.equal(mod.getStoredThemePalette(), "default");
+    } finally {
+      globalThis.window = prevWin;
+    }
+  });
+});
+
+describe("useTheme custom theme loading error resilience", () => {
+  it("preserves custom palette on list_custom_themes failure and falls back on confirmed empty list", async () => {
+    function createMountedHarness() {
+      const states = [];
+      const refs = [];
+      const effects = [];
+      let stateIdx = 0;
+      let refIdx = 0;
+      let effectIdx = 0;
+      let renderFn = null;
+      let lastResult = null;
+      let isRendering = false;
+      let pendingRerender = false;
+      let mounted = false;
+      let currentPendingEffects = null;
+
+      function depsChanged(prev, next) {
+        if (!prev || !next) return true;
+        if (prev.length !== next.length) return true;
+        return next.some((v, i) => !Object.is(v, prev[i]));
+      }
+
+      function renderNow() {
+        if (!renderFn) return null;
+        if (isRendering) {
+          pendingRerender = true;
+          return lastResult;
+        }
+        isRendering = true;
+        try {
+          do {
+            pendingRerender = false;
+            stateIdx = 0;
+            refIdx = 0;
+            effectIdx = 0;
+            const pendingEffects = [];
+            const prevPending = currentPendingEffects;
+            currentPendingEffects = pendingEffects;
+            try {
+              lastResult = renderFn();
+            } finally {
+              currentPendingEffects = prevPending;
+            }
+            for (const run of pendingEffects) {
+              run();
+            }
+          } while (pendingRerender && mounted);
+        } finally {
+          isRendering = false;
+        }
+        return lastResult;
+      }
+
+      return {
+        hooks: {
+          useState(init) {
+            const idx = stateIdx++;
+            if (states.length <= idx) {
+              states.push(typeof init === "function" ? init() : init);
+            }
+            const setState = (updater) => {
+              const next = typeof updater === "function" ? updater(states[idx]) : updater;
+              if (!Object.is(states[idx], next)) {
+                states[idx] = next;
+                if (mounted) renderNow();
+              }
+            };
+            return [states[idx], setState];
+          },
+          useRef(init) {
+            const idx = refIdx++;
+            if (refs.length <= idx) refs.push({ current: init });
+            return refs[idx];
+          },
+          useCallback(fn) {
+            return fn;
+          },
+          useEffect(fn, deps) {
+            const idx = effectIdx++;
+            const prev = effects[idx];
+            if (!prev || depsChanged(prev.deps, deps)) {
+              const slot = { deps: deps ? [...deps] : undefined, cleanup: prev?.cleanup };
+              effects[idx] = slot;
+              currentPendingEffects.push(() => {
+                if (typeof slot.cleanup === "function") {
+                  slot.cleanup();
+                  slot.cleanup = undefined;
+                }
+                const ret = fn();
+                if (typeof ret === "function") slot.cleanup = ret;
+              });
+            }
+          },
+          useSyncExternalStore(_sub, snap) {
+            return snap();
+          },
+        },
+        mount(fn) {
+          renderFn = fn;
+          mounted = true;
+          return renderNow();
+        },
+        getResult: () => lastResult,
+        unmount() {
+          mounted = false;
+          for (const slot of effects) {
+            if (slot && typeof slot.cleanup === "function") slot.cleanup();
+          }
+        },
+      };
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+
+    const customCss = 'html[data-palette="custom:nord-frost"]{--accent:#88c0d0;}';
+    const makeStore = (initial) => {
+      const map = new Map(Object.entries(initial));
+      return {
+        map,
+        api: {
+          getItem: (k) => (map.has(k) ? map.get(k) : null),
+          setItem: (k, v) => map.set(k, String(v)),
+          removeItem: (k) => map.delete(k),
+        },
+      };
+    };
+
+    const hookOutFile = path.join(tmpDir, "use-theme-bundle.cjs");
+    await esbuild.build({
+      stdin: {
+        contents: `export { useTheme } from "./src/theme.ts";`,
+        resolveDir: uiRoot,
+        loader: "ts",
+      },
+      bundle: true,
+      format: "cjs",
+      platform: "node",
+      plugins: [
+        {
+          name: "mock-tauri-core",
+          setup(build) {
+            build.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({
+              path: "mock-tauri-core",
+              namespace: "mock-tauri",
+            }));
+            build.onLoad({ filter: /.*/, namespace: "mock-tauri" }, () => ({
+              contents: `export function invoke(cmd, args) { return globalThis.__ANTLANE_THEME_TEST_INVOKE__(cmd, args); }`,
+              loader: "js",
+            }));
+          },
+        },
+        {
+          name: "mock-react-hooks",
+          setup(build) {
+            build.onResolve({ filter: /^react$/ }, () => ({
+              path: "mock-react",
+              namespace: "mock-react",
+            }));
+            build.onLoad({ filter: /.*/, namespace: "mock-react" }, () => ({
+              contents: `
+                export const useState = (init) => globalThis.__ANTLANE_THEME_HOOKS__.useState(init);
+                export const useRef = (init) => globalThis.__ANTLANE_THEME_HOOKS__.useRef(init);
+                export const useEffect = (fn, deps) => globalThis.__ANTLANE_THEME_HOOKS__.useEffect(fn, deps);
+                export const useCallback = (fn) => globalThis.__ANTLANE_THEME_HOOKS__.useCallback(fn);
+                export const useSyncExternalStore = (sub, snap) => globalThis.__ANTLANE_THEME_HOOKS__.useSyncExternalStore(sub, snap);
+              `,
+              loader: "js",
+            }));
+          },
+        },
+      ],
+      outfile: hookOutFile,
+    });
+    const { useTheme } = require(hookOutFile);
+
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    const prevStorage = globalThis.localStorage;
+    const runScenario = async (shouldFail) => {
+      const store = makeStore({
+        [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost",
+        [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY]: "custom:nord-frost",
+        [mod.THEME_PALETTE_CSS_STORAGE_KEY]: customCss,
+      });
+      const mockDoc = makeMockDocument();
+      const setPaletteCalls = [];
+      globalThis.localStorage = store.api;
+      globalThis.document = mockDoc;
+      globalThis.window = {
+        localStorage: store.api,
+        matchMedia: () => ({
+          matches: true,
+          addEventListener() {},
+          removeEventListener() {},
+        }),
+      };
+      globalThis.__ANTLANE_THEME_TEST_INVOKE__ = async (cmd, args) => {
+        if (cmd === "list_custom_themes") {
+          if (shouldFail) throw new Error("IPC timeout");
+          return [];
+        }
+        if (cmd === "set_window_theme_palette") {
+          setPaletteCalls.push(args.palette);
+          return args.palette;
+        }
+        if (cmd === "is_window_mica_active") return false;
+        if (cmd === "set_window_theme") return "dark";
+        return null;
+      };
+      const harness = createMountedHarness();
+      globalThis.__ANTLANE_THEME_HOOKS__ = harness.hooks;
+      try {
+        harness.mount(() => useTheme());
+        await flushMicrotasks();
+        return {
+          result: harness.getResult(),
+          storeMap: store.map,
+          setPaletteCalls,
+          paletteAttr: mockDoc.documentElement.dataset.palette,
+        };
+      } finally {
+        harness.unmount();
+        delete globalThis.__ANTLANE_THEME_HOOKS__;
+        delete globalThis.__ANTLANE_THEME_TEST_INVOKE__;
+      }
+    };
+
+    try {
+      const onError = await runScenario(true);
+      assert.equal(onError.result.themePalette, "custom:nord-frost");
+      assert.equal(onError.result.customThemesLoadState, "error");
+      assert.equal(onError.storeMap.get(mod.THEME_PALETTE_STORAGE_KEY), "custom:nord-frost");
+      assert.equal(onError.storeMap.get(mod.THEME_PALETTE_CSS_STORAGE_KEY), customCss);
+      assert.deepEqual(onError.setPaletteCalls, []);
+      assert.equal(onError.paletteAttr, "custom:nord-frost");
+
+      const onEmpty = await runScenario(false);
+      assert.equal(onEmpty.result.themePalette, "default");
+      assert.equal(onEmpty.result.customThemesLoadState, "loaded");
+      assert.equal(onEmpty.storeMap.get(mod.THEME_PALETTE_STORAGE_KEY), "default");
+      assert.equal(onEmpty.storeMap.has(mod.THEME_PALETTE_CSS_STORAGE_KEY), false);
+      assert.deepEqual(onEmpty.setPaletteCalls, ["default"]);
+      assert.equal(onEmpty.paletteAttr, undefined);
+    } finally {
+      globalThis.window = prevWin;
+      globalThis.document = prevDoc;
+      if (prevStorage === undefined) {
+        delete globalThis.localStorage;
+      } else {
+        globalThis.localStorage = prevStorage;
+      }
     }
   });
 });

@@ -113,7 +113,7 @@ export interface ThemeManagerModalProps {
   themePalette: ThemePalette;
   onSelectPalette: (palette: ThemePalette) => void;
   customThemes: InstalledCustomTheme[];
-  onRefreshCustomThemes: () => Promise<InstalledCustomTheme[]>;
+  onRefreshCustomThemes: () => Promise<InstalledCustomTheme[] | null>;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
@@ -349,14 +349,28 @@ export function ThemeManagerModal({
             </Badge>
           </div>
 
-          {preview.will_overwrite && (
-            <Banner
-              tone="warn"
-              compact
-              icon={<AlertIcon width={14} height={14} />}
-              description={t("themeManager.overwriteWarning", { id: preview.id })}
-            />
-          )}
+          {(() => {
+            const willOverwriteActive = Boolean(
+              preview.will_overwrite && themePalette === preview.palette_id,
+            );
+            return (
+              <>
+                {preview.will_overwrite && (
+                  <Banner
+                    tone="warn"
+                    compact
+                    icon={<AlertIcon width={14} height={14} />}
+                    description={t(
+                      willOverwriteActive
+                        ? "themeManager.overwriteActiveWarning"
+                        : "themeManager.overwriteWarning",
+                      { id: preview.id },
+                    )}
+                  />
+                )}
+              </>
+            );
+          })()}
 
           <div className="theme-preview-swatches-grid">
             <div className="theme-preview-swatch-box">
@@ -428,20 +442,24 @@ export function ThemeManagerModal({
             >
               {t("common.cancel")}
             </Button>
-            <Button
-              size="sm"
-              disabled={busy}
-              onClick={() => handleConfirmImport(false)}
-            >
-              {t("themeManager.importOnlyBtn")}
-            </Button>
+            {!(preview.will_overwrite && themePalette === preview.palette_id) && (
+              <Button
+                size="sm"
+                disabled={busy}
+                onClick={() => handleConfirmImport(false)}
+              >
+                {t("themeManager.importOnlyBtn")}
+              </Button>
+            )}
             <Button
               variant="primary"
               size="sm"
               disabled={busy}
               onClick={() => handleConfirmImport(true)}
             >
-              {t("themeManager.importAndApplyBtn")}
+              {preview.will_overwrite && themePalette === preview.palette_id
+                ? t("themeManager.overwriteAndApplyBtn")
+                : t("themeManager.importAndApplyBtn")}
             </Button>
           </div>
         </div>

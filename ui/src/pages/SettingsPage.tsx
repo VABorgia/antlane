@@ -301,7 +301,7 @@ interface SettingsPageProps {
   themePalette: ThemePalette;
   setThemePalette: (palette: ThemePalette) => void;
   customThemes: InstalledCustomTheme[];
-  onRefreshCustomThemes: () => Promise<InstalledCustomTheme[]>;
+  onRefreshCustomThemes: () => Promise<InstalledCustomTheme[] | null>;
   workspaceWidth: WorkspaceWidthMode;
   onSetWorkspaceWidth: (mode: WorkspaceWidthMode) => void;
   mihomoPending: boolean;

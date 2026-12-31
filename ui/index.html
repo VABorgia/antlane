@@ -33,12 +33,26 @@
           function isValidPalette(v) {
             return v === "default" || v === "atelier" || isValidCustomPalette(v);
           }
-          var rawPalette = localStorage.getItem("antlane.theme_palette");
-          var savedPalette = isValidPalette(rawPalette)
-            ? rawPalette
-            : isValidPalette(window.__ANTLANE_PALETTE__)
-              ? window.__ANTLANE_PALETTE__
-              : "default";
+          var nativePaletteFallback = window.__ANTLANE_PALETTE_FALLBACK__ === true;
+          var savedPalette;
+          if (nativePaletteFallback) {
+            try {
+              localStorage.removeItem("antlane.theme_palette_css_id");
+              localStorage.removeItem("antlane.theme_palette_css");
+              localStorage.removeItem("antlane.theme_palette_texture");
+              localStorage.setItem("antlane.theme_palette", "default");
+            } catch (e) {
+              // ignore storage access issues
+            }
+            savedPalette = "default";
+          } else {
+            var rawPalette = localStorage.getItem("antlane.theme_palette");
+            savedPalette = isValidPalette(rawPalette)
+              ? rawPalette
+              : isValidPalette(window.__ANTLANE_PALETTE__)
+                ? window.__ANTLANE_PALETTE__
+                : "default";
+          }
           var styleId = "antlane-custom-theme";
           var existingStyle = document.getElementById
             ? document.getElementById(styleId)
