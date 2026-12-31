@@ -63,11 +63,33 @@ pub fn normalize_theme_mode(mode: &str) -> &'static str {
     }
 }
 
-pub fn normalize_theme_palette(palette: &str) -> &'static str {
-    match palette.trim() {
-        "atelier" => "atelier",
-        _ => DEFAULT_THEME_PALETTE,
+pub fn normalize_theme_palette_owned(palette: &str) -> String {
+    let trimmed = palette.trim();
+    if trimmed == "atelier" {
+        "atelier".to_string()
+    } else if crate::themes::custom_theme_slug(trimmed).is_some() {
+        trimmed.to_string()
+    } else {
+        DEFAULT_THEME_PALETTE.to_string()
     }
+}
+
+pub fn resolve_effective_palette_in_dir(palette: &str, themes_dir: Option<&Path>) -> String {
+    let normalized = normalize_theme_palette_owned(palette);
+    if let Some(slug) = crate::themes::custom_theme_slug(&normalized) {
+        let Some(dir) = themes_dir else {
+            return DEFAULT_THEME_PALETTE.to_string();
+        };
+        match crate::themes::load_custom_theme_by_slug_detailed(dir, slug) {
+            Ok(_) => return normalized,
+            Err(crate::themes::ThemeLoadError::Io(_)) => return normalized,
+            Err(
+                crate::themes::ThemeLoadError::NotFound
+                | crate::themes::ThemeLoadError::Invalid(_),
+            ) => return DEFAULT_THEME_PALETTE.to_string(),
+        }
+    }
+    normalized
 }
 
 pub fn prefs_path(app: &tauri::AppHandle) -> Option<PathBuf> {
@@ -364,40 +386,117 @@ pub fn background_color_for_is_light(is_light: bool) -> tauri::window::Color {
     }
 }
 
+#[cfg(test)]
 pub fn background_color_for_palette_and_is_light(
     palette: &str,
     is_light: bool,
 ) -> tauri::window::Color {
-    match (normalize_theme_palette(palette), is_light) {
+    background_color_for_palette_and_is_light_in_dir(palette, is_light, None)
+}
+
+pub fn background_color_for_palette_and_is_light_in_dir(
+    palette: &str,
+    is_light: bool,
+    themes_dir: Option<&Path>,
+) -> tauri::window::Color {
+    let normalized = normalize_theme_palette_owned(palette);
+    match (normalized.as_str(), is_light) {
         ("atelier", true) => tauri::window::Color(0xE9, 0xEE, 0xEB, 0xFF),
         ("atelier", false) => tauri::window::Color(0x0E, 0x0F, 0x12, 0xFF),
-        _ => background_color_for_is_light(is_light),
+        (id, light) => {
+            if let (Some(dir), Some(slug)) = (themes_dir, crate::themes::custom_theme_slug(id)) {
+                if let Some(color) = crate::themes::background_color_for_custom_theme(dir, slug, light)
+                {
+                    return color;
+                }
+            }
+            background_color_for_is_light(light)
+        }
     }
 }
 
+#[cfg(test)]
 pub fn resolve_background_color_for_palette(
     theme_mode: &str,
     theme_palette: &str,
 ) -> tauri::window::Color {
-    background_color_for_palette_and_is_light(
+    resolve_background_color_for_palette_in_dir(theme_mode, theme_palette, None)
+}
+
+pub fn resolve_background_color_for_palette_in_dir(
+    theme_mode: &str,
+    theme_palette: &str,
+    themes_dir: Option<&Path>,
+) -> tauri::window::Color {
+    background_color_for_palette_and_is_light_in_dir(
         theme_palette,
         resolve_effective_is_light(theme_mode),
+        themes_dir,
     )
 }
 
-pub fn build_window_init_script(use_mica: bool, theme_palette: &str) -> Option<String> {
-    let mut parts: Vec<&'static str> = Vec::new();
+fn to_safe_js_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/")
+}
+
+pub fn build_window_init_script_with_themes_dir(
+    use_mica: bool,
+    theme_palette: &str,
+    themes_dir: Option<&Path>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
     if use_mica {
-        parts.push(MICA_INIT_SCRIPT);
+        parts.push(MICA_INIT_SCRIPT.to_string());
     }
-    if normalize_theme_palette(theme_palette) == "atelier" {
-        parts.push(r#"window.__ANTLANE_PALETTE__ = "atelier";"#);
+    let normalized = normalize_theme_palette_owned(theme_palette);
+    if normalized == "atelier" {
+        parts.push(r#"window.__ANTLANE_PALETTE__ = "atelier";"#.to_string());
+    } else if let (Some(dir), Some(slug)) =
+        (themes_dir, crate::themes::custom_theme_slug(&normalized))
+    {
+        match crate::themes::load_custom_theme_by_slug_detailed(dir, slug) {
+            Ok(theme) => {
+                let has_texture = theme.manifest.texture.is_some();
+                parts.push(format!(
+                    "window.__ANTLANE_PALETTE__ = {};",
+                    to_safe_js_string(&normalized)
+                ));
+                parts.push(format!(
+                    "window.__ANTLANE_CUSTOM_THEME_CSS__ = {};",
+                    to_safe_js_string(&theme.css)
+                ));
+                parts.push(format!(
+                    "window.__ANTLANE_CUSTOM_THEME_HAS_TEXTURE__ = {};",
+                    if has_texture { "true" } else { "false" }
+                ));
+            }
+            Err(crate::themes::ThemeLoadError::Io(_)) => {
+                parts.push(format!(
+                    "window.__ANTLANE_PALETTE__ = {};",
+                    to_safe_js_string(&normalized)
+                ));
+            }
+            Err(
+                crate::themes::ThemeLoadError::NotFound
+                | crate::themes::ThemeLoadError::Invalid(_),
+            ) => {
+                parts.push(r#"window.__ANTLANE_PALETTE__ = "default";"#.to_string());
+                parts.push("window.__ANTLANE_PALETTE_FALLBACK__ = true;".to_string());
+            }
+        }
     }
     if parts.is_empty() {
         None
     } else {
         Some(parts.join("\n"))
     }
+}
+
+#[cfg(test)]
+pub fn build_window_init_script(use_mica: bool, theme_palette: &str) -> Option<String> {
+    build_window_init_script_with_themes_dir(use_mica, theme_palette, None)
 }
 
 pub fn validate_bounds_on_monitors(
@@ -629,10 +728,16 @@ mod tests {
 
     #[test]
     fn normalize_palette_background_and_init_script() {
-        assert_eq!(normalize_theme_palette("atelier"), "atelier");
-        assert_eq!(normalize_theme_palette(" atelier "), "atelier");
-        assert_eq!(normalize_theme_palette("default"), "default");
-        assert_eq!(normalize_theme_palette("unknown"), "default");
+        assert_eq!(normalize_theme_palette_owned("atelier"), "atelier");
+        assert_eq!(normalize_theme_palette_owned(" atelier "), "atelier");
+        assert_eq!(normalize_theme_palette_owned("default"), "default");
+        assert_eq!(
+            normalize_theme_palette_owned("custom:nord-frost"),
+            "custom:nord-frost"
+        );
+        assert_eq!(normalize_theme_palette_owned("custom:default"), "default");
+        assert_eq!(normalize_theme_palette_owned("custom:../evil"), "default");
+        assert_eq!(normalize_theme_palette_owned("unknown"), "default");
 
         assert_eq!(
             background_color_for_palette_and_is_light("default", true),
@@ -669,5 +774,98 @@ mod tests {
         assert!(both.contains(r#"window.__ANTLANE_PALETTE__ = "atelier";"#));
         // Arbitrary input must never be interpolated into init script
         assert_eq!(build_window_init_script(false, "evil\");alert(1)//"), None);
+
+        // Custom theme init script & background resolution
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_ui_prefs_themes_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_json = serde_json::json!({
+            "schema_version": 1,
+            "id": "nord-frost",
+            "name": "Nord Frost",
+            "dark": { "colors": { "shell_bg": "#2e3440", "pane_bg": "#242933" } },
+            "light": { "colors": { "pane_bg": "#eceff4" } }
+        })
+        .to_string();
+        crate::themes::import_custom_theme_in_dir(&dir, &theme_json).unwrap();
+
+        assert_eq!(
+            resolve_effective_palette_in_dir("custom:nord-frost", Some(&dir)),
+            "custom:nord-frost"
+        );
+        assert_eq!(
+            resolve_effective_palette_in_dir("custom:missing-theme", Some(&dir)),
+            "default"
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light_in_dir(
+                "custom:nord-frost",
+                false,
+                Some(&dir)
+            ),
+            tauri::window::Color(0x2E, 0x34, 0x40, 0xFF)
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light_in_dir(
+                "custom:nord-frost",
+                true,
+                Some(&dir)
+            ),
+            tauri::window::Color(0xEC, 0xEF, 0xF4, 0xFF)
+        );
+
+        let script = build_window_init_script_with_themes_dir(
+            false,
+            "custom:nord-frost",
+            Some(&dir),
+        )
+        .expect("custom theme init script");
+        assert!(script.contains(r#"window.__ANTLANE_PALETTE__ = "custom:nord-frost";"#));
+        assert!(script.contains("window.__ANTLANE_CUSTOM_THEME_CSS__ = "));
+        assert!(script.contains("window.__ANTLANE_CUSTOM_THEME_HAS_TEXTURE__ = false;"));
+        let fallback_script =
+            build_window_init_script_with_themes_dir(false, "custom:missing", Some(&dir))
+                .expect("missing custom theme must signal fallback in init script");
+        assert!(fallback_script.contains(r#"window.__ANTLANE_PALETTE__ = "default";"#));
+        assert!(fallback_script.contains("window.__ANTLANE_PALETTE_FALLBACK__ = true;"));
+
+        // Corrupt JSON must also fall back and signal native fallback
+        let corrupt_path = dir.join("corrupt-theme.json");
+        fs::write(&corrupt_path, "{broken json").unwrap();
+        assert_eq!(
+            resolve_effective_palette_in_dir("custom:corrupt-theme", Some(&dir)),
+            "default"
+        );
+        let corrupt_script =
+            build_window_init_script_with_themes_dir(false, "custom:corrupt-theme", Some(&dir))
+                .expect("corrupt custom theme must signal fallback");
+        assert!(corrupt_script.contains("window.__ANTLANE_PALETTE_FALLBACK__ = true;"));
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_path = dir.join("nord-frost.json");
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_path)
+                .unwrap();
+            assert_eq!(
+                resolve_effective_palette_in_dir("custom:nord-frost", Some(&dir)),
+                "custom:nord-frost"
+            );
+            let locked_script =
+                build_window_init_script_with_themes_dir(false, "custom:nord-frost", Some(&dir))
+                    .expect("locked custom theme must preserve palette");
+            assert!(locked_script.contains(r#"window.__ANTLANE_PALETTE__ = "custom:nord-frost";"#));
+            assert!(!locked_script.contains("__ANTLANE_PALETTE_FALLBACK__"));
+            drop(_lock);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

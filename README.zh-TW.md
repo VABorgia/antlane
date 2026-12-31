@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="#下載與快速開始">📥 立即下載</a> · <a href="#核心特性">✨ 核心特性</a> · <a href="./docs/features.md">📖 完整功能</a> · <a href="./docs/cli.md">🖥️ CLI 手冊</a> · <a href="./docs/security.md">🛡️ 安全機制</a>
+  <a href="#下載與快速開始">📥 立即下載</a> · <a href="#核心特性">✨ 核心特性</a> · <a href="./docs/features.md">📖 完整功能</a> · <a href="./docs/themes.md">🎨 自訂主題</a> · <a href="./docs/cli.md">🖥️ CLI 手冊</a> · <a href="./docs/security.md">🛡️ 安全機制</a>
 </p>
 
 <p>

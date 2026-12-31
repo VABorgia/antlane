@@ -14,13 +14,16 @@ import type {
   ConnectionEvent,
   CustomListenerConfig,
   CustomProxyGroupConfig,
+  CustomThemePreview,
   DefaultAppPolicy,
+  DeleteCustomThemeResult,
   DirectBypassConfig,
   EngineStatus,
   ExitIpInfo,
   ExtractedRoutingTemplateResult,
   GeoAssetInfo,
   InstalledAppInfo,
+  InstalledCustomTheme,
   Locale,
   MihomoConfig,
   MihomoCoreChannel,
@@ -398,6 +401,18 @@ export const api = {
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
   setWindowThemePalette: (palette: ThemePalette) =>
     invoke<ThemePalette>("set_window_theme_palette", { palette }),
+  listCustomThemes: () => invoke<InstalledCustomTheme[]>("list_custom_themes"),
+  pickAndPreviewCustomTheme: () =>
+    invoke<CustomThemePreview | null>("pick_and_preview_custom_theme"),
+  importCustomTheme: (rawJson: string, applyImmediately: boolean) =>
+    invoke<InstalledCustomTheme>("import_custom_theme", {
+      rawJson,
+      applyImmediately,
+    }),
+  deleteCustomTheme: (id: string) =>
+    invoke<DeleteCustomThemeResult>("delete_custom_theme", { id }),
+  exportThemeTemplate: (base: "default" | "atelier") =>
+    invoke<string | null>("export_theme_template", { base }),
   isWindowMicaActive: () => invoke<boolean>("is_window_mica_active"),
   windowStartDragging: () => invoke<void>("window_start_dragging"),
   windowMinimize: () => invoke<void>("window_minimize"),

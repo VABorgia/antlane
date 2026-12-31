@@ -101,7 +101,7 @@ import {
   type PostCompletionPoller,
   type SingleFlightRunner,
 } from "./pollingHelpers";
-import { isThemePalette, useTheme } from "./theme";
+import { resolveBackupRestoredPalette, useTheme } from "./theme";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MIN_WIDTH,
@@ -285,7 +285,17 @@ function resolveSubTabKeyForView(
 export default function App() {
   const [page, setPage] = useState<NavPage>("dashboard");
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
-  const { themeMode, setThemeMode, themePalette, setThemePalette } = useTheme();
+  const {
+    themeMode,
+    setThemeMode,
+    themePalette,
+    setThemePalette,
+    customThemes,
+    customThemesLoadState,
+    refreshCustomThemes,
+    upsertCustomTheme,
+    removeCustomTheme,
+  } = useTheme();
   const { locale, setLocale, t } = useI18n();
 
   useEffect(() => {
@@ -2503,8 +2513,25 @@ export default function App() {
       ) {
         setThemeMode(prefs.theme_mode);
       }
-      if (isThemePalette(prefs.theme_palette)) {
-        setThemePalette(prefs.theme_palette);
+      const paletteDecision = await resolveBackupRestoredPalette(
+        prefs.theme_palette,
+        refreshCustomThemes,
+      );
+      if (paletteDecision.kind === "apply") {
+        setThemePalette(paletteDecision.palette);
+      } else if (paletteDecision.kind === "fallback_missing") {
+        setThemePalette(paletteDecision.palette);
+        const missingMsg = t("themeManager.backupMissingFallback", {
+          id: paletteDecision.requestedId,
+        });
+        restoreWarn = restoreWarn ? `${restoreWarn}; ${missingMsg}` : missingMsg;
+      } else if (paletteDecision.kind === "keep_current_unverified") {
+        const unverifiedMsg = t("themeManager.backupVerifyFailed", {
+          id: paletteDecision.requestedId,
+        });
+        restoreWarn = restoreWarn
+          ? `${restoreWarn}; ${unverifiedMsg}`
+          : unverifiedMsg;
       }
       if (typeof prefs.auto_check_update === "boolean") {
         handleToggleAutoCheckUpdate(prefs.auto_check_update);
@@ -2530,7 +2557,7 @@ export default function App() {
           const next = await api.setLightweightMode(prefs.lightweight_mode);
           setLightweightMode(next);
         } catch (err) {
-          restoreWarn = String(err);
+          restoreWarn = restoreWarn ? `${restoreWarn}; ${String(err)}` : String(err);
           await api
             .getLightweightMode()
             .then(setLightweightMode)
@@ -4344,6 +4371,11 @@ export default function App() {
               setThemeMode={setThemeMode}
               themePalette={themePalette}
               setThemePalette={setThemePalette}
+              customThemes={customThemes}
+              customThemesLoadState={customThemesLoadState}
+              onRefreshCustomThemes={refreshCustomThemes}
+              onUpsertCustomTheme={upsertCustomTheme}
+              onRemoveCustomTheme={removeCustomTheme}
               workspaceWidth={workspaceWidth}
               onSetWorkspaceWidth={handleSetWorkspaceWidth}
               mihomoPending={mihomoPending}

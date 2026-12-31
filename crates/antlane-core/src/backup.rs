@@ -2243,6 +2243,25 @@ fn parse_tolerant_routing_templates(
     })
 }
 
+fn is_valid_backup_theme_palette(palette: &str) -> bool {
+    if matches!(palette, "default" | "atelier") {
+        return true;
+    }
+    let Some(slug) = palette.strip_prefix("custom:") else {
+        return false;
+    };
+    if slug.is_empty() || slug.len() > 40 || slug == "default" || slug == "atelier" {
+        return false;
+    }
+    let bytes = slug.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
 fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>) -> Option<BackupUiPrefs> {
     let mut val = raw.filter(|v| !v.is_null())?;
     let mut dropped = Vec::new();
@@ -2251,7 +2270,7 @@ fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>
             if !raw_palette.is_null() {
                 let valid = raw_palette
                     .as_str()
-                    .is_some_and(|p| matches!(p, "default" | "atelier"));
+                    .is_some_and(is_valid_backup_theme_palette);
                 if !valid {
                     let raw_repr = raw_palette
                         .as_str()
@@ -3820,19 +3839,53 @@ mod tests {
         );
         assert!(prepared.preview.unknown_fields.is_empty());
 
-        let mut future_val: Value = serde_json::from_str(&json).unwrap();
-        future_val["payload"]["ui_prefs"]["theme_palette"] = Value::String("custom-future".into());
-        let future_json = serde_json::to_string(&future_val).unwrap();
-        let future_prepared = prepare_backup_import(&future_json, None, 19081, &[], None).unwrap();
+        let mut custom_val: Value = serde_json::from_str(&json).unwrap();
+        custom_val["payload"]["ui_prefs"]["theme_palette"] =
+            Value::String("custom:nord-frost".into());
+        let custom_json = serde_json::to_string(&custom_val).unwrap();
+        let custom_prepared = prepare_backup_import(&custom_json, None, 19081, &[], None).unwrap();
         assert_eq!(
-            future_prepared.ui_prefs.as_ref().unwrap().theme_palette,
-            None
+            custom_prepared
+                .ui_prefs
+                .as_ref()
+                .unwrap()
+                .theme_palette
+                .as_deref(),
+            Some("custom:nord-frost")
         );
-        assert!(future_prepared
+        assert!(custom_prepared.preview.unknown_fields.is_empty());
+        assert!(!custom_prepared
             .preview
             .warnings
             .iter()
-            .any(|w| w.code == "ui_prefs_partial"));
+            .any(|w| w.code == "ui_prefs_partial" || w.code == "ui_prefs_ignored"));
+
+        for invalid_str in [
+            "custom-future",
+            "custom:",
+            "custom:../evil",
+            "custom:UPPER",
+            "custom:default",
+            "custom:atelier",
+            "custom:-bad",
+            "custom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let mut future_val: Value = serde_json::from_str(&json).unwrap();
+            future_val["payload"]["ui_prefs"]["theme_palette"] = Value::String(invalid_str.into());
+            let future_json = serde_json::to_string(&future_val).unwrap();
+            let future_prepared =
+                prepare_backup_import(&future_json, None, 19081, &[], None).unwrap();
+            assert_eq!(
+                future_prepared.ui_prefs.as_ref().unwrap().theme_palette,
+                None,
+                "expected invalid palette to be dropped: {invalid_str}"
+            );
+            assert!(future_prepared
+                .preview
+                .warnings
+                .iter()
+                .any(|w| w.code == "ui_prefs_partial"));
+        }
 
         for invalid_palette in [
             serde_json::json!(123),

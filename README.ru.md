@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="#скачивание-и-быстрый-старт">📥 Скачать</a> · <a href="#основные-возможности">✨ Возможности</a> · <a href="./docs/en/features.md">📖 Все функции (EN)</a> · <a href="./docs/en/cli.md">🖥️ CLI (EN)</a> · <a href="./docs/en/security.md">🛡️ Безопасность (EN)</a>
+  <a href="#скачивание-и-быстрый-старт">📥 Скачать</a> · <a href="#основные-возможности">✨ Возможности</a> · <a href="./docs/en/features.md">📖 Все функции (EN)</a> · <a href="./docs/en/themes.md">🎨 Темы (EN)</a> · <a href="./docs/en/cli.md">🖥️ CLI (EN)</a> · <a href="./docs/en/security.md">🛡️ Безопасность (EN)</a>
 </p>
 
 <p>

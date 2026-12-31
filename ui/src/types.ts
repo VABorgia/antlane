@@ -1332,8 +1332,67 @@ export interface BackendStartupStatus {
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
-export type ThemePalette = "default" | "atelier";
+export type ThemePalette = "default" | "atelier" | `custom:${string}`;
 export type IconBackplate = "none" | "light" | "dark";
+
+export interface ThemeSwatches {
+  shell_bg: string;
+  pane_bg: string;
+  card_bg: string;
+  text: string;
+  accent: string;
+  ok: string;
+  warn: string;
+  danger: string;
+}
+
+export interface ThemeWarning {
+  code: string;
+  variant?: string | null;
+  message: string;
+}
+
+export interface InstalledCustomTheme {
+  id: string;
+  palette_id: ThemePalette;
+  name: string;
+  author?: string | null;
+  version?: string | null;
+  license?: string | null;
+  description?: string | null;
+  has_dark: boolean;
+  has_light: boolean;
+  dark_swatches: ThemeSwatches;
+  light_swatches: ThemeSwatches;
+  has_texture: boolean;
+  tile_size_px?: number | null;
+  css: string;
+}
+
+export interface CustomThemePreview {
+  id: string;
+  palette_id: ThemePalette;
+  name: string;
+  author?: string | null;
+  version?: string | null;
+  license?: string | null;
+  description?: string | null;
+  has_dark: boolean;
+  has_light: boolean;
+  dark_swatches: ThemeSwatches;
+  light_swatches: ThemeSwatches;
+  has_texture: boolean;
+  tile_size_px?: number | null;
+  will_overwrite: boolean;
+  warnings: ThemeWarning[];
+  canonical_json: string;
+}
+
+export interface DeleteCustomThemeResult {
+  deleted_id: string;
+  active_palette: ThemePalette;
+  fallback_to_default: boolean;
+}
 
 export interface ResolvedAppIcon {
   dataUrl: string;
