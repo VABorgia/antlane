@@ -62,12 +62,13 @@ before(async () => {
           resolveSidebarAutomationState,
           Sidebar,
         } from "./src/components/Sidebar.tsx";
-        export { computeLaneCardPosition } from "./src/components/LaneMap.tsx";
+        export { computeLaneCardPosition, LaneMap } from "./src/components/LaneMap.tsx";
         export { TitleBar } from "./src/components/TitleBar.tsx";
         export {
           DashboardPage,
           orderLanesForDisplay,
           resolveDirectLaneSubKey,
+          resolveLiveLaneConnectionSplit,
         } from "./src/pages/DashboardPage.tsx";
         export {
           hasBuiltinCoreKillSwitchProtection,
@@ -1179,7 +1180,12 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
       }),
     );
     assert.ok(activeLanesHtml.includes("Claude Code"));
-    assert.ok(activeLanesHtml.includes("3 条连接"));
+    assert.ok(
+      activeLanesHtml.includes(
+        'lane-sub-count is-proxy"><span class="lane-sub-dot is-proxy" aria-hidden="true"></span><span class="mono">3</span>',
+      ),
+    );
+    assert.ok(activeLanesHtml.includes('aria-label="Claude Code · 代理 3 · SG-01"'));
     assert.ok(!activeLanesHtml.includes("当前没有活动应用"));
 
     // Admin mode with enabled rules but no live apps shows quiet idle state (not "no rules")
@@ -1936,6 +1942,260 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(/class="lane-node is-block[\s\S]*?>StrictApp</.test(html));
     // RealDirectApp reports outbound_kind: "direct" -> direct lane.
     assert.ok(/class="lane-node is-direct[\s\S]*?>RealDirectApp</.test(html));
+  });
+
+  it("resolveLiveLaneConnectionSplit attributes unknown counts and respects overrides", () => {
+    const baseLane = {
+      id: "r1",
+      rule_key: "r1",
+      rule_name: "App",
+      app_name: "App",
+      exe_path: "C:\\App.exe",
+      kill_switch: false,
+      active_connections: 10,
+      upload_bytes: 0,
+      download_bytes: 0,
+      outbound: "HK-01",
+      outbound_kind: "proxy",
+    };
+
+    // Mixed proxy + direct + unknown -> unknown goes to target ("proxy").
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: {
+          ...baseLane,
+          proxied_connections: 5,
+          direct_connections: 2,
+          blocked_connections: 1,
+        },
+        active: true,
+        target: "proxy",
+      }),
+      { total: 10, proxied: 7, direct: 2, blocked: 1 },
+    );
+
+    // Legacy payload without split fields falls back to target.
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: { ...baseLane, active_connections: 4 },
+        active: true,
+        target: "direct",
+      }),
+      { total: 4, proxied: 0, direct: 4, blocked: 0 },
+    );
+
+    // forceBlocked / forceDirect override live counts.
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: { ...baseLane, proxied_connections: 8, direct_connections: 2 },
+        active: true,
+        target: "block",
+        forceBlocked: true,
+      }),
+      { total: 10, proxied: 0, direct: 0, blocked: 10 },
+    );
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: { ...baseLane, proxied_connections: 8, direct_connections: 2 },
+        active: true,
+        target: "direct",
+        forceDirect: true,
+      }),
+      { total: 10, proxied: 0, direct: 10, blocked: 0 },
+    );
+
+    // Inactive held lane returns all zeros.
+    assert.deepEqual(
+      mod.resolveLiveLaneConnectionSplit({
+        lane: { ...baseLane, proxied_connections: 8, direct_connections: 2 },
+        active: false,
+        target: "proxy",
+      }),
+      { total: 0, proxied: 0, direct: 0, blocked: 0 },
+    );
+  });
+
+  it("DashboardPage renders non-zero proxy/direct dots in live lane subtitles and highlights all active outputs", () => {
+    const builtinId = "00000000-0000-4000-8000-6d69686f6d6f";
+    const mkRule = (id, name) => ({
+      id,
+      name,
+      enabled: true,
+      match_mode: "executable_path",
+      pattern: `C:\\${name}.exe`,
+      include_children: false,
+      kill_switch: false,
+      action: { type: "proxy", proxy_id: builtinId },
+      mihomo_target: "ProxyGroup",
+    });
+
+    const renderDash = (liveApps, rules) =>
+      renderToStaticMarkup(
+        React.createElement(mod.DashboardPage, {
+          status: makeStatus({
+            mihomo: {
+              enabled: true,
+              running: true,
+              config: { enabled: true, mode: "rule", mixed_port_enabled: false, mixed_port: 7890 },
+            },
+            config: { engine_enabled: true, proxies: [], rules },
+            live_apps: liveApps,
+          }),
+          serviceOffline: false,
+          adminUnavailable: false,
+          isStartingService: false,
+          isElevated: true,
+          protectState: "ok",
+          profiles: [],
+          proxiesSnapshot: null,
+          trafficHistory: [],
+          mihomoPending: false,
+          locale: "zh-CN",
+          exitIpInfo: null,
+          exitIpLoading: false,
+          exitIpError: null,
+          aiExitProbes: null,
+          aiProbesLoading: false,
+          onRefreshExitIp: () => {},
+          t,
+          onToggleEngine: () => {},
+          onStartDaemon: () => {},
+          onSaveMihomoPatch: () => {},
+          onSetMihomoMode: () => {},
+          onNavigate: () => {},
+        }),
+      );
+
+    const mixedHtml = renderDash(
+      [
+        {
+          id: "r-mix",
+          rule_key: "r-mix",
+          rule_name: "MixedApp",
+          app_name: "MixedApp",
+          exe_path: "C:\\MixedApp.exe",
+          kill_switch: false,
+          active_connections: 13,
+          proxied_connections: 8,
+          direct_connections: 4,
+          blocked_connections: 1,
+          upload_bytes: 100,
+          download_bytes: 200,
+          outbound: "HK-01",
+          outbound_kind: "proxy",
+        },
+      ],
+      [mkRule("r-mix", "MixedApp")],
+    );
+
+    assert.ok(mixedHtml.includes('lane-sub-count is-proxy"><span class="lane-sub-dot is-proxy" aria-hidden="true"></span><span class="mono">8</span>'));
+    assert.ok(mixedHtml.includes('lane-sub-count is-direct"><span class="lane-sub-dot is-direct" aria-hidden="true"></span><span class="mono">4</span>'));
+    assert.ok(mixedHtml.includes('<span class="lane-sub-target">HK-01</span>'));
+    assert.ok(!mixedHtml.includes("lane-sub-count is-block"));
+    assert.ok(!mixedHtml.includes("lane-out is-proxy is-idle"));
+    assert.ok(!mixedHtml.includes("lane-out is-direct is-idle"));
+    assert.ok(!mixedHtml.includes("lane-out is-block is-idle"));
+
+    const proxyAndDirectHtml = renderDash(
+      [
+        {
+          id: "r-pd",
+          rule_key: "r-pd",
+          rule_name: "ProxyDirectApp",
+          app_name: "ProxyDirectApp",
+          exe_path: "C:\\ProxyDirectApp.exe",
+          kill_switch: false,
+          active_connections: 12,
+          proxied_connections: 8,
+          direct_connections: 4,
+          blocked_connections: 0,
+          upload_bytes: 100,
+          download_bytes: 200,
+          outbound: "HK-01",
+          outbound_kind: "proxy",
+        },
+      ],
+      [mkRule("r-pd", "ProxyDirectApp")],
+    );
+    assert.ok(!proxyAndDirectHtml.includes("lane-out is-proxy is-idle"));
+    assert.ok(!proxyAndDirectHtml.includes("lane-out is-direct is-idle"));
+    assert.ok(proxyAndDirectHtml.includes("lane-out is-block is-idle"));
+
+    const pureProxyHtml = renderDash(
+      [
+        {
+          id: "r-prx",
+          rule_key: "r-prx",
+          rule_name: "ProxyOnly",
+          app_name: "ProxyOnly",
+          exe_path: "C:\\ProxyOnly.exe",
+          kill_switch: false,
+          active_connections: 5,
+          proxied_connections: 5,
+          direct_connections: 0,
+          blocked_connections: 0,
+          upload_bytes: 50,
+          download_bytes: 50,
+          outbound: "JP-01",
+          outbound_kind: "proxy",
+        },
+      ],
+      [mkRule("r-prx", "ProxyOnly")],
+    );
+    assert.ok(pureProxyHtml.includes('lane-sub-count is-proxy'));
+    assert.ok(!pureProxyHtml.includes('lane-sub-count is-direct'));
+    assert.ok(pureProxyHtml.includes('<span class="lane-sub-target">JP-01</span>'));
+
+    const pureDirectHtml = renderDash(
+      [
+        {
+          id: "r-dir",
+          rule_key: "r-dir",
+          rule_name: "DirectOnly",
+          app_name: "DirectOnly",
+          exe_path: "C:\\DirectOnly.exe",
+          kill_switch: false,
+          active_connections: 6,
+          proxied_connections: 0,
+          direct_connections: 6,
+          blocked_connections: 0,
+          upload_bytes: 50,
+          download_bytes: 50,
+          outbound: null,
+          outbound_kind: "direct",
+        },
+      ],
+      [mkRule("r-dir", "DirectOnly")],
+    );
+    assert.ok(!pureDirectHtml.includes('lane-sub-count is-proxy'));
+    assert.ok(pureDirectHtml.includes('lane-sub-count is-direct"><span class="lane-sub-dot is-direct" aria-hidden="true"></span><span class="mono">6</span>'));
+    assert.ok(pureDirectHtml.includes('<span class="lane-sub-target">直连</span>'));
+    assert.ok(!pureDirectHtml.includes("ProxyGroup"));
+
+    const pureBlockHtml = renderDash(
+      [
+        {
+          id: "r-blk",
+          rule_key: "r-blk",
+          rule_name: "BlockOnly",
+          app_name: "BlockOnly",
+          exe_path: "C:\\BlockOnly.exe",
+          kill_switch: false,
+          active_connections: 2,
+          proxied_connections: 0,
+          direct_connections: 0,
+          blocked_connections: 2,
+          upload_bytes: 0,
+          download_bytes: 0,
+          outbound: null,
+          outbound_kind: "block",
+        },
+      ],
+      [mkRule("r-blk", "BlockOnly")],
+    );
+    assert.ok(!pureBlockHtml.includes('lane-sub-count is-proxy'));
+    assert.ok(!pureBlockHtml.includes('lane-sub-count is-direct'));
+    assert.ok(pureBlockHtml.includes("2 条连接 · 拦截"));
   });
 
   it("RulesPage unifies WFP block protection labels and tooltips across outbound and kill switch columns", () => {

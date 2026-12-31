@@ -849,6 +849,12 @@ pub struct LiveAppLane {
     pub kill_switch: bool,
     pub active_connections: usize,
     #[serde(default)]
+    pub proxied_connections: usize,
+    #[serde(default)]
+    pub direct_connections: usize,
+    #[serde(default)]
+    pub blocked_connections: usize,
+    #[serde(default)]
     pub upload_bytes: u64,
     #[serde(default)]
     pub download_bytes: u64,

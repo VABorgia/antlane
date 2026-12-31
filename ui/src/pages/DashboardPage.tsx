@@ -591,6 +591,58 @@ export function orderLanesForDisplay<T extends { idle?: boolean }>(
   return { visible, overflow: 0 };
 }
 
+export interface LiveLaneConnectionSplit {
+  total: number;
+  proxied: number;
+  direct: number;
+  blocked: number;
+}
+
+export function resolveLiveLaneConnectionSplit(input: {
+  lane: LiveAppLane;
+  active: boolean;
+  target: LaneKind;
+  forceBlocked?: boolean;
+  forceDirect?: boolean;
+}): LiveLaneConnectionSplit {
+  const { lane, active, target, forceBlocked = false, forceDirect = false } = input;
+  if (!active || lane.active_connections <= 0) {
+    return { total: 0, proxied: 0, direct: 0, blocked: 0 };
+  }
+  if (forceBlocked) {
+    return {
+      total: lane.active_connections,
+      proxied: 0,
+      direct: 0,
+      blocked: lane.active_connections,
+    };
+  }
+  if (forceDirect) {
+    return {
+      total: lane.active_connections,
+      proxied: 0,
+      direct: lane.active_connections,
+      blocked: 0,
+    };
+  }
+  let proxied = Math.max(0, lane.proxied_connections ?? 0);
+  let direct = Math.max(0, lane.direct_connections ?? 0);
+  let blocked = Math.max(0, lane.blocked_connections ?? 0);
+  const known = proxied + direct + blocked;
+  const total = Math.max(lane.active_connections, known);
+  const unknown = Math.max(0, total - known);
+  if (unknown > 0) {
+    if (target === "block") {
+      blocked += unknown;
+    } else if (target === "direct") {
+      direct += unknown;
+    } else {
+      proxied += unknown;
+    }
+  }
+  return { total, proxied, direct, blocked };
+}
+
 export type DirectLaneSubKey =
   | "dash.laneDirectSub"
   | "dash.laneDirectSubDefault"
@@ -1107,8 +1159,20 @@ export function DashboardPage({
       let name: string;
       let icon: ReactNode;
       let proxyTargetLabel: string | null;
+      let forceBlocked = false;
+      let forceDirect = false;
 
       if (matchedRule) {
+        const builtin =
+          matchedRule.action.type === "proxy" &&
+          matchedRule.action.proxy_id === BUILTIN_MIHOMO_PROXY_ID;
+        forceDirect = matchedRule.action.type === "direct";
+        forceBlocked =
+          matchedRule.action.type === "block" ||
+          (builtin && directBlockedRuleIds.has(matchedRule.id)) ||
+          (builtin &&
+            matchedRule.kill_switch &&
+            (coreDown || mihomoMode === "direct" || staleRuleIds.has(matchedRule.id)));
         target = resolveRuleTarget(matchedRule, lane);
         killSwitch = matchedRule.kill_switch || lane.kill_switch;
         name = matchedRule.name;
@@ -1141,8 +1205,9 @@ export function DashboardPage({
         );
       } else {
         killSwitch = lane.kill_switch;
+        forceBlocked = Boolean(coreDown && killSwitch);
         target =
-          coreDown && killSwitch
+          forceBlocked
             ? "block"
             : lane.outbound_kind === "block"
               ? "block"
@@ -1174,14 +1239,71 @@ export function DashboardPage({
         );
       }
 
-      const sub = !active
-        ? t("dash.laneIdleSub")
-        : [
-            t("dash.laneActiveConns", { count: lane.active_connections }),
-            lane.outbound || proxyTargetLabel,
-          ]
-            .filter(Boolean)
-            .join(" · ");
+      const split = resolveLiveLaneConnectionSplit({
+        lane,
+        active,
+        target,
+        forceBlocked,
+        forceDirect,
+      });
+
+      const activeTargets: LaneKind[] = [];
+      if (active) {
+        if (split.proxied > 0) activeTargets.push("proxy");
+        if (split.direct > 0) activeTargets.push("direct");
+        if (split.blocked > 0) activeTargets.push("block");
+      }
+      if (activeTargets.length === 0) {
+        activeTargets.push(target);
+      }
+
+      let sub: string;
+      let subContent: ReactNode | undefined;
+      if (!active) {
+        sub = t("dash.laneIdleSub");
+      } else if (split.proxied > 0 || split.direct > 0) {
+        const trailingLabel =
+          split.proxied > 0
+            ? lane.outbound || proxyTargetLabel || t("dash.laneProxy")
+            : t("dash.laneDirect");
+        const countParts: string[] = [];
+        if (split.proxied > 0) {
+          countParts.push(`${t("dash.laneProxy")} ${split.proxied}`);
+        }
+        if (split.direct > 0) {
+          countParts.push(`${t("dash.laneDirect")} ${split.direct}`);
+        }
+        sub = [...countParts, trailingLabel].filter(Boolean).join(" · ");
+        subContent = (
+          <span className="lane-sub-inline">
+            <span className="lane-sub-counts">
+              {split.proxied > 0 && (
+                <span className="lane-sub-count is-proxy">
+                  <span className="lane-sub-dot is-proxy" aria-hidden="true" />
+                  <span className="mono">{split.proxied}</span>
+                </span>
+              )}
+              {split.direct > 0 && (
+                <span className="lane-sub-count is-direct">
+                  <span className="lane-sub-dot is-direct" aria-hidden="true" />
+                  <span className="mono">{split.direct}</span>
+                </span>
+              )}
+            </span>
+            {trailingLabel && (
+              <>
+                <span className="lane-sub-sep" aria-hidden="true">·</span>
+                <span className="lane-sub-target">{trailingLabel}</span>
+              </>
+            )}
+          </span>
+        );
+      } else {
+        sub = [
+          t("dash.laneActiveConns", { count: split.total }),
+          t("dash.laneBlock"),
+        ].join(" · ");
+      }
 
       const configuredKind: LaneKind = matchedRule
         ? matchedRule.action.type === "proxy"
@@ -1211,10 +1333,40 @@ export function DashboardPage({
           value: lane.outbound || proxyTargetLabel!,
         });
       }
-      details.push({
-        label: t("dash.laneDetailConns"),
-        value: active ? String(lane.active_connections) : "0",
-      });
+      if (!active || split.total === 0) {
+        details.push({
+          label: t("dash.laneDetailConns"),
+          value: "0",
+          tone: "muted",
+        });
+      } else {
+        details.push({
+          label: t("dash.laneDetailConns"),
+          wrap: true,
+          value: (
+            <span className="lane-card-split">
+              {split.proxied > 0 && (
+                <span className="lane-card-split-item is-proxy">
+                  <span className="lane-sub-dot is-proxy" aria-hidden="true" />
+                  <span>{`${t("dash.laneProxy")} ${split.proxied}`}</span>
+                </span>
+              )}
+              {split.direct > 0 && (
+                <span className="lane-card-split-item is-direct">
+                  <span className="lane-sub-dot is-direct" aria-hidden="true" />
+                  <span>{`${t("dash.laneDirect")} ${split.direct}`}</span>
+                </span>
+              )}
+              {split.blocked > 0 && (
+                <span className="lane-card-split-item is-block">
+                  <span className="lane-sub-dot is-block" aria-hidden="true" />
+                  <span>{`${t("dash.laneBlock")} ${split.blocked}`}</span>
+                </span>
+              )}
+            </span>
+          ),
+        });
+      }
       details.push({
         label: t("dash.laneDetailTraffic"),
         value: `↑ ${formatCompactBytes(lane.upload_bytes)} · ↓ ${formatCompactBytes(lane.download_bytes)}`,
@@ -1259,7 +1411,9 @@ export function DashboardPage({
         id: lane.id,
         name,
         sub,
+        subContent,
         target,
+        activeTargets,
         killSwitch,
         details,
         icon,
@@ -1311,7 +1465,13 @@ export function DashboardPage({
     }
 
     const { visible, overflow } = orderLanesForDisplay(all, MAX_LANE_APPS);
-    const targets = new Set(all.filter((a) => !a.idle).map((a) => a.target));
+    const targets = new Set<LaneKind>();
+    for (const a of all) {
+      if (a.idle) continue;
+      for (const k of a.activeTargets ?? [a.target]) {
+        targets.add(k);
+      }
+    }
     return { visible, overflow, targets };
   }, [
     status,

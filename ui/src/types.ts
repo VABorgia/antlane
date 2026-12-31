@@ -1226,6 +1226,9 @@ export interface LiveAppLane {
   mihomo_target?: string | null;
   kill_switch: boolean;
   active_connections: number;
+  proxied_connections?: number;
+  direct_connections?: number;
+  blocked_connections?: number;
   upload_bytes: number;
   download_bytes: number;
   outbound?: string | null;

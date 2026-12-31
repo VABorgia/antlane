@@ -7940,6 +7940,61 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   text-overflow: ellipsis;
 }
 
+.lane-sub-inline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lane-sub-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.lane-sub-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 1;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.lane-sub-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+
+.lane-sub-dot.is-proxy {
+  background: var(--lane-proxy);
+}
+
+.lane-sub-dot.is-direct {
+  background: var(--lane-direct);
+}
+
+.lane-sub-dot.is-block {
+  background: var(--lane-block);
+}
+
+.lane-sub-sep {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.lane-sub-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .lane-node-lock {
   display: grid;
   place-items: center;
@@ -8324,6 +8379,43 @@ html[data-theme="light"][data-mica="on"] .titlebar-sidebar-toggle:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.lane-card-row.is-wrap {
+  align-items: flex-start;
+}
+
+.lane-card-row.is-wrap dd {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.lane-card-split {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 10px;
+}
+
+.lane-card-split-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.lane-card-split-item.is-proxy {
+  color: var(--lane-proxy);
+}
+
+.lane-card-split-item.is-direct {
+  color: var(--lane-direct);
+}
+
+.lane-card-split-item.is-block {
+  color: var(--lane-block);
 }
 
 .lane-card-row dd.is-lane {

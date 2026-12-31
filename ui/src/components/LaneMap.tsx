@@ -7,16 +7,20 @@ export type LaneKind = "proxy" | "direct" | "block";
 
 export interface LaneAppDetail {
   label: string;
-  value: string;
+  value: ReactNode;
   tone?: "lane" | "accent" | "muted";
+  wrap?: boolean;
 }
 
 export interface LaneApp {
   id: string;
   name: string;
   sub: string;
+  subContent?: ReactNode;
   /** Where this app's traffic currently ends up. */
   target: LaneKind;
+  /** All output lanes currently receiving connections from this app. */
+  activeTargets?: LaneKind[];
   killSwitch: boolean;
   icon: ReactNode;
   details?: LaneAppDetail[];
@@ -265,6 +269,13 @@ export function LaneMap({
     live && !app.idle && !(coreUnavailable && app.target === "proxy");
   const outLaneLive = (out: LaneOutput) =>
     live && out.active && !(coreUnavailable && out.kind === "proxy");
+  const isOutputHovered = (kind: LaneKind) =>
+    Boolean(
+      hovered &&
+        (hovered.activeTargets?.length
+          ? hovered.activeTargets.includes(kind)
+          : hovered.target === kind),
+    );
 
   return (
     <div
@@ -303,7 +314,7 @@ export function LaneMap({
           {outputs.map((out, i) => {
             const y = rightTop + i * (OUT_ROW_H + OUT_ROW_GAP) + OUT_ROW_H / 2;
             const d = curve(hubX + HUB_SIZE / 2, hubY, W - rightW, y);
-            const isOn = hovered?.target === out.kind;
+            const isOn = isOutputHovered(out.kind);
             return (
               <g
                 key={out.kind}
@@ -363,7 +374,7 @@ export function LaneMap({
             <span className="lane-node-icon">{app.icon}</span>
             <span className="lane-node-text">
               <span className="lane-node-name">{app.name}</span>
-              <span className="lane-node-sub">{app.sub}</span>
+              <span className="lane-node-sub">{app.subContent ?? app.sub}</span>
             </span>
             {app.killSwitch && (
               <span className="lane-node-lock" title={killSwitchLabel}>
@@ -406,7 +417,10 @@ export function LaneMap({
             </div>
             <dl className="lane-card-rows">
               {hovered.details.map((d) => (
-                <div key={d.label} className="lane-card-row">
+                <div
+                  key={d.label}
+                  className={`lane-card-row ${d.wrap ? "is-wrap" : ""}`}
+                >
                   <dt>{d.label}</dt>
                   <dd className={d.tone ? `is-${d.tone}` : undefined}>{d.value}</dd>
                 </div>
@@ -436,7 +450,7 @@ export function LaneMap({
           <div
             key={out.kind}
             className={`lane-out is-${out.kind} ${out.active ? "" : "is-idle"} ${
-              hovered?.target === out.kind ? "is-on" : ""
+              isOutputHovered(out.kind) ? "is-on" : ""
             }`}
             style={{ height: OUT_ROW_H }}
             title={`${out.title} · ${out.sub}`}
