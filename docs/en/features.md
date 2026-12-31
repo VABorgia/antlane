@@ -103,10 +103,12 @@ This document provides the complete reference for Antlane's capabilities, limits
 - Scheduled auto-refresh (guarded by `profile_restore_epoch` against stale async overwrites), traffic/expiry stats, and multi-profile switching with automatic validation rollback.
 - Batch import of **7 share-link protocols**: `vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://`, `tuic://`, `socks5://`, plus Base64 payloads.
 
-### 2.5 Per-App Proxy Group / Node Pinning, Cross-Profile Static Nodes & Custom Proxies
+### 2.5 Per-App Pinning, Cross-Profile Nodes, Multi-Protocol Proxies & Custom Groups
 - Pin any app rule directly to a proxy group or node in the active profile, or directly bind a static proxy node from any other imported subscription without manual YAML merging.
 - Cross-profile bindings automatically inject the node and rewrite static `dialer-proxy` chains up to **8 hops**, isolate injected nodes from proxy groups, and fail closed even without Kill Switch when missing to prevent IP jumps (inherited by TCP/UDP and child processes).
-- Add custom **SOCKS5** (TCP + UDP ASSOCIATE + username/password auth) and **HTTP CONNECT** servers with **TLS 1.2+ transport encryption** (strict OS cert verification, optional HTTP custom SNI, and non-loopback plaintext credential warnings), uniformly managed by the built-in core with live latency probes and periodic health checks.
+- Add custom **SOCKS5** (TCP + UDP ASSOCIATE + username/password auth) and **HTTP CONNECT** servers with **TLS 1.2+ transport encryption** (strict OS cert verification, optional HTTP custom SNI, and non-loopback plaintext credential warnings), or use **multi-protocol import mode** accepting a single share URI (`vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://` / `hy2://`, `tuic://`, `socks5://` / `socks://`) or single-node Clash/Mihomo YAML (VLESS, VMess, Shadowsocks, SSR, Trojan, Hysteria, Hysteria2, TUIC, SOCKS5, HTTP, AnyTLS, WireGuard) with automatic stripping of local file-path and reserved fields and encrypted storage, uniformly managed by the built-in core with live latency probes and periodic health checks.
+- Configure optional **upstream relay (`dialer-proxy`)** chaining on standalone proxies to hop outbound traffic through another standalone proxy, custom proxy group, subscription group, or cross-profile node via the built-in core (up to **8 hops**, with cycle detection, fail-closed broken-chain protection, and core-only relay delay testing).
+- Manage lightweight **custom proxy groups** combining standalone proxies, subscription nodes/groups, and cross-profile nodes in order into `select`, `fallback`, or `url-test` groups (60–3600 s interval, 0–1000 ms tolerance, reusing the configured delay test URL). Targetable by `dialer-proxy` relays, app rules, and routing rules, integrated with the live core proxy panel for switching and delay testing, surfacing degraded/broken fail-closed states, enforcing standard-user read-only protection on admin-bound groups, and persisting across presets and encrypted backups.
 
 ### 2.6 Manual Provider Updates, Group Collapse & Routing Templates
 - View and manually refresh external `proxy-providers` (**Proxies → Proxy Providers**) and `rule-providers` (**Routing Rules → Rule Providers**) individually or in batches (serialized with profile/generation checks, system-updater privilege enforcement, and post-update DNS / Kill Switch realignment).
@@ -130,7 +132,7 @@ This document provides the complete reference for Antlane's capabilities, limits
 
 ### 4.1 Native Desktop Stack & 11 Full Views
 - Built with **Rust + Tauri v2 + React 19** with native **Windows 11 Mica backdrop** (automatically falling back to a solid background on Windows 10).
-- 11 full views: **Dashboard, App Rules, Routing Rules, Proxies, Subscriptions, Presets, Automation, Connection Logs, Traffic Stats, System Logs, Settings** with a unified `1200px` workspace layout.
+- 11 full views: **Dashboard, App Rules, Routing Rules, Proxies, Subscriptions, Presets, Automation, Connection Logs, Traffic Stats, System Logs, Settings**, with a collapsible and resizable sidebar (`232–360px`, reserving at least `668px` for the workspace) and configurable content width (**Narrow** `1000px` / **Medium** `1200px` default / **Wide** full width) persisted across sessions.
 - Icon segmented **Light / Dark / System** theme switcher and automatic **简体中文 / 繁體中文 / English / Русский** localization.
 - Offline Twemoji country flag font, rounded-rectangle badge styling, and **custom themed global rounded-rectangle tooltips** (with keyboard focus accessibility, `Escape` dismissal, and scroll-out occlusion).
 - Extracts `.exe` and theme-matched **MSIX** icons (resolving light/dark variants and adapting low-contrast icons).
@@ -138,7 +140,7 @@ This document provides the complete reference for Antlane's capabilities, limits
 ### 4.2 Dashboard & Live Lanes
 - Symmetrical **Preset** and **Automation** top-row quick cards, compact header status pill, and an **Exit Guard** alert banner (jumping straight to affected rules on block or failover).
 - Real-time **Active Connections** and **Active Apps** counters (degrading cleanly to `-` when core polling is unavailable).
-- **Live Lanes**: interactive "app → Antlane → outcome" flow map for active transparent-proxy apps and WSL 2 showing per-rule exit details, Exit Guard status, and real-time Kill Switch block states.
+- **Live Lanes**: interactive "app → Antlane → outcome" flow map for active transparent-proxy apps and WSL 2 breaking down active connections by actual destination (proxied, direct, and blocked), highlighting all active output lanes on hover with detailed splits, alongside per-rule exit details, Exit Guard status, and real-time Kill Switch block states.
 - Compact 3-column metric strip (Proxies / Rules / Subscriptions), live throughput, memory usage, and Core/Mode/Mixed/Guard status (clicking Built-in Core, IPv6 Guard, or Transparent DNS rows jumps directly to **Settings**).
 
 ### 4.3 Exit IP Purity & AI Exit Guard
