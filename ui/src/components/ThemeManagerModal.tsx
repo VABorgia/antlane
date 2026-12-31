@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api } from "../api";
 import type { TranslationKey } from "../i18n";
-import { DEFAULT_THEME_PALETTE } from "../theme";
+import { DEFAULT_THEME_PALETTE, type CustomThemesLoadState } from "../theme";
 import type {
   CustomThemePreview,
   InstalledCustomTheme,
@@ -113,6 +113,7 @@ export interface ThemeManagerModalProps {
   themePalette: ThemePalette;
   onSelectPalette: (palette: ThemePalette) => void;
   customThemes: InstalledCustomTheme[];
+  customThemesLoadState: CustomThemesLoadState;
   onRefreshCustomThemes: () => Promise<InstalledCustomTheme[] | null>;
   onUpsertCustomTheme: (theme: InstalledCustomTheme) => void;
   onRemoveCustomTheme: (idOrPaletteId: string) => void;
@@ -125,6 +126,7 @@ export function ThemeManagerModal({
   themePalette,
   onSelectPalette,
   customThemes,
+  customThemesLoadState,
   onRefreshCustomThemes,
   onUpsertCustomTheme,
   onRemoveCustomTheme,
@@ -133,8 +135,19 @@ export function ThemeManagerModal({
   const [preview, setPreview] = useState<CustomThemePreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+
+  const handleRetryLoad = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await onRefreshCustomThemes();
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   const handleClose = () => {
     if (busy || deletingId) return;
@@ -507,10 +520,34 @@ export function ThemeManagerModal({
           );
         })}
 
+        {customThemesLoadState === "error" && (
+          <Banner
+            tone="warn"
+            compact
+            icon={<AlertIcon width={14} height={14} />}
+            description={t("themeManager.loadError")}
+            actions={
+              <Button
+                size="sm"
+                disabled={busy || retrying || Boolean(deletingId)}
+                onClick={() => void handleRetryLoad()}
+              >
+                {t("themeManager.retryLoadBtn")}
+              </Button>
+            }
+          />
+        )}
+
         {customThemes.length === 0 ? (
-          <div className="theme-manager-empty">
-            {t("themeManager.emptyCustom")}
-          </div>
+          customThemesLoadState === "loading" ? (
+            <div className="theme-manager-empty">
+              {t("themeManager.loadingCustom")}
+            </div>
+          ) : customThemesLoadState === "loaded" ? (
+            <div className="theme-manager-empty">
+              {t("themeManager.emptyCustom")}
+            </div>
+          ) : null
         ) : (
           customThemes.map((item) => {
             const isActive = themePalette === item.palette_id;

@@ -75,6 +75,7 @@ before(async () => {
           isThemePalette,
           normalizeThemePalette,
           readStoredThemePaletteOrNull,
+          resolveBackupRestoredPalette,
         } from "./src/theme.ts";
         export { translate } from "./src/i18n.ts";
       `,
@@ -298,6 +299,10 @@ describe("builtin theme palette catalog and i18n coverage", () => {
       "themeManager.deleted",
       "themeManager.deletedFallback",
       "themeManager.backupMissingFallback",
+      "themeManager.backupVerifyFailed",
+      "themeManager.loadingCustom",
+      "themeManager.loadError",
+      "themeManager.retryLoadBtn",
     ];
     for (const locale of locales) {
       for (const key of keys) {
@@ -896,6 +901,99 @@ describe("useTheme custom theme loading error resilience", () => {
       assert.equal(deleted.paletteAttr, undefined);
       assert.equal(deleted.styleCss, null);
       assert.equal(deleted.storeMap.get(mod.THEME_PALETTE_STORAGE_KEY), "default");
+
+      // 4) Out-of-order async refreshes: stale R1 resolving [A'] after R2 resolved [A', B]
+      //    must NOT clobber B or reset persisted palette to default; stale rejecting R0 must
+      //    NOT flip customThemesLoadState to error.
+      const resolvers = [];
+      const storeRace = makeStore({
+        [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost",
+        [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY]: "custom:nord-frost",
+        [mod.THEME_PALETTE_CSS_STORAGE_KEY]: themeV1.css,
+      });
+      const mockDocRace = makeMockDocument();
+      const raceSetPaletteCalls = [];
+      let raceListCount = 0;
+      globalThis.localStorage = storeRace.api;
+      globalThis.document = mockDocRace;
+      globalThis.window = {
+        localStorage: storeRace.api,
+        matchMedia: () => ({
+          matches: true,
+          addEventListener() {},
+          removeEventListener() {},
+        }),
+      };
+      globalThis.__ANTLANE_THEME_TEST_INVOKE__ = (cmd, args) => {
+        if (cmd === "list_custom_themes") {
+          raceListCount += 1;
+          if (raceListCount === 1) {
+            return Promise.resolve([themeV1]);
+          }
+          return new Promise((resolve, reject) => {
+            resolvers.push({ resolve, reject });
+          });
+        }
+        if (cmd === "set_window_theme_palette") {
+          raceSetPaletteCalls.push(args.palette);
+          return Promise.resolve(args.palette);
+        }
+        if (cmd === "is_window_mica_active") return Promise.resolve(false);
+        if (cmd === "set_window_theme") return Promise.resolve("dark");
+        return Promise.resolve(null);
+      };
+      const raceHarness = createMountedHarness();
+      globalThis.__ANTLANE_THEME_HOOKS__ = raceHarness.hooks;
+      try {
+        raceHarness.mount(() => useTheme());
+        await flushMicrotasks();
+
+        // Overwrite A -> start R1 (resolvers[0])
+        raceHarness.getResult().upsertCustomTheme(themeV2);
+        const r1 = raceHarness.getResult().refreshCustomThemes();
+        // Import & apply B -> start R2 (resolvers[1])
+        raceHarness.getResult().upsertCustomTheme(newTheme);
+        raceHarness.getResult().setThemePalette(newTheme.palette_id);
+        const r2 = raceHarness.getResult().refreshCustomThemes();
+
+        // R2 resolves first with [A', B]
+        resolvers[1].resolve([themeV2, newTheme]);
+        await r2;
+        await flushMicrotasks();
+        assert.equal(raceHarness.getResult().themePalette, "custom:sunset-amber");
+        assert.equal(raceHarness.getResult().customThemesLoadState, "loaded");
+
+        // Stale R1 resolves later with [A'] -> must be ignored completely
+        const r1Val = await (async () => {
+          resolvers[0].resolve([themeV2]);
+          return r1;
+        })();
+        await flushMicrotasks();
+        assert.equal(r1Val, null);
+        assert.deepEqual(
+          raceHarness.getResult().customThemes.map((t) => t.id),
+          ["nord-frost", "sunset-amber"],
+        );
+        assert.equal(raceHarness.getResult().themePalette, "custom:sunset-amber");
+        assert.equal(storeRace.map.get(mod.THEME_PALETTE_STORAGE_KEY), "custom:sunset-amber");
+        assert.equal(raceSetPaletteCalls.includes("default"), false);
+
+        // Stale rejecting R3 after newer R4 succeeds must NOT flip state to error
+        const r3 = raceHarness.getResult().refreshCustomThemes();
+        const r4 = raceHarness.getResult().refreshCustomThemes();
+        resolvers[3].resolve([themeV2, newTheme]);
+        await r4;
+        await flushMicrotasks();
+        resolvers[2].reject(new Error("stale failure"));
+        await r3;
+        await flushMicrotasks();
+        assert.equal(raceHarness.getResult().customThemesLoadState, "loaded");
+        assert.equal(raceHarness.getResult().themePalette, "custom:sunset-amber");
+      } finally {
+        raceHarness.unmount();
+        delete globalThis.__ANTLANE_THEME_HOOKS__;
+        delete globalThis.__ANTLANE_THEME_TEST_INVOKE__;
+      }
     } finally {
       globalThis.window = prevWin;
       globalThis.document = prevDoc;
@@ -905,6 +1003,60 @@ describe("useTheme custom theme loading error resilience", () => {
         globalThis.localStorage = prevStorage;
       }
     }
+  });
+});
+
+describe("resolveBackupRestoredPalette", () => {
+  it("re-verifies custom themes and preserves current palette when verification fails", async () => {
+    const installed = [
+      {
+        id: "nord-frost",
+        palette_id: "custom:nord-frost",
+        name: "Nord Frost",
+        has_texture: false,
+        css: "",
+      },
+    ];
+    let fetchCount = 0;
+
+    // Built-in palette does not require refreshing custom themes
+    const builtin = await mod.resolveBackupRestoredPalette("atelier", async () => {
+      fetchCount += 1;
+      return installed;
+    });
+    assert.deepEqual(builtin, { kind: "apply", palette: "atelier" });
+    assert.equal(fetchCount, 0);
+
+    // Invalid palette ignored
+    const invalid = await mod.resolveBackupRestoredPalette("custom:../bad", async () => {
+      fetchCount += 1;
+      return installed;
+    });
+    assert.deepEqual(invalid, { kind: "ignore" });
+    assert.equal(fetchCount, 0);
+
+    // Installed custom theme applied
+    const found = await mod.resolveBackupRestoredPalette("custom:nord-frost", async () => {
+      fetchCount += 1;
+      return installed;
+    });
+    assert.deepEqual(found, { kind: "apply", palette: "custom:nord-frost" });
+    assert.equal(fetchCount, 1);
+
+    // Missing custom theme falls back to default when refresh succeeds
+    const missing = await mod.resolveBackupRestoredPalette("custom:gone", async () => installed);
+    assert.deepEqual(missing, {
+      kind: "fallback_missing",
+      palette: "default",
+      requestedId: "custom:gone",
+    });
+
+    // Transient verification error keeps current theme instead of resetting to default
+    const unverified = await mod.resolveBackupRestoredPalette("custom:nord-frost", async () => null);
+    assert.deepEqual(unverified, {
+      kind: "keep_current_unverified",
+      requestedId: "custom:nord-frost",
+    });
   });
 });
 

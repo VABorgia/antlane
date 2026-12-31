@@ -1409,9 +1409,6 @@ pub fn list_custom_themes_in_dir_result(dir: &Path) -> Result<Vec<InstalledCusto
     for entry_res in entries {
         let entry = entry_res.map_err(|err| format!("遍历自定义主题目录失败: {err}"))?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -1422,6 +1419,22 @@ pub fn list_custom_themes_in_dir_result(dir: &Path) -> Result<Vec<InstalledCusto
             continue;
         };
         if !is_valid_theme_slug(stem) {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("读取自定义主题 {stem} 元信息失败: {err}"))?;
+        if file_type.is_dir() {
+            continue;
+        }
+        if file_type.is_symlink() {
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(format!("读取自定义主题 {stem} 元信息失败: {err}")),
+            }
+        } else if !file_type.is_file() {
             continue;
         }
         match load_custom_theme_by_slug_detailed(dir, stem) {
@@ -1453,9 +1466,6 @@ fn count_existing_valid_theme_ids(dir: &Path) -> HashSet<String> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -1465,9 +1475,23 @@ fn count_existing_valid_theme_ids(dir: &Path) -> HashSet<String> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if is_valid_theme_slug(stem) {
-            ids.insert(stem.to_string());
+        if !is_valid_theme_slug(stem) {
+            continue;
         }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            continue;
+        }
+        if file_type.is_symlink() {
+            if !fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+        } else if !file_type.is_file() {
+            continue;
+        }
+        ids.insert(stem.to_string());
     }
     ids
 }
@@ -2231,6 +2255,30 @@ mod tests {
         drop(_lock);
         let items = list_custom_themes_in_dir_result(&dir).unwrap();
         assert_eq!(items.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_custom_themes_skips_directories_named_like_theme_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_themes_dir_skip_test_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("not-a-theme.json")).unwrap();
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "id": "real-theme",
+            "name": "Real Theme",
+            "dark": { "colors": { "accent": "#44aa88" } }
+        })
+        .to_string();
+        import_custom_theme_in_dir(&dir, &json).unwrap();
+
+        let items = list_custom_themes_in_dir_result(&dir).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "real-theme");
+        assert_eq!(count_existing_valid_theme_ids(&dir).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

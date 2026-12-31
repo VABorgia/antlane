@@ -293,6 +293,37 @@ export function useResolvedTheme(): ResolvedTheme {
   );
 }
 
+export type BackupThemeRestoreDecision =
+  | { kind: "apply"; palette: ThemePalette }
+  | { kind: "fallback_missing"; palette: ThemePalette; requestedId: string }
+  | { kind: "keep_current_unverified"; requestedId: string }
+  | { kind: "ignore" };
+
+export async function resolveBackupRestoredPalette(
+  rawPalette: unknown,
+  fetchLatestThemes: () => Promise<InstalledCustomTheme[] | null>,
+): Promise<BackupThemeRestoreDecision> {
+  if (!isThemePalette(rawPalette)) {
+    return { kind: "ignore" };
+  }
+  if (!isCustomThemePalette(rawPalette)) {
+    return { kind: "apply", palette: rawPalette };
+  }
+  const latest = await fetchLatestThemes();
+  if (latest === null) {
+    return { kind: "keep_current_unverified", requestedId: rawPalette };
+  }
+  const installed = latest.some((item) => item.palette_id === rawPalette);
+  if (installed) {
+    return { kind: "apply", palette: rawPalette };
+  }
+  return {
+    kind: "fallback_missing",
+    palette: DEFAULT_THEME_PALETTE,
+    requestedId: rawPalette,
+  };
+}
+
 function sortCustomThemes(items: InstalledCustomTheme[]): InstalledCustomTheme[] {
   return [...items].sort((a, b) => {
     const nameCmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
@@ -312,6 +343,7 @@ export function useTheme() {
   const shouldPersistPaletteRef = useRef<boolean>(
     readStoredThemePaletteOrNull() !== null,
   );
+  const customThemesReqSeqRef = useRef(0);
 
   const setThemePalette = useCallback((next: ThemePalette) => {
     shouldPersistPaletteRef.current = true;
@@ -319,6 +351,7 @@ export function useTheme() {
   }, []);
 
   const upsertCustomTheme = useCallback((theme: InstalledCustomTheme) => {
+    customThemesReqSeqRef.current += 1;
     setCustomThemes((prev) => {
       const idx = prev.findIndex((item) => item.palette_id === theme.palette_id);
       const next =
@@ -330,6 +363,7 @@ export function useTheme() {
   }, []);
 
   const removeCustomTheme = useCallback((idOrPaletteId: string) => {
+    customThemesReqSeqRef.current += 1;
     setCustomThemes((prev) =>
       prev.filter(
         (item) =>
@@ -339,12 +373,19 @@ export function useTheme() {
   }, []);
 
   const refreshCustomThemes = useCallback(async () => {
+    const seq = ++customThemesReqSeqRef.current;
     try {
       const items = await api.listCustomThemes();
+      if (seq !== customThemesReqSeqRef.current) {
+        return null;
+      }
       setCustomThemes(items);
       setCustomThemesLoadState("loaded");
       return items;
     } catch {
+      if (seq !== customThemesReqSeqRef.current) {
+        return null;
+      }
       setCustomThemesLoadState("error");
       return null;
     }
@@ -354,20 +395,20 @@ export function useTheme() {
     themeMode === "system" ? systemTheme : themeMode;
 
   useEffect(() => {
-    let cancelled = false;
+    const seq = ++customThemesReqSeqRef.current;
     api
       .listCustomThemes()
       .then((items) => {
-        if (cancelled) return;
+        if (seq !== customThemesReqSeqRef.current) return;
         setCustomThemes(items);
         setCustomThemesLoadState("loaded");
       })
       .catch(() => {
-        if (cancelled) return;
+        if (seq !== customThemesReqSeqRef.current) return;
         setCustomThemesLoadState("error");
       });
     return () => {
-      cancelled = true;
+      customThemesReqSeqRef.current += 1;
     };
   }, []);
 

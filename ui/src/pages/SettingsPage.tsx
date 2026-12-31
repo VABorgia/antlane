@@ -41,7 +41,7 @@ import {
   type WindowsServiceState,
 } from "../types";
 import type { WorkspaceWidthMode } from "../workspaceWidth";
-import { BUILTIN_THEME_PALETTES } from "../theme";
+import { BUILTIN_THEME_PALETTES, type CustomThemesLoadState } from "../theme";
 import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
 import { ThemeManagerModal } from "../components/ThemeManagerModal";
 import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
@@ -301,6 +301,7 @@ interface SettingsPageProps {
   themePalette: ThemePalette;
   setThemePalette: (palette: ThemePalette) => void;
   customThemes: InstalledCustomTheme[];
+  customThemesLoadState: CustomThemesLoadState;
   onRefreshCustomThemes: () => Promise<InstalledCustomTheme[] | null>;
   onUpsertCustomTheme: (theme: InstalledCustomTheme) => void;
   onRemoveCustomTheme: (idOrPaletteId: string) => void;
@@ -373,6 +374,7 @@ export function SettingsPage({
   themePalette,
   setThemePalette,
   customThemes,
+  customThemesLoadState,
   onRefreshCustomThemes,
   onUpsertCustomTheme,
   onRemoveCustomTheme,
@@ -3637,6 +3639,7 @@ export function SettingsPage({
         themePalette={themePalette}
         onSelectPalette={setThemePalette}
         customThemes={customThemes}
+        customThemesLoadState={customThemesLoadState}
         onRefreshCustomThemes={onRefreshCustomThemes}
         onUpsertCustomTheme={onUpsertCustomTheme}
         onRemoveCustomTheme={onRemoveCustomTheme}
