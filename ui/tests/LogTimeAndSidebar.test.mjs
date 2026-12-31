@@ -737,7 +737,7 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
     assert.match(css, /\.sidebar-resize-handle\s*\{[^}]*cursor:\s*col-resize;/);
     assert.match(
       css,
-      /\.sidebar:has\(\.sidebar-resize-handle:hover\)\s*\+\s*\.workspace\s*\{[^}]*border-left-color:\s*var\(--sidebar-resize-border\)[^}]*inset 1px 0 0 var\(--sidebar-resize-inset\)/,
+      /\.sidebar:not\(\.is-resizing\):has\(\.sidebar-resize-handle:hover:not\(:focus-visible\)\)\s*\+\s*\.workspace\s*\{[^}]*border-left-color:\s*var\(--sidebar-resize-border\)[^}]*inset 1px 0 0 var\(--sidebar-resize-inset\)/,
     );
     assert.match(
       css,

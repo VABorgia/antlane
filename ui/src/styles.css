@@ -8194,7 +8194,7 @@ html[data-theme="light"][data-mica="on"] .titlebar-sidebar-toggle:hover {
   outline: none;
 }
 
-.sidebar:has(.sidebar-resize-handle:hover) + .workspace {
+.sidebar:not(.is-resizing):has(.sidebar-resize-handle:hover:not(:focus-visible)) + .workspace {
   border-left-color: var(--sidebar-resize-border);
   box-shadow:
     inset 1px 0 0 var(--sidebar-resize-inset),
