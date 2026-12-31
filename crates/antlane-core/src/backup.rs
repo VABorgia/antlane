@@ -1369,6 +1369,7 @@ fn scan_unknown_fields(payload: &Value) -> Vec<String> {
                 &[
                     "locale",
                     "theme_mode",
+                    "theme_palette",
                     "auto_check_update",
                     "include_prerelease",
                     "update_use_proxy",
@@ -2243,7 +2244,25 @@ fn parse_tolerant_routing_templates(
 }
 
 fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>) -> Option<BackupUiPrefs> {
-    let val = raw.filter(|v| !v.is_null())?;
+    let mut val = raw.filter(|v| !v.is_null())?;
+    let mut dropped = Vec::new();
+    if let Value::Object(ref mut obj) = val {
+        if let Some(raw_palette) = obj.get("theme_palette") {
+            if !raw_palette.is_null() {
+                let valid = raw_palette
+                    .as_str()
+                    .is_some_and(|p| matches!(p, "default" | "atelier"));
+                if !valid {
+                    let raw_repr = raw_palette
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| raw_palette.to_string());
+                    dropped.push(format!("theme_palette={raw_repr}"));
+                    obj.remove("theme_palette");
+                }
+            }
+        }
+    }
     let Ok(mut prefs) = serde_json::from_value::<BackupUiPrefs>(val) else {
         warnings.push(BackupWarning {
             code: "ui_prefs_ignored".to_string(),
@@ -2252,7 +2271,6 @@ fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>
         return None;
     };
 
-    let mut dropped = Vec::new();
     if let Some(ref loc) = prefs.locale {
         if !matches!(loc.as_str(), "zh-CN" | "zh-TW" | "en" | "ru") {
             dropped.push(format!("locale={loc}"));
@@ -3509,6 +3527,7 @@ mod tests {
         let ui_prefs = BackupUiPrefs {
             locale: Some("zh-CN".to_string()),
             theme_mode: Some("dark".to_string()),
+            theme_palette: Some("atelier".to_string()),
             auto_check_update: Some(true),
             include_prerelease: Some(false),
             update_use_proxy: Some(false),
@@ -3778,6 +3797,77 @@ mod tests {
             prepared.ui_prefs.as_ref().unwrap().locale.as_deref(),
             Some("ru")
         );
+    }
+
+    #[test]
+    fn backup_roundtrips_and_tolerantly_validates_theme_palette() {
+        let (app, mihomo, snap, prefs) = sample_configs();
+        assert_eq!(prefs.theme_palette.as_deref(), Some("atelier"));
+        let json = build_backup_json(
+            &app,
+            &mihomo,
+            Some(snap),
+            None,
+            Some(prefs),
+            false,
+            None,
+        )
+        .unwrap();
+        let prepared = prepare_backup_import(&json, None, 19081, &[], None).unwrap();
+        assert_eq!(
+            prepared.ui_prefs.as_ref().unwrap().theme_palette.as_deref(),
+            Some("atelier")
+        );
+        assert!(prepared.preview.unknown_fields.is_empty());
+
+        let mut future_val: Value = serde_json::from_str(&json).unwrap();
+        future_val["payload"]["ui_prefs"]["theme_palette"] = Value::String("custom-future".into());
+        let future_json = serde_json::to_string(&future_val).unwrap();
+        let future_prepared = prepare_backup_import(&future_json, None, 19081, &[], None).unwrap();
+        assert_eq!(
+            future_prepared.ui_prefs.as_ref().unwrap().theme_palette,
+            None
+        );
+        assert!(future_prepared
+            .preview
+            .warnings
+            .iter()
+            .any(|w| w.code == "ui_prefs_partial"));
+
+        for invalid_palette in [
+            serde_json::json!(123),
+            serde_json::json!({"id": "atelier"}),
+        ] {
+            let mut bad_val: Value = serde_json::from_str(&json).unwrap();
+            bad_val["payload"]["ui_prefs"]["theme_palette"] = invalid_palette;
+            let bad_json = serde_json::to_string(&bad_val).unwrap();
+            let bad_prepared = prepare_backup_import(&bad_json, None, 19081, &[], None).unwrap();
+            let bad_prefs = bad_prepared
+                .ui_prefs
+                .as_ref()
+                .expect("invalid theme_palette type must not drop other ui_prefs");
+            assert_eq!(bad_prefs.theme_palette, None);
+            assert_eq!(bad_prefs.locale.as_deref(), Some("zh-CN"));
+            assert_eq!(bad_prefs.theme_mode.as_deref(), Some("dark"));
+            assert_eq!(bad_prefs.auto_check_update, Some(true));
+            assert!(bad_prepared
+                .preview
+                .warnings
+                .iter()
+                .any(|w| w.code == "ui_prefs_partial"));
+        }
+
+        let mut legacy_val: Value = serde_json::from_str(&json).unwrap();
+        if let Some(obj) = legacy_val["payload"]["ui_prefs"].as_object_mut() {
+            obj.remove("theme_palette");
+        }
+        let legacy_json = serde_json::to_string(&legacy_val).unwrap();
+        let legacy_prepared = prepare_backup_import(&legacy_json, None, 19081, &[], None).unwrap();
+        assert_eq!(
+            legacy_prepared.ui_prefs.as_ref().unwrap().theme_palette,
+            None
+        );
+        assert!(legacy_prepared.preview.unknown_fields.is_empty());
     }
 
     #[test]

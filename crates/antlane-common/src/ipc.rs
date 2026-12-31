@@ -1635,6 +1635,8 @@ pub struct BackupUiPrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_palette: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_check_update: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_prerelease: Option<bool>,
@@ -1653,6 +1655,7 @@ impl Default for BackupUiPrefs {
         Self {
             locale: None,
             theme_mode: None,
+            theme_palette: None,
             auto_check_update: None,
             include_prerelease: None,
             update_use_proxy: None,

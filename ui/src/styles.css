@@ -814,7 +814,7 @@ textarea,
         transparent 72%
       )
       no-repeat local,
-    var(--pane-bg);
+    var(--workspace-surface, var(--pane-bg));
   border-left: 1px solid var(--workspace-border, var(--border));
   border-top: 1px solid var(--workspace-border, var(--border));
   border-top-left-radius: 12px;

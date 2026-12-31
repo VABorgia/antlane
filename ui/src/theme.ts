@@ -1,8 +1,74 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "./api";
-import type { ResolvedTheme, ThemeMode } from "./types";
+import type { ResolvedTheme, ThemeMode, ThemePalette } from "./types";
 
 export const THEME_STORAGE_KEY = "antlane.theme_mode";
+export const THEME_PALETTE_STORAGE_KEY = "antlane.theme_palette";
+export const DEFAULT_THEME_PALETTE: ThemePalette = "default";
+
+export const BUILTIN_THEME_PALETTES = [
+  { id: "default", labelKey: "theme.paletteDefault" },
+  { id: "atelier", labelKey: "theme.paletteAtelier" },
+] as const;
+
+export function isThemePalette(value: unknown): value is ThemePalette {
+  return value === "default" || value === "atelier";
+}
+
+export function normalizeThemePalette(value: unknown): ThemePalette {
+  return isThemePalette(value) ? value : DEFAULT_THEME_PALETTE;
+}
+
+export function readStoredThemePaletteOrNull(
+  storage?: Pick<Storage, "getItem"> | null,
+): ThemePalette | null {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!target) return null;
+    const raw = target.getItem(THEME_PALETTE_STORAGE_KEY);
+    return isThemePalette(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredThemePalette(
+  storage?: Pick<Storage, "getItem"> | null,
+): ThemePalette {
+  const stored = readStoredThemePaletteOrNull(storage);
+  if (stored !== null) return stored;
+  if (typeof window !== "undefined") {
+    const injected = (window as { __ANTLANE_PALETTE__?: unknown })
+      .__ANTLANE_PALETTE__;
+    if (isThemePalette(injected)) {
+      return injected;
+    }
+  }
+  return DEFAULT_THEME_PALETTE;
+}
+
+export function applyThemePalette(
+  palette: ThemePalette,
+  root?: HTMLElement | null,
+): void {
+  const target =
+    root !== undefined
+      ? root
+      : typeof document !== "undefined"
+        ? document.documentElement
+        : null;
+  if (!target) return;
+  if (palette === DEFAULT_THEME_PALETTE) {
+    delete target.dataset.palette;
+  } else {
+    target.dataset.palette = palette;
+  }
+}
 
 export function getStoredThemeMode(): ThemeMode {
   try {
@@ -73,6 +139,17 @@ export function useResolvedTheme(): ResolvedTheme {
 export function useTheme() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(getStoredThemeMode);
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
+  const [themePalette, setThemePaletteState] = useState<ThemePalette>(
+    () => getStoredThemePalette(),
+  );
+  const shouldPersistPaletteRef = useRef<boolean>(
+    readStoredThemePaletteOrNull() !== null,
+  );
+
+  const setThemePalette = useCallback((next: ThemePalette) => {
+    shouldPersistPaletteRef.current = true;
+    setThemePaletteState(normalizeThemePalette(next));
+  }, []);
 
   const resolvedTheme: ResolvedTheme =
     themeMode === "system" ? systemTheme : themeMode;
@@ -94,6 +171,43 @@ export function useTheme() {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (readStoredThemePaletteOrNull() !== null) return;
+    let cancelled = false;
+    api
+      .getUiPrefs()
+      .then((prefs) => {
+        if (
+          cancelled ||
+          shouldPersistPaletteRef.current ||
+          !isThemePalette(prefs.theme_palette)
+        ) {
+          return;
+        }
+        try {
+          localStorage.setItem(THEME_PALETTE_STORAGE_KEY, prefs.theme_palette);
+        } catch {
+          // ignore storage access issues
+        }
+        setThemePaletteState(prefs.theme_palette);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    applyThemePalette(themePalette);
+    if (!shouldPersistPaletteRef.current) return;
+    try {
+      localStorage.setItem(THEME_PALETTE_STORAGE_KEY, themePalette);
+    } catch {
+      // ignore storage access issues
+    }
+    api.setWindowThemePalette(themePalette).catch(() => {});
+  }, [themePalette]);
 
   useEffect(() => {
     applyResolvedTheme(resolvedTheme);
@@ -135,5 +249,7 @@ export function useTheme() {
     themeMode,
     resolvedTheme,
     setThemeMode,
+    themePalette,
+    setThemePalette,
   };
 }

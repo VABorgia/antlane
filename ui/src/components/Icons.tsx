@@ -553,3 +553,16 @@ export function ContentWidthIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+/** Palette icon representing theme style selection. */
+export function PaletteIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M12 3a9 9 0 1 0 0 18 2.2 2.2 0 0 0 1.6-3.7 1.8 1.8 0 0 1 1.3-3h1.6A4.5 4.5 0 0 0 21 9.8 7.5 7.5 0 0 0 12 3z" />
+      <circle cx="8" cy="10" r="1" fill="currentColor" stroke="none" />
+      <circle cx="11.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="15.5" cy="9" r="1" fill="currentColor" stroke="none" />
+      <circle cx="8.5" cy="14" r="1" fill="currentColor" stroke="none" />
+    </IconBase>
+  );
+}

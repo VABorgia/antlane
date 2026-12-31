@@ -67,6 +67,7 @@ import type {
   ShimSnapshot,
   SystemUpdaterProxyConfig,
   ThemeMode,
+  ThemePalette,
   TrafficBucketWindow,
   TrafficStatsSnapshot,
   UiPrefsSummary,
@@ -395,6 +396,8 @@ export const api = {
   uninstallServiceElevated: () =>
     invoke<WindowsServiceState>("uninstall_service_elevated"),
   setWindowTheme: (mode: ThemeMode) => invoke<ResolvedTheme>("set_window_theme", { mode }),
+  setWindowThemePalette: (palette: ThemePalette) =>
+    invoke<ThemePalette>("set_window_theme_palette", { palette }),
   isWindowMicaActive: () => invoke<boolean>("is_window_mica_active"),
   windowStartDragging: () => invoke<void>("window_start_dragging"),
   windowMinimize: () => invoke<void>("window_minimize"),

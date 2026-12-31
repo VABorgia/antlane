@@ -37,12 +37,16 @@ pub struct MonitorRect {
     pub height: u32,
 }
 
+pub const DEFAULT_THEME_PALETTE: &str = "default";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopUiPrefs {
     #[serde(default)]
     pub locale: Option<String>,
     #[serde(default)]
     pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub theme_palette: Option<String>,
     #[serde(default)]
     pub window_bounds: Option<SavedWindowBounds>,
     #[serde(default)]
@@ -56,6 +60,13 @@ pub fn normalize_theme_mode(mode: &str) -> &'static str {
         "light" => "light",
         "dark" => "dark",
         _ => "system",
+    }
+}
+
+pub fn normalize_theme_palette(palette: &str) -> &'static str {
+    match palette.trim() {
+        "atelier" => "atelier",
+        _ => DEFAULT_THEME_PALETTE,
     }
 }
 
@@ -353,8 +364,40 @@ pub fn background_color_for_is_light(is_light: bool) -> tauri::window::Color {
     }
 }
 
-pub fn resolve_background_color(theme_mode: &str) -> tauri::window::Color {
-    background_color_for_is_light(resolve_effective_is_light(theme_mode))
+pub fn background_color_for_palette_and_is_light(
+    palette: &str,
+    is_light: bool,
+) -> tauri::window::Color {
+    match (normalize_theme_palette(palette), is_light) {
+        ("atelier", true) => tauri::window::Color(0xE9, 0xEE, 0xEB, 0xFF),
+        ("atelier", false) => tauri::window::Color(0x0E, 0x0F, 0x12, 0xFF),
+        _ => background_color_for_is_light(is_light),
+    }
+}
+
+pub fn resolve_background_color_for_palette(
+    theme_mode: &str,
+    theme_palette: &str,
+) -> tauri::window::Color {
+    background_color_for_palette_and_is_light(
+        theme_palette,
+        resolve_effective_is_light(theme_mode),
+    )
+}
+
+pub fn build_window_init_script(use_mica: bool, theme_palette: &str) -> Option<String> {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if use_mica {
+        parts.push(MICA_INIT_SCRIPT);
+    }
+    if normalize_theme_palette(theme_palette) == "atelier" {
+        parts.push(r#"window.__ANTLANE_PALETTE__ = "atelier";"#);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 pub fn validate_bounds_on_monitors(
@@ -426,6 +469,7 @@ mod tests {
         let prefs = DesktopUiPrefs {
             locale: Some("zh-CN".to_string()),
             theme_mode: Some("dark".to_string()),
+            theme_palette: Some("atelier".to_string()),
             window_bounds: Some(SavedWindowBounds {
                 x: 120,
                 y: 80,
@@ -442,6 +486,7 @@ mod tests {
         fs::write(&path, r#"{"locale":"en","theme_mode":"light"}"#).unwrap();
         let legacy = load_prefs_from_path(&path);
         assert_eq!(legacy.locale.as_deref(), Some("en"));
+        assert_eq!(legacy.theme_palette, None);
         assert_eq!(legacy.lightweight_mode, None);
 
         fs::write(&path, "{not valid json").unwrap();
@@ -548,11 +593,11 @@ mod tests {
         assert_eq!(resolve_tauri_theme("unknown"), None);
 
         assert_eq!(
-            resolve_background_color("light"),
+            resolve_background_color_for_palette("light", DEFAULT_THEME_PALETTE),
             tauri::window::Color(0xF7, 0xF9, 0xF8, 0xFF)
         );
         assert_eq!(
-            resolve_background_color("dark"),
+            resolve_background_color_for_palette("dark", DEFAULT_THEME_PALETTE),
             tauri::window::Color(0x15, 0x18, 0x16, 0xFF)
         );
     }
@@ -580,5 +625,49 @@ mod tests {
             resolve_mica_effects("dark").effects,
             vec![tauri::window::Effect::MicaDark]
         );
+    }
+
+    #[test]
+    fn normalize_palette_background_and_init_script() {
+        assert_eq!(normalize_theme_palette("atelier"), "atelier");
+        assert_eq!(normalize_theme_palette(" atelier "), "atelier");
+        assert_eq!(normalize_theme_palette("default"), "default");
+        assert_eq!(normalize_theme_palette("unknown"), "default");
+
+        assert_eq!(
+            background_color_for_palette_and_is_light("default", true),
+            tauri::window::Color(0xF7, 0xF9, 0xF8, 0xFF)
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light("default", false),
+            tauri::window::Color(0x15, 0x18, 0x16, 0xFF)
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light("atelier", true),
+            tauri::window::Color(0xE9, 0xEE, 0xEB, 0xFF)
+        );
+        assert_eq!(
+            background_color_for_palette_and_is_light("atelier", false),
+            tauri::window::Color(0x0E, 0x0F, 0x12, 0xFF)
+        );
+        assert_eq!(
+            resolve_background_color_for_palette("dark", "atelier"),
+            tauri::window::Color(0x0E, 0x0F, 0x12, 0xFF)
+        );
+
+        assert_eq!(build_window_init_script(false, "default"), None);
+        assert_eq!(
+            build_window_init_script(false, "atelier").as_deref(),
+            Some(r#"window.__ANTLANE_PALETTE__ = "atelier";"#)
+        );
+        assert_eq!(
+            build_window_init_script(true, "default").as_deref(),
+            Some(MICA_INIT_SCRIPT)
+        );
+        let both = build_window_init_script(true, "atelier").unwrap();
+        assert!(both.contains(MICA_INIT_SCRIPT));
+        assert!(both.contains(r#"window.__ANTLANE_PALETTE__ = "atelier";"#));
+        // Arbitrary input must never be interpolated into init script
+        assert_eq!(build_window_init_script(false, "evil\");alert(1)//"), None);
     }
 }

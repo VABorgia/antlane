@@ -789,6 +789,7 @@ export interface UiPrefsSummary {
   lightweight_mode: boolean;
   locale: string;
   theme_mode: string;
+  theme_palette: string;
 }
 
 export interface AppRule {
@@ -1331,6 +1332,7 @@ export interface BackendStartupStatus {
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
+export type ThemePalette = "default" | "atelier";
 export type IconBackplate = "none" | "light" | "dark";
 
 export interface ResolvedAppIcon {
@@ -1480,6 +1482,7 @@ export interface UpdateProgressEvent {
 export interface BackupUiPrefs {
   locale?: Locale | string | null;
   theme_mode?: ThemeMode | string | null;
+  theme_palette?: ThemePalette | string | null;
   auto_check_update?: boolean | null;
   include_prerelease?: boolean | null;
   update_use_proxy?: boolean | null;

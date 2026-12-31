@@ -35,10 +35,12 @@ import {
   type PickedBackupFile,
   type SystemUpdaterProxyConfig,
   type ThemeMode,
+  type ThemePalette,
   type UpdateCheckResult,
   type WindowsServiceState,
 } from "../types";
 import type { WorkspaceWidthMode } from "../workspaceWidth";
+import { BUILTIN_THEME_PALETTES } from "../theme";
 import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
 import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
 import {
@@ -54,6 +56,7 @@ import {
   LayersIcon,
   MonitorIcon,
   MoonIcon,
+  PaletteIcon,
   PowerIcon,
   RefreshIcon,
   RulesIcon,
@@ -293,6 +296,8 @@ interface SettingsPageProps {
   setLocale: (loc: Locale) => void;
   themeMode: ThemeMode;
   setThemeMode: (mode: ThemeMode) => void;
+  themePalette: ThemePalette;
+  setThemePalette: (palette: ThemePalette) => void;
   workspaceWidth: WorkspaceWidthMode;
   onSetWorkspaceWidth: (mode: WorkspaceWidthMode) => void;
   mihomoPending: boolean;
@@ -359,6 +364,8 @@ export function SettingsPage({
   setLocale,
   themeMode,
   setThemeMode,
+  themePalette,
+  setThemePalette,
   workspaceWidth,
   onSetWorkspaceWidth,
   mihomoPending,
@@ -957,6 +964,7 @@ export function SettingsPage({
         uiPrefs: {
           locale,
           theme_mode: themeMode,
+          theme_palette: themePalette,
           auto_check_update: autoCheckUpdate,
           include_prerelease: includePrerelease,
           update_use_proxy: updateUseProxy,
@@ -1255,6 +1263,23 @@ export function SettingsPage({
                   ariaLabel: t("theme.darkMode"),
                 },
               ]}
+            />
+          }
+        />
+        <SettingRow
+          icon={<PaletteIcon />}
+          iconTone="accent"
+          title={t("settings.themePaletteTitle")}
+          description={t("settings.themePaletteDesc")}
+          control={
+            <CustomSelect<ThemePalette>
+              ariaLabel={t("settings.themePaletteAria")}
+              value={themePalette}
+              onChange={setThemePalette}
+              options={BUILTIN_THEME_PALETTES.map((palette) => ({
+                value: palette.id,
+                label: t(palette.labelKey),
+              }))}
             />
           }
         />

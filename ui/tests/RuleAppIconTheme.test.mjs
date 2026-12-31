@@ -435,6 +435,7 @@ describe("RuleAppIcon and CompactProcessIcon theme switching", () => {
                   export const useState = (init) => globalThis.__ANTLANE_MOUNT_HOOKS__.useState(init);
                   export const useRef = (init) => globalThis.__ANTLANE_MOUNT_HOOKS__.useRef(init);
                   export const useEffect = (fn, deps) => globalThis.__ANTLANE_MOUNT_HOOKS__.useEffect(fn, deps);
+                  export const useCallback = (fn) => fn;
                   export const useSyncExternalStore = (sub, snap) => globalThis.__ANTLANE_MOUNT_HOOKS__.useSyncExternalStore(sub, snap);
                   export function createElement(type, props, ...children) {
                     return { type, props: { ...(props || {}), children } };
