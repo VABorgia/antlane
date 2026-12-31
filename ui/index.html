@@ -29,6 +29,23 @@
           ) {
             document.documentElement.dataset.workspaceWidth = savedWidth;
           }
+          var savedSidebarWidth = Number(
+            localStorage.getItem("antlane.sidebar.width"),
+          );
+          if (Number.isFinite(savedSidebarWidth) && savedSidebarWidth > 0) {
+            var maxSidebarWidth =
+              window.innerWidth > 0
+                ? Math.max(232, Math.min(360, Math.floor(window.innerWidth - 668)))
+                : 360;
+            var clampedSidebarWidth = Math.min(
+              maxSidebarWidth,
+              Math.max(232, Math.round(savedSidebarWidth)),
+            );
+            document.documentElement.style.setProperty(
+              "--sidebar-width",
+              clampedSidebarWidth + "px",
+            );
+          }
           if (window.__ANTLANE_MICA__ === true) {
             document.documentElement.dataset.mica = "on";
           }

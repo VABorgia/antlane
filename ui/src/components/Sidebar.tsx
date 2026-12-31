@@ -1,5 +1,23 @@
-import type { TransitionEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+  type TransitionEvent,
+} from "react";
 import type { TranslationKey } from "../i18n";
+import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  clampSidebarWidthToRange,
+  resolveSidebarResizeEnd,
+  resolveSidebarResizeKeyboardAction,
+  type SidebarResizeEndReason,
+  type SidebarResizeSession,
+} from "../sidebarState";
 import { requestGlobalTooltipReposition } from "./ui/GlobalTooltip";
 import type { ProtectState } from "../protectState";
 import {
@@ -131,6 +149,13 @@ interface SidebarProps {
   page: NavPage;
   onSelectPage: (page: NavPage) => void;
   collapsed?: boolean;
+  width?: number;
+  minWidth?: number;
+  maxWidth?: number;
+  onResizeWidth?: (width: number) => void;
+  onCommitWidth?: (width: number) => void;
+  onCancelResize?: () => void;
+  onResetWidth?: () => void;
   protectState: ProtectState;
   automationState?: SidebarAutomationState;
   isElevated?: boolean | null;
@@ -154,6 +179,13 @@ export function Sidebar({
   page,
   onSelectPage,
   collapsed = false,
+  width = SIDEBAR_DEFAULT_WIDTH,
+  minWidth = SIDEBAR_MIN_WIDTH,
+  maxWidth = SIDEBAR_MAX_WIDTH,
+  onResizeWidth,
+  onCommitWidth,
+  onCancelResize,
+  onResetWidth,
   protectState,
   automationState = "off",
   isElevated,
@@ -215,10 +247,142 @@ export function Sidebar({
     routingRulesCount !== null || customRulesCount > 0
       ? formatNavCount(routingRulesCount ?? customRulesCount)
       : null;
+  const asideRef = useRef<HTMLElement | null>(null);
+  const dragRef = useRef<SidebarResizeSession | null>(null);
+  const onResizeWidthRef = useRef(onResizeWidth);
+  const onCommitWidthRef = useRef(onCommitWidth);
+  const onCancelResizeRef = useRef(onCancelResize);
+  onResizeWidthRef.current = onResizeWidth;
+  onCommitWidthRef.current = onCommitWidth;
+  onCancelResizeRef.current = onCancelResize;
+  const [isResizing, setIsResizing] = useState(false);
+
+  const endActiveResize = (
+    reason: SidebarResizeEndReason,
+    expectedPointerId?: number,
+    targetEl?: HTMLDivElement | null,
+  ) => {
+    const session = dragRef.current;
+    if (!session) return;
+    if (expectedPointerId !== undefined && session.pointerId !== expectedPointerId) {
+      return;
+    }
+    dragRef.current = null;
+    if (targetEl?.hasPointerCapture?.(session.pointerId)) {
+      targetEl.releasePointerCapture(session.pointerId);
+    }
+    if (reason !== "unmount") {
+      setIsResizing(false);
+    }
+    if (typeof document !== "undefined") {
+      document.body.classList.remove("is-resizing-sidebar");
+    }
+    const result = resolveSidebarResizeEnd(session, reason);
+    if (result.action === "commit") {
+      (onCommitWidthRef.current ?? onResizeWidthRef.current)?.(result.width);
+    } else if (result.action === "cancel") {
+      if (onCancelResizeRef.current) {
+        onCancelResizeRef.current();
+      } else {
+        onResizeWidthRef.current?.(result.width);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (collapsed) {
+      if (dragRef.current) {
+        endActiveResize("collapse");
+      } else if (isResizing) {
+        setIsResizing(false);
+        document.body.classList.remove("is-resizing-sidebar");
+      }
+    }
+  }, [collapsed, isResizing]);
+
+  useEffect(() => {
+    return () => {
+      endActiveResize("unmount");
+    };
+  }, []);
+
+  const canResize = Boolean(onResizeWidth || onCommitWidth || onResetWidth);
+
+  const handleResizePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (
+      collapsed ||
+      !onResizeWidth ||
+      e.button !== 0 ||
+      e.isPrimary === false ||
+      dragRef.current
+    ) {
+      return;
+    }
+    e.preventDefault();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    const renderedWidth = asideRef.current?.getBoundingClientRect().width;
+    const startWidth = clampSidebarWidthToRange(
+      renderedWidth && renderedWidth > 0 ? renderedWidth : width,
+      minWidth,
+      maxWidth,
+    );
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startWidth,
+      latestWidth: startWidth,
+      moved: false,
+    };
+    setIsResizing(true);
+    document.body.classList.add("is-resizing-sidebar");
+  };
+
+  const handleResizePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const session = dragRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+    const next = clampSidebarWidthToRange(
+      session.startWidth + (e.clientX - session.startX),
+      minWidth,
+      maxWidth,
+    );
+    if (next !== session.latestWidth) {
+      session.latestWidth = next;
+      session.moved = true;
+      onResizeWidth?.(next);
+    }
+  };
+
+  const handleResizeDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    endActiveResize("cancel");
+    onResetWidth?.();
+  };
+
+  const handleResizeKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const result = resolveSidebarResizeKeyboardAction(
+      e.key,
+      width,
+      minWidth,
+      maxWidth,
+      e.shiftKey,
+    );
+    if (result === null) return;
+    e.preventDefault();
+    if (result.action === "reset") {
+      if (onResetWidth) {
+        onResetWidth();
+      } else {
+        (onCommitWidth ?? onResizeWidth)?.(minWidth);
+      }
+    } else if (result.action === "commit") {
+      (onCommitWidth ?? onResizeWidth)?.(result.width);
+    }
+  };
 
   return (
     <aside
-      className={`sidebar${collapsed ? " is-collapsed" : ""}`}
+      ref={asideRef}
+      className={`sidebar${collapsed ? " is-collapsed" : ""}${isResizing ? " is-resizing" : ""}`}
       onTransitionEnd={(e: TransitionEvent<HTMLElement>) => {
         if (shouldRepositionTooltipOnSidebarTransition(e)) {
           requestGlobalTooltipReposition();
@@ -487,6 +651,26 @@ export function Sidebar({
           </button>
         )}
       </div>
+
+      {!collapsed && canResize && (
+        <div
+          className="sidebar-resize-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("sidebar.resizeAria")}
+          aria-valuemin={minWidth}
+          aria-valuemax={maxWidth}
+          aria-valuenow={Math.round(width)}
+          tabIndex={0}
+          onPointerDown={handleResizePointerDown}
+          onPointerMove={handleResizePointerMove}
+          onPointerUp={(e) => endActiveResize("commit", e.pointerId, e.currentTarget)}
+          onPointerCancel={(e) => endActiveResize("cancel", e.pointerId, e.currentTarget)}
+          onLostPointerCapture={(e) => endActiveResize("cancel", e.pointerId, e.currentTarget)}
+          onDoubleClick={handleResizeDoubleClick}
+          onKeyDown={handleResizeKeyDown}
+        />
+      )}
     </aside>
   );
 }

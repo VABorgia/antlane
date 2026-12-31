@@ -34,9 +34,23 @@ before(async () => {
         } from "./src/logTimeHelpers.ts";
         export {
           SIDEBAR_COLLAPSED_STORAGE_KEY,
+          SIDEBAR_DEFAULT_WIDTH,
+          SIDEBAR_MAX_WIDTH,
+          SIDEBAR_MIN_WIDTH,
+          SIDEBAR_MIN_WORKSPACE_WIDTH,
+          SIDEBAR_WIDTH_STORAGE_KEY,
+          applySidebarWidth,
+          clampSidebarWidth,
+          clampSidebarWidthToRange,
           readStoredSidebarCollapsed,
-          writeStoredSidebarCollapsed,
+          readStoredSidebarWidth,
+          resolveMaxSidebarWidth,
+          resolveSidebarResizeEnd,
+          resolveSidebarResizeKeyboardAction,
+          resolveSidebarResizeKeyboardWidth,
           shouldHandleSidebarToggleShortcut,
+          writeStoredSidebarCollapsed,
+          writeStoredSidebarWidth,
         } from "./src/sidebarState.ts";
         export {
           DEFAULT_WORKSPACE_WIDTH_MODE,
@@ -198,6 +212,183 @@ describe("sidebarState helpers", () => {
     assert.equal(mod.readStoredSidebarCollapsed(storage), false);
   });
 
+  it("defaults, clamps, rounds, and persists sidebar width via provided storage", () => {
+    const data = new Map();
+    const storage = {
+      getItem: (k) => (data.has(k) ? data.get(k) : null),
+      setItem: (k, v) => data.set(k, v),
+    };
+    assert.equal(mod.readStoredSidebarWidth(storage), mod.SIDEBAR_DEFAULT_WIDTH);
+    assert.equal(mod.SIDEBAR_MIN_WIDTH, 232);
+    assert.equal(mod.SIDEBAR_MAX_WIDTH, 360);
+
+    for (const raw of ["", "   ", "abc", "NaN", "Infinity"]) {
+      data.set(mod.SIDEBAR_WIDTH_STORAGE_KEY, raw);
+      assert.equal(mod.readStoredSidebarWidth(storage), 232);
+    }
+
+    data.set(mod.SIDEBAR_WIDTH_STORAGE_KEY, "150");
+    assert.equal(mod.readStoredSidebarWidth(storage), 232);
+    data.set(mod.SIDEBAR_WIDTH_STORAGE_KEY, "500");
+    assert.equal(mod.readStoredSidebarWidth(storage), 360);
+    data.set(mod.SIDEBAR_WIDTH_STORAGE_KEY, "295.6");
+    assert.equal(mod.readStoredSidebarWidth(storage), 296);
+
+    mod.writeStoredSidebarWidth(280, storage);
+    assert.equal(data.get(mod.SIDEBAR_WIDTH_STORAGE_KEY), "280");
+    assert.equal(mod.readStoredSidebarWidth(storage), 280);
+
+    mod.writeStoredSidebarWidth(360, storage);
+    assert.equal(data.get(mod.SIDEBAR_WIDTH_STORAGE_KEY), "360");
+    assert.equal(mod.readStoredSidebarWidth(storage), 360);
+
+    mod.writeStoredSidebarWidth(100, storage);
+    assert.equal(data.get(mod.SIDEBAR_WIDTH_STORAGE_KEY), "232");
+    mod.writeStoredSidebarWidth(999, storage);
+    assert.equal(data.get(mod.SIDEBAR_WIDTH_STORAGE_KEY), "360");
+  });
+
+  it("clamps max sidebar width dynamically for narrow viewports without dropping below 232", () => {
+    assert.equal(mod.SIDEBAR_MIN_WORKSPACE_WIDTH, 668);
+    assert.equal(mod.resolveMaxSidebarWidth(1120), 360);
+    assert.equal(mod.resolveMaxSidebarWidth(1028), 360);
+    assert.equal(mod.resolveMaxSidebarWidth(961), 293);
+    assert.equal(mod.resolveMaxSidebarWidth(960), 292);
+    assert.equal(mod.resolveMaxSidebarWidth(900), 232);
+    assert.equal(mod.resolveMaxSidebarWidth(700), 232);
+    assert.equal(mod.resolveMaxSidebarWidth(null), 360);
+
+    assert.equal(mod.clampSidebarWidth(320, 1120), 320);
+    assert.equal(mod.clampSidebarWidth(320, 960), 292);
+    assert.equal(mod.clampSidebarWidth(320, 900), 232);
+    assert.equal(mod.clampSidebarWidth(Number.NaN, 1120), 232);
+  });
+
+  it("keeps index.html pre-paint width clamp synchronized with sidebarState constants", () => {
+    const html = fs.readFileSync(path.join(uiRoot, "index.html"), "utf8");
+    assert.match(html, /window\.innerWidth\s*-\s*668/);
+    assert.match(html, /Math\.max\(\s*232,\s*Math\.min\(\s*360/);
+    assert.doesNotMatch(html, /window\.innerWidth\s*-\s*520/);
+  });
+
+  it("preserves enough table width for Routing Rules and Traffic Stats at narrow windows", () => {
+    const trafficMinRowWidth = 180 + 110 + 110 + 88 + 24 + 32; // columns + gaps + horizontal padding = 544
+    const routingFixedOverhead = 64 + 136 + 172 + 34 + 40 + 28 + 7; // fixed cols + gaps + padding + scrollbar = 481
+
+    for (const [windowWidth, innerPadding] of [
+      [900, 40], // @media (max-width: 960px): padding 20px * 2
+      [961, 64], // standard padding 32px * 2
+      [1120, 64],
+    ]) {
+      const maxSidebar = mod.resolveMaxSidebarWidth(windowWidth);
+      const workspaceWidth = windowWidth - maxSidebar;
+      const tableInnerWidth = workspaceWidth - innerPadding - 10;
+      assert.ok(
+        workspaceWidth >= mod.SIDEBAR_MIN_WORKSPACE_WIDTH,
+        `window=${windowWidth}: workspace=${workspaceWidth} < ${mod.SIDEBAR_MIN_WORKSPACE_WIDTH}`,
+      );
+      assert.ok(
+        tableInnerWidth >= trafficMinRowWidth,
+        `window=${windowWidth}: tableInner=${tableInnerWidth} < trafficMin=${trafficMinRowWidth}`,
+      );
+      assert.ok(
+        tableInnerWidth - routingFixedOverhead >= 100,
+        `window=${windowWidth}: routingPayload=${tableInnerWidth - routingFixedOverhead} < 100`,
+      );
+    }
+  });
+
+  it("commits on normal pointer release and rolls back on cancel, collapse, or unmount", () => {
+    const movedSession = {
+      pointerId: 7,
+      startX: 260,
+      startWidth: 260,
+      latestWidth: 320,
+      moved: true,
+    };
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "commit"), {
+      action: "commit",
+      width: 320,
+    });
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "cancel"), {
+      action: "cancel",
+      width: 260,
+    });
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "collapse"), {
+      action: "cancel",
+      width: 260,
+    });
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "unmount"), {
+      action: "cancel",
+      width: 260,
+    });
+
+    const unmovedSession = { ...movedSession, latestWidth: 260, moved: false };
+    for (const reason of ["commit", "cancel", "collapse", "unmount"]) {
+      assert.deepEqual(mod.resolveSidebarResizeEnd(unmovedSession, reason), {
+        action: "noop",
+      });
+    }
+  });
+
+  it("applies --sidebar-width CSS variable on the target root element", () => {
+    const props = new Map();
+    const fakeRoot = { style: { setProperty: (k, v) => props.set(k, v) } };
+    mod.applySidebarWidth(304, fakeRoot);
+    assert.equal(props.get("--sidebar-width"), "304px");
+    mod.applySidebarWidth(999, fakeRoot);
+    assert.equal(props.get("--sidebar-width"), "360px");
+    mod.applySidebarWidth(100, fakeRoot);
+    assert.equal(props.get("--sidebar-width"), "232px");
+  });
+
+  it("resolves keyboard resize steps and ignores unrelated keys", () => {
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("ArrowRight", 250, 232, 360, false), 266);
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("ArrowRight", 250, 232, 360, true), 282);
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("ArrowLeft", 250, 232, 360, false), 234);
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("ArrowLeft", 250, 232, 360, true), 232);
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("ArrowRight", 355, 232, 360, false), 360);
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("Home", 300, 232, 360, false), 232);
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("End", 250, 232, 360, false), 360);
+    assert.equal(mod.resolveSidebarResizeKeyboardWidth("Enter", 250, 232, 360, false), null);
+  });
+
+  it("avoids overwriting stored width on keyboard no-op in narrow viewports and guards concurrent pointers", () => {
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("ArrowRight", 292, 232, 292, false),
+      { action: "noop" },
+    );
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("End", 292, 232, 292, false),
+      { action: "noop" },
+    );
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("Home", 292, 232, 292, false),
+      { action: "reset" },
+    );
+    assert.deepEqual(
+      mod.resolveSidebarResizeKeyboardAction("ArrowLeft", 292, 232, 292, false),
+      { action: "commit", width: 276 },
+    );
+    assert.equal(
+      mod.resolveSidebarResizeKeyboardAction("Enter", 292, 232, 292, false),
+      null,
+    );
+
+    const sidebarSource = fs.readFileSync(
+      path.join(uiRoot, "src", "components", "Sidebar.tsx"),
+      "utf8",
+    );
+    assert.match(
+      sidebarSource,
+      /const handleResizePointerDown[\s\S]*?dragRef\.current/,
+    );
+    assert.match(
+      sidebarSource,
+      /const handleResizePointerDown[\s\S]*?e\.isPrimary\s*===\s*false/,
+    );
+  });
+
   it("matches Ctrl+B / Cmd+B only outside editable elements", () => {
     assert.equal(
       mod.shouldHandleSidebarToggleShortcut({
@@ -329,6 +520,82 @@ describe("Collapsible Sidebar & TitleBar rendering", () => {
     assert.doesNotMatch(html, /data-tooltip-placement="right"/);
   });
 
+  it("renders sidebar resize handle with separator ARIA attributes when expanded and hides it when collapsed", () => {
+    const expandedHtml = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        page: "dashboard",
+        onSelectPage: () => {},
+        collapsed: false,
+        width: 296,
+        minWidth: 232,
+        maxWidth: 360,
+        onResizeWidth: () => {},
+        onCommitWidth: () => {},
+        onResetWidth: () => {},
+        protectState: "ok",
+        isElevated: false,
+        proxiesCount: 8,
+        rulesCount: 5,
+        routingRulesCount: 120,
+        customRulesCount: 2,
+        profilesCount: 1,
+        presetsCount: 3,
+        mihomoProxiesSnap: null,
+        hasUpdate: false,
+        relaunchingAdmin: false,
+        relaunchingStandard: false,
+        onRelaunchAsAdmin: () => {},
+        onRelaunchAsStandardUser: () => {},
+        t,
+      }),
+    );
+
+    const handleMatch = expandedHtml.match(/<div class="sidebar-resize-handle"[^>]*>/);
+    assert.ok(handleMatch, "Expected .sidebar-resize-handle in expanded mode");
+    const handleTag = handleMatch[0];
+    assert.match(handleTag, /role="separator"/);
+    assert.match(handleTag, /aria-orientation="vertical"/);
+    assert.match(handleTag, /aria-valuemin="232"/);
+    assert.match(handleTag, /aria-valuemax="360"/);
+    assert.match(handleTag, /aria-valuenow="296"/);
+    assert.doesNotMatch(handleTag, /title=/);
+    assert.doesNotMatch(handleTag, /data-tooltip-placement=/);
+    assert.doesNotMatch(expandedHtml, /data-tooltip-placement="right"/);
+
+    const collapsedHtml = renderToStaticMarkup(
+      React.createElement(mod.Sidebar, {
+        page: "dashboard",
+        onSelectPage: () => {},
+        collapsed: true,
+        width: 296,
+        minWidth: 232,
+        maxWidth: 360,
+        onResizeWidth: () => {},
+        onCommitWidth: () => {},
+        onResetWidth: () => {},
+        protectState: "ok",
+        isElevated: false,
+        proxiesCount: 8,
+        rulesCount: 5,
+        routingRulesCount: 120,
+        customRulesCount: 2,
+        profilesCount: 1,
+        presetsCount: 3,
+        mihomoProxiesSnap: null,
+        hasUpdate: true,
+        relaunchingAdmin: false,
+        relaunchingStandard: false,
+        onRelaunchAsAdmin: () => {},
+        onRelaunchAsStandardUser: () => {},
+        t,
+      }),
+    );
+
+    assert.doesNotMatch(collapsedHtml, /sidebar-resize-handle/);
+    const rightPlacementCount = (collapsedHtml.match(/data-tooltip-placement="right"/g) ?? []).length;
+    assert.equal(rightPlacementCount, 13);
+  });
+
   it("repositions tooltips only on the sidebar element's width transitionend", () => {
     const aside = {};
     const child = {};
@@ -430,6 +697,7 @@ describe("workspaceWidth helpers and i18n", () => {
         "settings.workspaceWidthNarrow",
         "settings.workspaceWidthMedium",
         "settings.workspaceWidthWide",
+        "sidebar.resizeAria",
       ]) {
         const value = mod.translate(locale, key);
         assert.equal(typeof value, "string");
@@ -464,6 +732,9 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
       css,
       /:root\[data-workspace-width="wide"\]\s*\{[^}]*--workspace-max-width:\s*100%;/,
     );
+    assert.match(css, /\.sidebar\s*\{[^}]*width:\s*var\(--sidebar-width,\s*232px\);/);
+    assert.match(css, /\.sidebar\.is-resizing\s*\{[^}]*transition:\s*none;/);
+    assert.match(css, /\.sidebar-resize-handle\s*\{[^}]*cursor:\s*col-resize;/);
     assert.match(css, /\.sidebar\.is-collapsed\s*\{[^}]*width:\s*58px;/);
     const toggleMatch = css.match(/\.titlebar-sidebar-toggle\s*\{([^}]*)\}/);
     assert.ok(toggleMatch, "Expected .titlebar-sidebar-toggle CSS rule");

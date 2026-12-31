@@ -103,9 +103,16 @@ import {
 } from "./pollingHelpers";
 import { useTheme } from "./theme";
 import {
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  applySidebarWidth,
+  clampSidebarWidth,
   readStoredSidebarCollapsed,
+  readStoredSidebarWidth,
+  resolveMaxSidebarWidth,
   shouldHandleSidebarToggleShortcut,
   writeStoredSidebarCollapsed,
+  writeStoredSidebarWidth,
 } from "./sidebarState";
 import {
   applyWorkspaceWidth,
@@ -492,8 +499,22 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
     readStoredSidebarCollapsed(),
   );
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
+    readStoredSidebarWidth(),
+  );
+  const [sidebarDraftWidth, setSidebarDraftWidth] = useState<number | null>(
+    null,
+  );
+  const [viewportWidth, setViewportWidth] = useState<number | null>(() =>
+    typeof window !== "undefined" ? window.innerWidth : null,
+  );
   const [workspaceWidth, setWorkspaceWidth] = useState<WorkspaceWidthMode>(() =>
     readStoredWorkspaceWidth(),
+  );
+  const maxSidebarWidth = resolveMaxSidebarWidth(viewportWidth);
+  const effectiveSidebarWidth = clampSidebarWidth(
+    sidebarDraftWidth ?? sidebarWidth,
+    viewportWidth,
   );
   const handleSetWorkspaceWidth = useCallback((next: WorkspaceWidthMode) => {
     applyWorkspaceWidth(next);
@@ -501,6 +522,17 @@ export default function App() {
     setWorkspaceWidth(next);
     requestGlobalTooltipReposition();
   }, []);
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useLayoutEffect(() => {
+    applySidebarWidth(effectiveSidebarWidth);
+    requestGlobalTooltipReposition();
+  }, [effectiveSidebarWidth]);
 
   useLayoutEffect(() => {
     applyWorkspaceWidth(workspaceWidth);
@@ -510,6 +542,32 @@ export default function App() {
   useLayoutEffect(() => {
     requestGlobalTooltipReposition();
   }, [sidebarCollapsed]);
+  const handleResizeSidebarWidth = useCallback(
+    (next: number) => {
+      setSidebarDraftWidth(clampSidebarWidth(next, viewportWidth));
+    },
+    [viewportWidth],
+  );
+  const handleCommitSidebarWidth = useCallback(
+    (next: number) => {
+      const clamped = clampSidebarWidth(next, viewportWidth);
+      setSidebarDraftWidth(null);
+      setSidebarWidth(clamped);
+      writeStoredSidebarWidth(clamped);
+      requestGlobalTooltipReposition();
+    },
+    [viewportWidth],
+  );
+  const handleCancelSidebarResize = useCallback(() => {
+    setSidebarDraftWidth(null);
+    requestGlobalTooltipReposition();
+  }, []);
+  const handleResetSidebarWidth = useCallback(() => {
+    setSidebarDraftWidth(null);
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    writeStoredSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    requestGlobalTooltipReposition();
+  }, []);
   const toggleSidebarCollapsed = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
@@ -3543,6 +3601,13 @@ export default function App() {
           page={page}
           onSelectPage={setPage}
           collapsed={sidebarCollapsed}
+          width={effectiveSidebarWidth}
+          minWidth={SIDEBAR_MIN_WIDTH}
+          maxWidth={maxSidebarWidth}
+          onResizeWidth={handleResizeSidebarWidth}
+          onCommitWidth={handleCommitSidebarWidth}
+          onCancelResize={handleCancelSidebarResize}
+          onResetWidth={handleResetSidebarWidth}
           protectState={protectState}
           automationState={resolveSidebarAutomationState(
             status?.automation,
