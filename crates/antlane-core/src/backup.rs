@@ -2244,7 +2244,25 @@ fn parse_tolerant_routing_templates(
 }
 
 fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>) -> Option<BackupUiPrefs> {
-    let val = raw.filter(|v| !v.is_null())?;
+    let mut val = raw.filter(|v| !v.is_null())?;
+    let mut dropped = Vec::new();
+    if let Value::Object(ref mut obj) = val {
+        if let Some(raw_palette) = obj.get("theme_palette") {
+            if !raw_palette.is_null() {
+                let valid = raw_palette
+                    .as_str()
+                    .is_some_and(|p| matches!(p, "default" | "atelier"));
+                if !valid {
+                    let raw_repr = raw_palette
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| raw_palette.to_string());
+                    dropped.push(format!("theme_palette={raw_repr}"));
+                    obj.remove("theme_palette");
+                }
+            }
+        }
+    }
     let Ok(mut prefs) = serde_json::from_value::<BackupUiPrefs>(val) else {
         warnings.push(BackupWarning {
             code: "ui_prefs_ignored".to_string(),
@@ -2253,7 +2271,6 @@ fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>
         return None;
     };
 
-    let mut dropped = Vec::new();
     if let Some(ref loc) = prefs.locale {
         if !matches!(loc.as_str(), "zh-CN" | "zh-TW" | "en" | "ru") {
             dropped.push(format!("locale={loc}"));
@@ -2264,12 +2281,6 @@ fn parse_tolerant_ui_prefs(raw: Option<Value>, warnings: &mut Vec<BackupWarning>
         if !matches!(theme.as_str(), "system" | "light" | "dark") {
             dropped.push(format!("theme_mode={theme}"));
             prefs.theme_mode = None;
-        }
-    }
-    if let Some(ref palette) = prefs.theme_palette {
-        if !matches!(palette.as_str(), "default" | "atelier") {
-            dropped.push(format!("theme_palette={palette}"));
-            prefs.theme_palette = None;
         }
     }
     if !dropped.is_empty() {
@@ -3822,6 +3833,29 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "ui_prefs_partial"));
+
+        for invalid_palette in [
+            serde_json::json!(123),
+            serde_json::json!({"id": "atelier"}),
+        ] {
+            let mut bad_val: Value = serde_json::from_str(&json).unwrap();
+            bad_val["payload"]["ui_prefs"]["theme_palette"] = invalid_palette;
+            let bad_json = serde_json::to_string(&bad_val).unwrap();
+            let bad_prepared = prepare_backup_import(&bad_json, None, 19081, &[], None).unwrap();
+            let bad_prefs = bad_prepared
+                .ui_prefs
+                .as_ref()
+                .expect("invalid theme_palette type must not drop other ui_prefs");
+            assert_eq!(bad_prefs.theme_palette, None);
+            assert_eq!(bad_prefs.locale.as_deref(), Some("zh-CN"));
+            assert_eq!(bad_prefs.theme_mode.as_deref(), Some("dark"));
+            assert_eq!(bad_prefs.auto_check_update, Some(true));
+            assert!(bad_prepared
+                .preview
+                .warnings
+                .iter()
+                .any(|w| w.code == "ui_prefs_partial"));
+        }
 
         let mut legacy_val: Value = serde_json::from_str(&json).unwrap();
         if let Some(obj) = legacy_val["payload"]["ui_prefs"].as_object_mut() {

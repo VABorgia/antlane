@@ -21,10 +21,14 @@
                 : "light";
           document.documentElement.dataset.theme = resolved;
           document.documentElement.style.colorScheme = resolved;
+          var rawPalette = localStorage.getItem("antlane.theme_palette");
           var savedPalette =
-            localStorage.getItem("antlane.theme_palette") ||
-            window.__ANTLANE_PALETTE__ ||
-            "default";
+            rawPalette === "default" || rawPalette === "atelier"
+              ? rawPalette
+              : window.__ANTLANE_PALETTE__ === "default" ||
+                  window.__ANTLANE_PALETTE__ === "atelier"
+                ? window.__ANTLANE_PALETTE__
+                : "default";
           if (savedPalette === "atelier") {
             document.documentElement.dataset.palette = "atelier";
           } else {

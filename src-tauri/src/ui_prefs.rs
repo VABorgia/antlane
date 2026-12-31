@@ -364,10 +364,6 @@ pub fn background_color_for_is_light(is_light: bool) -> tauri::window::Color {
     }
 }
 
-pub fn resolve_background_color(theme_mode: &str) -> tauri::window::Color {
-    background_color_for_is_light(resolve_effective_is_light(theme_mode))
-}
-
 pub fn background_color_for_palette_and_is_light(
     palette: &str,
     is_light: bool,
@@ -375,8 +371,7 @@ pub fn background_color_for_palette_and_is_light(
     match (normalize_theme_palette(palette), is_light) {
         ("atelier", true) => tauri::window::Color(0xE9, 0xEE, 0xEB, 0xFF),
         ("atelier", false) => tauri::window::Color(0x0E, 0x0F, 0x12, 0xFF),
-        (_, true) => tauri::window::Color(0xF7, 0xF9, 0xF8, 0xFF),
-        (_, false) => tauri::window::Color(0x15, 0x18, 0x16, 0xFF),
+        _ => background_color_for_is_light(is_light),
     }
 }
 
@@ -598,11 +593,11 @@ mod tests {
         assert_eq!(resolve_tauri_theme("unknown"), None);
 
         assert_eq!(
-            resolve_background_color("light"),
+            resolve_background_color_for_palette("light", DEFAULT_THEME_PALETTE),
             tauri::window::Color(0xF7, 0xF9, 0xF8, 0xFF)
         );
         assert_eq!(
-            resolve_background_color("dark"),
+            resolve_background_color_for_palette("dark", DEFAULT_THEME_PALETTE),
             tauri::window::Color(0x15, 0x18, 0x16, 0xFF)
         );
     }

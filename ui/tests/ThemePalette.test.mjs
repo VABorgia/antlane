@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -206,6 +207,77 @@ describe("builtin theme palette catalog and i18n coverage", () => {
         assert.ok(value.trim().length > 0, `empty translation for ${locale}:${key}`);
         assert.notEqual(value, key, `missing translation for ${locale}:${key}`);
       }
+    }
+  });
+});
+
+describe("index.html pre-paint palette script parity with theme.ts", () => {
+  it("matches applyThemePalette(getStoredThemePalette(...)) across invalid and injected values", () => {
+    const html = fs.readFileSync(path.join(uiRoot, "index.html"), "utf8");
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(match, "index.html inline pre-paint script must exist");
+    const inlineScript = match[1];
+
+    const cases = [
+      {
+        name: "invalid localStorage falls back to injected atelier",
+        storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "invalid" },
+        injected: "atelier",
+        expected: "atelier",
+      },
+      {
+        name: "explicit default overrides injected atelier",
+        storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "default" },
+        injected: "atelier",
+        expected: undefined,
+      },
+      {
+        name: "empty localStorage falls back to injected atelier",
+        storage: {},
+        injected: "atelier",
+        expected: "atelier",
+      },
+      {
+        name: "invalid localStorage and invalid injected clear palette",
+        storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "invalid" },
+        injected: "evil",
+        expected: undefined,
+      },
+    ];
+
+    for (const tc of cases) {
+      const storageApi = {
+        getItem: (key) =>
+          Object.prototype.hasOwnProperty.call(tc.storage, key)
+            ? tc.storage[key]
+            : null,
+      };
+      const htmlRoot = {
+        dataset: { palette: "stale" },
+        style: { setProperty() {} },
+      };
+      const sandbox = {
+        localStorage: storageApi,
+        document: { documentElement: htmlRoot },
+        window: {
+          innerWidth: 1120,
+          matchMedia: () => ({ matches: true }),
+          __ANTLANE_PALETTE__: tc.injected,
+        },
+      };
+      vm.runInNewContext(inlineScript, sandbox);
+
+      const prevWin = globalThis.window;
+      globalThis.window = { __ANTLANE_PALETTE__: tc.injected };
+      const themeRoot = { dataset: { palette: "stale" } };
+      try {
+        mod.applyThemePalette(mod.getStoredThemePalette(storageApi), themeRoot);
+      } finally {
+        globalThis.window = prevWin;
+      }
+
+      assert.equal(htmlRoot.dataset.palette, tc.expected, tc.name);
+      assert.equal(themeRoot.dataset.palette, tc.expected, tc.name);
     }
   });
 });
