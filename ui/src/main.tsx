@@ -3,6 +3,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./styles.css";
+import "./atelier.css";
 
 window.addEventListener(
   "contextmenu",

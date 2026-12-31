@@ -1,0 +1,157 @@
+/* Opt in on <html> with data-palette="atelier". Antlane resolves data-theme. */
+/* Obsidian. Hue is kept in the reflections, away from the reading surface. */
+html[data-palette="atelier"][data-theme="dark"] {
+  --atelier-shell: #0e0f12;
+  --pane-bg: #141519;
+  --card-bg: #191a1f;
+  --card-hover: #222328;
+  --input-bg: #111216;
+  --icon-badge-bg: #26272b;
+  --nav-active-bg: #1f2024;
+  --nav-hover-bg: #191a1f;
+  --seg-track-bg: #0f1013;
+  --seg-active-bg: #303136;
+  --border: #333439;
+  --border-strong: #4a4b50;
+  --divider: #292a2e;
+  --text: #edeef0;
+  --text-secondary: #cfd1d6;
+  --muted: #a9adb7;
+  --accent: #e2bb81;
+  --accent-hover: #f0cb97;
+  --accent-fg: #1d1913;
+  --ok: #87c4aa;
+  --info: #90adc9;
+  --warn: #ff996c;
+  --danger: #ff848f;
+  --proto-udp: #c2acef;
+  --target-host: #e4b888;
+  --toggle-off-bg: #181b22;
+  --toggle-off-border: #686e7f;
+  --toggle-off-knob: #b2bac9;
+  --tooltip-bg: #23262e;
+  --tooltip-border: #4c515e;
+  --tooltip-text: #f6f7fa;
+  --shadow-card: inset 0 1px rgb(255 255 255 / 4%), 0 3px 7px rgb(0 0 0 / 14%),
+    0 12px 26px -16px rgb(0 0 0 / 65%);
+  --atelier-tint: 89%;
+}
+
+/* Graphite and jade. */
+html[data-palette="atelier"][data-theme="light"] {
+  --atelier-shell: #e9eeeb;
+  --pane-bg: #f9fbf9;
+  --card-bg: #fcfdfb;
+  --card-hover: #e6ece8;
+  --input-bg: #fcfdfb;
+  --icon-badge-bg: #e7ede9;
+  --nav-active-bg: #d8e3dc;
+  --nav-hover-bg: #e0e7e2;
+  --seg-track-bg: #e6ebe7;
+  --seg-active-bg: #ffffff;
+  --border: #cdd7d1;
+  --border-strong: #afbeb5;
+  --divider: #dde4df;
+  --text: #16241e;
+  --text-secondary: #323f39;
+  --muted: #53615b;
+  --accent: #006c46;
+  --accent-hover: #075437;
+  --accent-fg: #ffffff;
+  --ok: #006c46;
+  --info: #425b52;
+  --warn: #9a4018;
+  --danger: #ac2943;
+  --proto-udp: #6d469a;
+  --target-host: #36634e;
+  --toggle-off-bg: #e0e7e2;
+  --toggle-off-border: #728379;
+  --toggle-off-knob: #53615b;
+  --tooltip-bg: #fff;
+  --tooltip-border: #cdd7d1;
+  --tooltip-text: #203229;
+  --shadow-card: inset 0 1px #fff, 0 2px 4px rgb(29 38 67 / 3%),
+    0 14px 24px -17px rgb(50 61 96 / 24%);
+  --atelier-tint: 92%;
+}
+
+html[data-palette="atelier"] {
+  --shell-bg: var(--atelier-shell);
+  /* Original tile by @boboo. See public/Atelier-LICENSE.txt. */
+  --atelier-grain: url("./obsidian-grain.png");
+  --atelier-pitch: 160px 160px;
+  --workspace-surface: var(--atelier-grain) 0 0 / var(--atelier-pitch) repeat, var(--pane-bg);
+  --accent-soft: color-mix(in srgb, var(--accent) 11%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 36%, transparent);
+  --info-soft: color-mix(in srgb, var(--info) 10%, transparent);
+  --info-border: color-mix(in srgb, var(--info) 34%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
+  --danger-border: color-mix(in srgb, var(--danger) 36%, transparent);
+  --warn-soft: color-mix(in srgb, var(--warn) 10%, transparent);
+  --warn-border: color-mix(in srgb, var(--warn) 34%, transparent);
+  --nav-count-bg: var(--icon-badge-bg);
+  --subtab-count-active-fg: var(--accent);
+  --seg-active-shadow: 0 1px 3px rgb(10 15 32 / 14%), inset 0 0 0 1px var(--border);
+  --toggle-knob: var(--accent-fg);
+  --traffic-up: var(--accent);
+  --traffic-down: var(--info);
+  --lane-proxy: var(--accent);
+  --lane-direct: var(--info);
+  --lane-block: var(--danger);
+  --proto-dns: var(--ok);
+  --state-color: var(--ok);
+  --table-stripe-bg: color-mix(in srgb, var(--info) 3%, transparent);
+  --table-header-sep: var(--border);
+  --scrollbar-thumb: color-mix(in srgb, var(--muted) 32%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--muted) 58%, transparent);
+  accent-color: var(--accent);
+}
+
+html[data-palette="atelier"] ::selection {
+  color: var(--text);
+  background: color-mix(in srgb, var(--ok) 25%, var(--card-bg));
+}
+
+/* Keep the native backdrop visible through the shell, with a single tint. */
+html[data-palette="atelier"][data-mica="on"] {
+  --shell-bg: transparent;
+}
+
+html[data-palette="atelier"][data-mica="on"] body {
+  background: color-mix(in srgb, var(--atelier-shell) var(--atelier-tint), transparent);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  html[data-palette="atelier"][data-mica="on"] body {
+    background: var(--atelier-shell);
+  }
+}
+
+/* Use static backgrounds below content, never an overlay over text or icons. */
+html[data-palette="atelier"] :where(
+  .titlebar, .sidebar, .dash-card, .setting-card, .form-card, .routing-card,
+  .routing-template-card, .conn-log-card, .modal-card, .profile-card, .empty-card,
+  .syslog-card, .traffic-chart-card, .traffic-table-card, .proxy-group-card,
+  .proxy-node-card:not(.is-selected), .backup-summary-card, .lane-card
+) {
+  background-image: var(--atelier-grain);
+  background-size: var(--atelier-pitch);
+}
+
+/* The gold accent is distinct from a healthy state in the dark palette. */
+html[data-palette="atelier"] :is(.status-dot.ok, .nav-status-dot.is-active, .rule-exit-ai-dot.is-ok) {
+  background-color: var(--ok);
+}
+
+html[data-palette="atelier"] :is(.badge.ok, .dash-ai-pill.is-ok .dash-ai-status, .lane-card-row dd.is-ok) {
+  color: var(--ok);
+}
+
+html[data-palette="atelier"] .dash-chip.is-on {
+  background-color: color-mix(in srgb, var(--ok) 10%, transparent);
+  color: var(--ok);
+}
+
+html[data-palette="atelier"] .btn.is-danger:hover:not(:disabled) {
+  color: var(--accent-fg);
+}
