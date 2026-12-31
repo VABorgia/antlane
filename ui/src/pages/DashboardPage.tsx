@@ -646,9 +646,9 @@ export function resolveLiveLaneConnectionSplit(input: {
     };
   }
   const hasSplitFields =
-    lane.proxied_connections !== undefined ||
-    lane.direct_connections !== undefined ||
-    lane.blocked_connections !== undefined;
+    lane.proxied_connections != null ||
+    lane.direct_connections != null ||
+    lane.blocked_connections != null;
   if (!hasSplitFields) {
     if (target === "block") {
       return {

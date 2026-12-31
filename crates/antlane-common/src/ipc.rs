@@ -848,12 +848,12 @@ pub struct LiveAppLane {
     #[serde(default)]
     pub kill_switch: bool,
     pub active_connections: usize,
-    #[serde(default)]
-    pub proxied_connections: usize,
-    #[serde(default)]
-    pub direct_connections: usize,
-    #[serde(default)]
-    pub blocked_connections: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxied_connections: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_connections: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_connections: Option<usize>,
     #[serde(default)]
     pub upload_bytes: u64,
     #[serde(default)]
@@ -3667,5 +3667,55 @@ mod tests {
         let resp_json =
             serde_json::to_string(&IpcResponse::ProcessLineageSnapshot { snapshot: snap }).unwrap();
         assert!(resp_json.contains("process_lineage_snapshot"));
+    }
+
+    #[test]
+    fn live_app_lane_legacy_serde_omits_split_fields_and_modern_preserves_zeros() {
+        let legacy_json = r#"{
+            "id": "r1",
+            "rule_key": "r1",
+            "rule_name": "LegacyApp",
+            "app_name": "legacy.exe",
+            "active_connections": 4,
+            "outbound_kind": "direct"
+        }"#;
+        let legacy: LiveAppLane = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.proxied_connections, None);
+        assert_eq!(legacy.direct_connections, None);
+        assert_eq!(legacy.blocked_connections, None);
+
+        let reencoded = serde_json::to_value(&legacy).unwrap();
+        let obj = reencoded.as_object().unwrap();
+        assert!(!obj.contains_key("proxied_connections"));
+        assert!(!obj.contains_key("direct_connections"));
+        assert!(!obj.contains_key("blocked_connections"));
+
+        let modern = LiveAppLane {
+            id: "r2".to_string(),
+            rule_key: "r2".to_string(),
+            rule_name: "ModernApp".to_string(),
+            app_name: "modern.exe".to_string(),
+            exe_path: String::new(),
+            mihomo_target: None,
+            kill_switch: false,
+            active_connections: 2,
+            proxied_connections: Some(0),
+            direct_connections: Some(0),
+            blocked_connections: Some(0),
+            upload_bytes: 0,
+            download_bytes: 0,
+            outbound: None,
+            outbound_kind: Some(LiveLaneOutboundKind::Unknown),
+        };
+        let modern_val = serde_json::to_value(&modern).unwrap();
+        let modern_obj = modern_val.as_object().unwrap();
+        assert_eq!(modern_obj.get("proxied_connections").and_then(|v| v.as_u64()), Some(0));
+        assert_eq!(modern_obj.get("direct_connections").and_then(|v| v.as_u64()), Some(0));
+        assert_eq!(modern_obj.get("blocked_connections").and_then(|v| v.as_u64()), Some(0));
+
+        let round_trip: LiveAppLane = serde_json::from_value(modern_val).unwrap();
+        assert_eq!(round_trip.proxied_connections, Some(0));
+        assert_eq!(round_trip.direct_connections, Some(0));
+        assert_eq!(round_trip.blocked_connections, Some(0));
     }
 }

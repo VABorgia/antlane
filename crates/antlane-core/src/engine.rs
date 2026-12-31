@@ -3388,9 +3388,9 @@ impl AntlaneEngine {
                             RuleExitGuardPhase::TrippedBlock => {
                                 lane.outbound_kind = Some(LiveLaneOutboundKind::Block);
                                 lane.outbound = None;
-                                lane.proxied_connections = 0;
-                                lane.direct_connections = 0;
-                                lane.blocked_connections = lane.active_connections;
+                                lane.proxied_connections = Some(0);
+                                lane.direct_connections = Some(0);
+                                lane.blocked_connections = Some(lane.active_connections);
                             }
                             RuleExitGuardPhase::FailoverActive => {
                                 if let Some(ref fb) = st.active_target {

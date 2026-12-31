@@ -419,6 +419,7 @@ impl FlowByteCounters {
 #[derive(Debug)]
 struct ActiveRelayFlow {
     flow_id: u64,
+    proto: FlowProto,
     rule_key: String,
     rule_name: String,
     app_key: String,
@@ -655,6 +656,7 @@ impl TrafficStatsCollector {
         let normalized_domain = normalize_optional_domain(domain);
         let flow = Arc::new(ActiveRelayFlow {
             flow_id,
+            proto,
             rule_key,
             rule_name,
             app_key,
@@ -813,9 +815,9 @@ impl TrafficStatsCollector {
                         mihomo_target: flow.mihomo_target.clone(),
                         kill_switch: flow.kill_switch,
                         active_connections: 0,
-                        proxied_connections: 0,
-                        direct_connections: 0,
-                        blocked_connections: 0,
+                        proxied_connections: Some(0),
+                        direct_connections: Some(0),
+                        blocked_connections: Some(0),
                         upload_bytes: 0,
                         download_bytes: 0,
                         outbound: None,
@@ -840,7 +842,7 @@ impl TrafficStatsCollector {
 
             if let Some(ext_name) = external_proxy {
                 lane.active_connections += 1;
-                lane.proxied_connections += 1;
+                *lane.proxied_connections.get_or_insert(0) += 1;
                 if should_replace_best_proxy(
                     best_proxy.as_ref().map(|(b, n)| (*b, n.as_str())),
                     flow_bytes,
@@ -859,16 +861,19 @@ impl TrafficStatsCollector {
             } else if !live_snap_stale {
                 if let Some(summary) = live_outbounds.get(&flow.flow_id) {
                     lane.active_connections += summary.conn_count;
-                    lane.proxied_connections += summary.proxied_count;
-                    lane.direct_connections += summary.direct_count;
-                    lane.blocked_connections += summary.blocked_count;
-                    let best_bytes = if summary.conn_count == 1 {
+                    *lane.proxied_connections.get_or_insert(0) += summary.proxied_count;
+                    *lane.direct_connections.get_or_insert(0) += summary.direct_count;
+                    *lane.blocked_connections.get_or_insert(0) += summary.blocked_count;
+                    // Multiplexed UDP relays accumulate bytes from closed destinations in
+                    // `flow.counters`, so UDP must always use per-connection snapshot weights.
+                    let use_flow_bytes = flow.proto == FlowProto::Tcp;
+                    let best_bytes = if use_flow_bytes {
                         flow_bytes
                     } else {
                         summary.best_bytes
                     };
                     if let Some((proxy_bytes, ref name)) = summary.best_proxy {
-                        let eff_proxy_bytes = if summary.conn_count == 1 {
+                        let eff_proxy_bytes = if use_flow_bytes {
                             flow_bytes
                         } else {
                             proxy_bytes
@@ -929,9 +934,9 @@ impl TrafficStatsCollector {
                                 mihomo_target: None,
                                 kill_switch: false,
                                 active_connections: 0,
-                                proxied_connections: 0,
-                                direct_connections: 0,
-                                blocked_connections: 0,
+                                proxied_connections: Some(0),
+                                direct_connections: Some(0),
+                                blocked_connections: Some(0),
                                 upload_bytes: 0,
                                 download_bytes: 0,
                                 outbound: None,
@@ -942,9 +947,9 @@ impl TrafficStatsCollector {
                         )
                     });
                 lane.active_connections += state.wsl_count;
-                lane.proxied_connections += state.wsl_proxied_count;
-                lane.direct_connections += state.wsl_direct_count;
-                lane.blocked_connections += state.wsl_blocked_count;
+                *lane.proxied_connections.get_or_insert(0) += state.wsl_proxied_count;
+                *lane.direct_connections.get_or_insert(0) += state.wsl_direct_count;
+                *lane.blocked_connections.get_or_insert(0) += state.wsl_blocked_count;
                 lane.upload_bytes = lane.upload_bytes.saturating_add(state.wsl_upload_bytes);
                 lane.download_bytes = lane.download_bytes.saturating_add(state.wsl_download_bytes);
                 let wsl_bytes = state
@@ -5069,9 +5074,9 @@ mod tests {
 
         assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).outbound_kind, Some(LiveLaneOutboundKind::Direct));
         assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).outbound, None);
-        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).proxied_connections, 0);
-        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).direct_connections, 1);
-        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).blocked_connections, 0);
+        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).proxied_connections, Some(0));
+        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).direct_connections, Some(1));
+        assert_eq!(find_lane(TRAFFIC_WSL_PROXY_KEY).blocked_connections, Some(0));
 
         // Proxy-only traffic stats MUST exclude DIRECT / REJECT / WSL DIRECT.
         let stats = collector
@@ -5183,17 +5188,17 @@ mod tests {
         let lanes = collector.live_app_lanes_at(now);
         let mixed = lanes.iter().find(|l| l.rule_key == "rule-mixed").unwrap();
         assert_eq!(mixed.active_connections, 5);
-        assert_eq!(mixed.proxied_connections, 2);
-        assert_eq!(mixed.direct_connections, 1);
-        assert_eq!(mixed.blocked_connections, 1);
+        assert_eq!(mixed.proxied_connections, Some(2));
+        assert_eq!(mixed.direct_connections, Some(1));
+        assert_eq!(mixed.blocked_connections, Some(1));
         assert_eq!(mixed.outbound_kind, Some(LiveLaneOutboundKind::Direct));
         assert_eq!(mixed.outbound.as_deref(), Some("HK-01"));
 
         let wsl = lanes.iter().find(|l| l.rule_key == TRAFFIC_WSL_PROXY_KEY).unwrap();
         assert_eq!(wsl.active_connections, 3);
-        assert_eq!(wsl.proxied_connections, 1);
-        assert_eq!(wsl.direct_connections, 1);
-        assert_eq!(wsl.blocked_connections, 1);
+        assert_eq!(wsl.proxied_connections, Some(1));
+        assert_eq!(wsl.direct_connections, Some(1));
+        assert_eq!(wsl.blocked_connections, Some(1));
         assert_eq!(wsl.outbound_kind, Some(LiveLaneOutboundKind::Direct));
         assert_eq!(wsl.outbound.as_deref(), Some("JP-01"));
 
@@ -5202,9 +5207,9 @@ mod tests {
         );
         let stale_mixed = stale.iter().find(|l| l.rule_key == "rule-mixed").unwrap();
         assert_eq!(stale_mixed.active_connections, 5);
-        assert_eq!(stale_mixed.proxied_connections, 0);
-        assert_eq!(stale_mixed.direct_connections, 0);
-        assert_eq!(stale_mixed.blocked_connections, 0);
+        assert_eq!(stale_mixed.proxied_connections, Some(0));
+        assert_eq!(stale_mixed.direct_connections, Some(0));
+        assert_eq!(stale_mixed.blocked_connections, Some(0));
         assert_eq!(stale_mixed.outbound_kind, Some(LiveLaneOutboundKind::Unknown));
         assert_eq!(stale_mixed.outbound, None);
     }
@@ -5241,9 +5246,9 @@ mod tests {
         let lanes = collector.live_app_lanes_at(now);
         let mux = lanes.iter().find(|l| l.rule_key == "rule-udp-mux").unwrap();
         assert_eq!(mux.active_connections, 2);
-        assert_eq!(mux.proxied_connections, 1);
-        assert_eq!(mux.direct_connections, 1);
-        assert_eq!(mux.blocked_connections, 0);
+        assert_eq!(mux.proxied_connections, Some(1));
+        assert_eq!(mux.direct_connections, Some(1));
+        assert_eq!(mux.blocked_connections, Some(0));
         assert_eq!(mux.outbound_kind, Some(LiveLaneOutboundKind::Direct));
         assert_eq!(mux.outbound.as_deref(), Some("HK-01"));
         assert_eq!(collector.live_counts_at(now), (Some(2), 1));
@@ -5252,9 +5257,9 @@ mod tests {
         let stale_lanes = collector.live_app_lanes_at(stale_at);
         let stale_mux = stale_lanes.iter().find(|l| l.rule_key == "rule-udp-mux").unwrap();
         assert_eq!(stale_mux.active_connections, 1);
-        assert_eq!(stale_mux.proxied_connections, 0);
-        assert_eq!(stale_mux.direct_connections, 0);
-        assert_eq!(stale_mux.blocked_connections, 0);
+        assert_eq!(stale_mux.proxied_connections, Some(0));
+        assert_eq!(stale_mux.direct_connections, Some(0));
+        assert_eq!(stale_mux.blocked_connections, Some(0));
         assert_eq!(stale_mux.outbound_kind, Some(LiveLaneOutboundKind::Unknown));
         assert_eq!(stale_mux.outbound, None);
         assert_eq!(collector.live_counts_at(stale_at), (Some(1), 1));
@@ -5276,11 +5281,73 @@ mod tests {
         let ext_lanes = collector.live_app_lanes_at(stale_at);
         let ext_lane = ext_lanes.iter().find(|l| l.rule_key == "rule-ext").unwrap();
         assert_eq!(ext_lane.active_connections, 1);
-        assert_eq!(ext_lane.proxied_connections, 1);
-        assert_eq!(ext_lane.direct_connections, 0);
-        assert_eq!(ext_lane.blocked_connections, 0);
+        assert_eq!(ext_lane.proxied_connections, Some(1));
+        assert_eq!(ext_lane.direct_connections, Some(0));
+        assert_eq!(ext_lane.blocked_connections, Some(0));
         assert_eq!(ext_lane.outbound_kind, Some(LiveLaneOutboundKind::Proxy));
         assert_eq!(ext_lane.outbound.as_deref(), Some("MySocks5"));
+    }
+
+    #[test]
+    fn live_app_lanes_udp_weight_ignores_closed_multiplexed_bytes_after_shrink() {
+        let collector = TrafficStatsCollector::new_in_memory();
+        let hour = current_utc_hour_epoch();
+        let now = Instant::now();
+
+        let tcp_jp = collector.register_flow(
+            FlowProto::Tcp,
+            Some(64400),
+            "rule-shrink".to_string(),
+            "Browser".to_string(),
+            r"c:\browser.exe".to_string(),
+            "browser.exe".to_string(),
+            r"C:\browser.exe".to_string(),
+            None,
+            false,
+            None,
+        );
+        tcp_jp.add_down(50_000);
+
+        let udp_mux = collector.register_flow(
+            FlowProto::Udp,
+            Some(64401),
+            "rule-shrink".to_string(),
+            "Browser".to_string(),
+            r"c:\browser.exe".to_string(),
+            "browser.exe".to_string(),
+            r"C:\browser.exe".to_string(),
+            None,
+            false,
+            None,
+        );
+        // Relay cumulative counters include 1000 KB from a DIRECT destination + 1 KB from HK-01.
+        udp_mux.add_down(1_001_000);
+
+        let snap_initial = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("t-jp", "tcp", 64400, "tproxy", vec!["JP-01", "Proxy"], 0, 50_000),
+                make_conn("u-hk", "udp", 64401, "tproxy", vec!["HK-01", "Proxy"], 0, 1_000),
+                make_conn("u-dir", "udp", 64401, "tproxy", vec!["DIRECT"], 0, 1_000_000),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap_initial, &[], hour, now);
+
+        // Now the heavy DIRECT UDP destination closes; only TCP JP (50 KB) and UDP HK (1 KB) remain.
+        let snap_shrunk = MihomoConnectionsSnapshot {
+            connections: vec![
+                make_conn("t-jp", "tcp", 64400, "tproxy", vec!["JP-01", "Proxy"], 0, 50_000),
+                make_conn("u-hk", "udp", 64401, "tproxy", vec!["HK-01", "Proxy"], 0, 1_000),
+            ],
+        };
+        collector.reconcile_at_hour_with_now(&snap_shrunk, &[], hour, now);
+
+        let lanes = collector.live_app_lanes_at(now);
+        let lane = lanes.iter().find(|l| l.rule_key == "rule-shrink").unwrap();
+        assert_eq!(lane.active_connections, 2);
+        assert_eq!(lane.proxied_connections, Some(2));
+        assert_eq!(lane.direct_connections, Some(0));
+        assert_eq!(lane.outbound_kind, Some(LiveLaneOutboundKind::Proxy));
+        assert_eq!(lane.outbound.as_deref(), Some("JP-01"));
     }
 
     #[test]
