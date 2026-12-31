@@ -18,16 +18,42 @@ let mod;
 let prevDocument;
 let prevWindow;
 
+function makeMockDocument() {
+  const elements = new Map();
+  return {
+    documentElement: {
+      dataset: { theme: "dark" },
+      style: { colorScheme: "dark", setProperty() {} },
+    },
+    head: {
+      appendChild(el) {
+        if (el && el.id) {
+          elements.set(el.id, el);
+        }
+      },
+    },
+    getElementById(id) {
+      return elements.get(id) ?? null;
+    },
+    createElement(tag) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: "",
+        textContent: "",
+        remove() {
+          if (el.id) elements.delete(el.id);
+        },
+      };
+      return el;
+    },
+  };
+}
+
 before(async () => {
   prevDocument = globalThis.document;
   prevWindow = globalThis.window;
 
-  globalThis.document = {
-    documentElement: {
-      dataset: { theme: "dark" },
-      style: { colorScheme: "dark" },
-    },
-  };
+  globalThis.document = makeMockDocument();
   globalThis.window = {};
 
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "antlane-theme-palette-"));
@@ -37,10 +63,15 @@ before(async () => {
       contents: `
         export {
           BUILTIN_THEME_PALETTES,
+          CUSTOM_THEME_STYLE_ID,
           DEFAULT_THEME_PALETTE,
+          THEME_PALETTE_CSS_ID_STORAGE_KEY,
+          THEME_PALETTE_CSS_STORAGE_KEY,
           THEME_PALETTE_STORAGE_KEY,
+          THEME_PALETTE_TEXTURE_STORAGE_KEY,
           applyThemePalette,
           getStoredThemePalette,
+          isCustomThemePalette,
           isThemePalette,
           normalizeThemePalette,
           readStoredThemePaletteOrNull,
@@ -91,20 +122,37 @@ after(() => {
 });
 
 describe("theme palette validation and normalization", () => {
-  it("accepts default and atelier and normalizes unknown values to default", () => {
+  it("accepts built-in and valid custom palettes and rejects malformed values", () => {
     assert.equal(mod.DEFAULT_THEME_PALETTE, "default");
     assert.equal(mod.isThemePalette("default"), true);
     assert.equal(mod.isThemePalette("atelier"), true);
-    assert.equal(mod.isThemePalette("unknown"), false);
-    assert.equal(mod.isThemePalette(""), false);
-    assert.equal(mod.isThemePalette(null), false);
-    assert.equal(mod.isThemePalette(undefined), false);
+    assert.equal(mod.isThemePalette("custom:nord-frost"), true);
+    assert.equal(mod.isCustomThemePalette("custom:nord-frost"), true);
+    assert.equal(mod.isCustomThemePalette("custom:a"), true);
+    assert.equal(mod.isCustomThemePalette("custom:0-theme-99"), true);
+    assert.equal(mod.isCustomThemePalette("default"), false);
+    assert.equal(mod.isCustomThemePalette("atelier"), false);
+
+    for (const bad of [
+      "unknown",
+      "",
+      null,
+      undefined,
+      "custom:",
+      "custom:default",
+      "custom:atelier",
+      "custom:UPPER",
+      "custom:-leading",
+      "custom:../evil",
+      `custom:${"a".repeat(41)}`,
+    ]) {
+      assert.equal(mod.isThemePalette(bad), false, `expected invalid: ${String(bad)}`);
+      assert.equal(mod.normalizeThemePalette(bad), "default");
+    }
 
     assert.equal(mod.normalizeThemePalette("atelier"), "atelier");
     assert.equal(mod.normalizeThemePalette("default"), "default");
-    assert.equal(mod.normalizeThemePalette("future-theme"), "default");
-    assert.equal(mod.normalizeThemePalette(null), "default");
-    assert.equal(mod.normalizeThemePalette(undefined), "default");
+    assert.equal(mod.normalizeThemePalette("custom:nord-frost"), "custom:nord-frost");
   });
 });
 
@@ -126,9 +174,9 @@ describe("theme palette storage and fallback resolution", () => {
     );
     assert.equal(
       mod.getStoredThemePalette(
-        createStorage({ [mod.THEME_PALETTE_STORAGE_KEY]: "atelier" }),
+        createStorage({ [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost" }),
       ),
-      "atelier",
+      "custom:nord-frost",
     );
 
     // Invalid stored value falls through to injected native palette or default
@@ -171,21 +219,39 @@ describe("theme palette storage and fallback resolution", () => {
 });
 
 describe("applyThemePalette and DOM coexistence with data-theme", () => {
-  it("sets and clears dataset.palette without altering dataset.theme", () => {
-    const root = { dataset: { theme: "dark" } };
+  it("sets and clears dataset.palette, texture, and custom style tag cleanly", () => {
+    const mockDoc = makeMockDocument();
+    globalThis.document = mockDoc;
+    const root = mockDoc.documentElement;
+
+    mod.applyThemePalette("custom:nord-frost", root, {
+      css: `html[data-palette="custom:nord-frost"] { --accent: #88c0d0; }`,
+      hasTexture: true,
+    });
+    assert.equal(root.dataset.palette, "custom:nord-frost");
+    assert.equal(root.dataset.paletteTexture, "on");
+    assert.equal(root.dataset.theme, "dark");
+    assert.ok(mockDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID));
 
     mod.applyThemePalette("atelier", root);
     assert.equal(root.dataset.palette, "atelier");
-    assert.equal(root.dataset.theme, "dark");
+    assert.equal("paletteTexture" in root.dataset, false);
+    assert.equal(mockDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID), null);
 
     mod.applyThemePalette("default", root);
     assert.equal("palette" in root.dataset, false);
+    assert.equal("paletteTexture" in root.dataset, false);
     assert.equal(root.dataset.theme, "dark");
+
+    // Custom palette without CSS falls back cleanly to default
+    mod.applyThemePalette("custom:missing", root);
+    assert.equal("palette" in root.dataset, false);
+    assert.equal("paletteTexture" in root.dataset, false);
   });
 });
 
 describe("builtin theme palette catalog and i18n coverage", () => {
-  it("lists default and atelier with translated labels in all four locales", () => {
+  it("lists default and atelier and translates all theme manager keys across four locales", () => {
     assert.deepEqual(
       mod.BUILTIN_THEME_PALETTES.map((p) => p.id),
       ["default", "atelier"],
@@ -199,6 +265,37 @@ describe("builtin theme palette catalog and i18n coverage", () => {
       "settings.themePaletteTitle",
       "settings.themePaletteDesc",
       "settings.themePaletteAria",
+      "themeManager.openBtn",
+      "themeManager.title",
+      "themeManager.subtitle",
+      "themeManager.importBtn",
+      "themeManager.exportTemplateLabel",
+      "themeManager.templateExported",
+      "themeManager.previewTitle",
+      "themeManager.newThemeBadge",
+      "themeManager.overwriteBadge",
+      "themeManager.overwriteWarning",
+      "themeManager.textureBadge",
+      "themeManager.textureBadgeShort",
+      "themeManager.variantDefined",
+      "themeManager.variantInherited",
+      "themeManager.warningsTitle",
+      "themeManager.importOnlyBtn",
+      "themeManager.importAndApplyBtn",
+      "themeManager.importedAndApplied",
+      "themeManager.importedOnly",
+      "themeManager.builtinBadge",
+      "themeManager.activeBadge",
+      "themeManager.builtinDefaultDesc",
+      "themeManager.builtinAtelierDesc",
+      "themeManager.emptyCustom",
+      "themeManager.useBtn",
+      "themeManager.inUseBtn",
+      "themeManager.deleteBtn",
+      "themeManager.deleteAria",
+      "themeManager.deleted",
+      "themeManager.deletedFallback",
+      "themeManager.backupMissingFallback",
     ];
     for (const locale of locales) {
       for (const key of keys) {
@@ -212,36 +309,92 @@ describe("builtin theme palette catalog and i18n coverage", () => {
 });
 
 describe("index.html pre-paint palette script parity with theme.ts", () => {
-  it("matches applyThemePalette(getStoredThemePalette(...)) across invalid and injected values", () => {
+  it("matches applyThemePalette(getStoredThemePalette(...)) across built-in and custom palettes", () => {
     const html = fs.readFileSync(path.join(uiRoot, "index.html"), "utf8");
     const match = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(match, "index.html inline pre-paint script must exist");
     const inlineScript = match[1];
 
+    const customCss = `html[data-palette="custom:nord-frost"]{--accent:#88c0d0;}`;
     const cases = [
       {
         name: "invalid localStorage falls back to injected atelier",
         storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "invalid" },
-        injected: "atelier",
-        expected: "atelier",
+        windowInject: { __ANTLANE_PALETTE__: "atelier" },
+        expectedPalette: "atelier",
+        expectedTexture: undefined,
+        expectedStyle: false,
       },
       {
         name: "explicit default overrides injected atelier",
         storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "default" },
-        injected: "atelier",
-        expected: undefined,
+        windowInject: { __ANTLANE_PALETTE__: "atelier" },
+        expectedPalette: undefined,
+        expectedTexture: undefined,
+        expectedStyle: false,
       },
       {
         name: "empty localStorage falls back to injected atelier",
         storage: {},
-        injected: "atelier",
-        expected: "atelier",
+        windowInject: { __ANTLANE_PALETTE__: "atelier" },
+        expectedPalette: "atelier",
+        expectedTexture: undefined,
+        expectedStyle: false,
       },
       {
         name: "invalid localStorage and invalid injected clear palette",
         storage: { [mod.THEME_PALETTE_STORAGE_KEY]: "invalid" },
-        injected: "evil",
-        expected: undefined,
+        windowInject: { __ANTLANE_PALETTE__: "evil" },
+        expectedPalette: undefined,
+        expectedTexture: undefined,
+        expectedStyle: false,
+      },
+      {
+        name: "custom palette with matching cached CSS and texture renders pre-paint",
+        storage: {
+          [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_STORAGE_KEY]: customCss,
+          [mod.THEME_PALETTE_TEXTURE_STORAGE_KEY]: "1",
+        },
+        windowInject: {},
+        expectedPalette: "custom:nord-frost",
+        expectedTexture: "on",
+        expectedStyle: true,
+      },
+      {
+        name: "custom palette with injected CSS wins without localStorage cache",
+        storage: {},
+        windowInject: {
+          __ANTLANE_PALETTE__: "custom:nord-frost",
+          __ANTLANE_CUSTOM_THEME_CSS__: customCss,
+          __ANTLANE_CUSTOM_THEME_HAS_TEXTURE__: true,
+        },
+        expectedPalette: "custom:nord-frost",
+        expectedTexture: "on",
+        expectedStyle: true,
+      },
+      {
+        name: "custom palette missing CSS safely falls back to default",
+        storage: {
+          [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost",
+        },
+        windowInject: {},
+        expectedPalette: undefined,
+        expectedTexture: undefined,
+        expectedStyle: false,
+      },
+      {
+        name: "custom palette with mismatched cached CSS id falls back to default",
+        storage: {
+          [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY]: "custom:other",
+          [mod.THEME_PALETTE_CSS_STORAGE_KEY]: customCss,
+        },
+        windowInject: {},
+        expectedPalette: undefined,
+        expectedTexture: undefined,
+        expectedStyle: false,
       },
     ];
 
@@ -252,32 +405,74 @@ describe("index.html pre-paint palette script parity with theme.ts", () => {
             ? tc.storage[key]
             : null,
       };
-      const htmlRoot = {
-        dataset: { palette: "stale" },
-        style: { setProperty() {} },
-      };
+      const htmlDoc = makeMockDocument();
+      htmlDoc.documentElement.dataset.palette = "stale";
+      htmlDoc.documentElement.dataset.paletteTexture = "on";
       const sandbox = {
         localStorage: storageApi,
-        document: { documentElement: htmlRoot },
+        document: htmlDoc,
         window: {
           innerWidth: 1120,
           matchMedia: () => ({ matches: true }),
-          __ANTLANE_PALETTE__: tc.injected,
+          ...tc.windowInject,
         },
       };
       vm.runInNewContext(inlineScript, sandbox);
 
       const prevWin = globalThis.window;
-      globalThis.window = { __ANTLANE_PALETTE__: tc.injected };
-      const themeRoot = { dataset: { palette: "stale" } };
+      const prevDoc = globalThis.document;
+      const themeDoc = makeMockDocument();
+      themeDoc.documentElement.dataset.palette = "stale";
+      themeDoc.documentElement.dataset.paletteTexture = "on";
+      globalThis.window = { ...tc.windowInject, localStorage: storageApi };
+      globalThis.document = themeDoc;
       try {
-        mod.applyThemePalette(mod.getStoredThemePalette(storageApi), themeRoot);
+        mod.applyThemePalette(
+          mod.getStoredThemePalette(storageApi),
+          themeDoc.documentElement,
+        );
       } finally {
         globalThis.window = prevWin;
+        globalThis.document = prevDoc;
       }
 
-      assert.equal(htmlRoot.dataset.palette, tc.expected, tc.name);
-      assert.equal(themeRoot.dataset.palette, tc.expected, tc.name);
+      assert.equal(htmlDoc.documentElement.dataset.palette, tc.expectedPalette, tc.name);
+      assert.equal(themeDoc.documentElement.dataset.palette, tc.expectedPalette, tc.name);
+      assert.equal(
+        htmlDoc.documentElement.dataset.paletteTexture,
+        tc.expectedTexture,
+        tc.name,
+      );
+      assert.equal(
+        themeDoc.documentElement.dataset.paletteTexture,
+        tc.expectedTexture,
+        tc.name,
+      );
+      assert.equal(
+        Boolean(htmlDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID)),
+        tc.expectedStyle,
+        tc.name,
+      );
+      assert.equal(
+        Boolean(themeDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID)),
+        tc.expectedStyle,
+        tc.name,
+      );
     }
+  });
+});
+
+describe("custom theme CSS rounded-rectangle compliance", () => {
+  it("avoids pill/capsule border-radius values in theme manager styles", () => {
+    const css = fs.readFileSync(path.join(uiRoot, "src/styles.css"), "utf8");
+    const marker = "/* Theme Style SettingRow control group & Theme Manager modal */";
+    const startIdx = css.indexOf(marker);
+    assert.ok(startIdx >= 0, "theme manager CSS section must exist");
+    const section = css.slice(startIdx);
+    assert.equal(
+      /border-radius\s*:\s*999\d*px/i.test(section),
+      false,
+      "theme manager styles must not use pill/capsule border-radius",
+    );
   });
 });

@@ -26,6 +26,7 @@ import {
   type DnsProxyScope,
   type EngineStatus,
   type GeoAssetInfo,
+  type InstalledCustomTheme,
   type Locale,
   type MihomoConfig,
   type MihomoDnsConfig,
@@ -42,6 +43,7 @@ import {
 import type { WorkspaceWidthMode } from "../workspaceWidth";
 import { BUILTIN_THEME_PALETTES } from "../theme";
 import { MihomoCoreUpdateModal } from "../components/MihomoCoreUpdateModal";
+import { ThemeManagerModal } from "../components/ThemeManagerModal";
 import { computeCoreMissingStates } from "../mihomoCoreUpdateHelpers";
 import {
   AlertIcon,
@@ -298,6 +300,8 @@ interface SettingsPageProps {
   setThemeMode: (mode: ThemeMode) => void;
   themePalette: ThemePalette;
   setThemePalette: (palette: ThemePalette) => void;
+  customThemes: InstalledCustomTheme[];
+  onRefreshCustomThemes: () => Promise<InstalledCustomTheme[]>;
   workspaceWidth: WorkspaceWidthMode;
   onSetWorkspaceWidth: (mode: WorkspaceWidthMode) => void;
   mihomoPending: boolean;
@@ -366,6 +370,8 @@ export function SettingsPage({
   setThemeMode,
   themePalette,
   setThemePalette,
+  customThemes,
+  onRefreshCustomThemes,
   workspaceWidth,
   onSetWorkspaceWidth,
   mihomoPending,
@@ -470,6 +476,7 @@ export function SettingsPage({
 
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [showCoreUpdateModal, setShowCoreUpdateModal] = useState(false);
+  const [showThemeManagerModal, setShowThemeManagerModal] = useState(false);
   const [renameInput, setRenameInput] = useState("");
   const [renamePending, setRenamePending] = useState(false);
   const [renameModalError, setRenameModalError] = useState<string | null>(null);
@@ -1272,15 +1279,26 @@ export function SettingsPage({
           title={t("settings.themePaletteTitle")}
           description={t("settings.themePaletteDesc")}
           control={
-            <CustomSelect<ThemePalette>
-              ariaLabel={t("settings.themePaletteAria")}
-              value={themePalette}
-              onChange={setThemePalette}
-              options={BUILTIN_THEME_PALETTES.map((palette) => ({
-                value: palette.id,
-                label: t(palette.labelKey),
-              }))}
-            />
+            <div className="theme-palette-control">
+              <CustomSelect<ThemePalette>
+                ariaLabel={t("settings.themePaletteAria")}
+                value={themePalette}
+                onChange={setThemePalette}
+                options={[
+                  ...BUILTIN_THEME_PALETTES.map((palette) => ({
+                    value: palette.id,
+                    label: t(palette.labelKey),
+                  })),
+                  ...customThemes.map((item) => ({
+                    value: item.palette_id,
+                    label: item.name,
+                  })),
+                ]}
+              />
+              <Button size="sm" onClick={() => setShowThemeManagerModal(true)}>
+                {t("themeManager.openBtn")}
+              </Button>
+            </div>
           }
         />
         <SettingRow
@@ -3608,6 +3626,16 @@ export function SettingsPage({
           {t("settings.mihomoRenameCallout")}
         </div>
       </Modal>
+
+      <ThemeManagerModal
+        open={showThemeManagerModal}
+        onClose={() => setShowThemeManagerModal(false)}
+        themePalette={themePalette}
+        onSelectPalette={setThemePalette}
+        customThemes={customThemes}
+        onRefreshCustomThemes={onRefreshCustomThemes}
+        t={t}
+      />
 
       <MihomoCoreUpdateModal
         open={showCoreUpdateModal}

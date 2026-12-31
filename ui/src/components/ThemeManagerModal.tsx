@@ -1,0 +1,554 @@
+import { useState } from "react";
+import { api } from "../api";
+import type { TranslationKey } from "../i18n";
+import { DEFAULT_THEME_PALETTE } from "../theme";
+import type {
+  CustomThemePreview,
+  InstalledCustomTheme,
+  ThemePalette,
+  ThemeSwatches,
+} from "../types";
+import {
+  AlertIcon,
+  CheckCircleIcon,
+  DownloadIcon,
+  PaletteIcon,
+  TrashIcon,
+  UploadIcon,
+  XIcon,
+} from "./Icons";
+import { Badge, Banner, Button, Modal } from "./ui";
+
+const DEFAULT_DARK_SWATCHES: ThemeSwatches = {
+  shell_bg: "#1b1e1c",
+  pane_bg: "#151816",
+  card_bg: "#1b1f1c",
+  text: "#e8ece9",
+  accent: "#38b778",
+  ok: "#38b778",
+  warn: "#e5a93c",
+  danger: "#eb6a6a",
+};
+
+const DEFAULT_LIGHT_SWATCHES: ThemeSwatches = {
+  shell_bg: "#eff2f0",
+  pane_bg: "#f7f9f8",
+  card_bg: "#ffffff",
+  text: "#161b18",
+  accent: "#189958",
+  ok: "#189958",
+  warn: "#b45309",
+  danger: "#dc2626",
+};
+
+const ATELIER_DARK_SWATCHES: ThemeSwatches = {
+  shell_bg: "#0e0f12",
+  pane_bg: "#141519",
+  card_bg: "#191a1f",
+  text: "#edeef0",
+  accent: "#e2bb81",
+  ok: "#87c4aa",
+  warn: "#ff996c",
+  danger: "#ff848f",
+};
+
+const ATELIER_LIGHT_SWATCHES: ThemeSwatches = {
+  shell_bg: "#e9eeeb",
+  pane_bg: "#f9fbf9",
+  card_bg: "#fcfdfb",
+  text: "#16241e",
+  accent: "#006c46",
+  ok: "#006c46",
+  warn: "#9a4018",
+  danger: "#ac2943",
+};
+
+function swatchColors(swatches: ThemeSwatches): string[] {
+  return [
+    swatches.shell_bg,
+    swatches.pane_bg,
+    swatches.card_bg,
+    swatches.text,
+    swatches.accent,
+    swatches.ok,
+    swatches.warn,
+    swatches.danger,
+  ];
+}
+
+function SwatchPair({
+  dark,
+  light,
+}: {
+  dark: ThemeSwatches;
+  light: ThemeSwatches;
+}) {
+  return (
+    <div className="theme-swatch-pair" aria-hidden="true">
+      <div className="theme-swatch-strip">
+        {swatchColors(dark).slice(0, 5).map((color, idx) => (
+          <span
+            key={`d-${idx}`}
+            className="theme-swatch-chip"
+            style={{ backgroundColor: color }}
+          />
+        ))}
+      </div>
+      <div className="theme-swatch-strip">
+        {swatchColors(light).slice(0, 5).map((color, idx) => (
+          <span
+            key={`l-${idx}`}
+            className="theme-swatch-chip"
+            style={{ backgroundColor: color }}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export interface ThemeManagerModalProps {
+  open: boolean;
+  onClose: () => void;
+  themePalette: ThemePalette;
+  onSelectPalette: (palette: ThemePalette) => void;
+  customThemes: InstalledCustomTheme[];
+  onRefreshCustomThemes: () => Promise<InstalledCustomTheme[]>;
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
+}
+
+export function ThemeManagerModal({
+  open,
+  onClose,
+  themePalette,
+  onSelectPalette,
+  customThemes,
+  onRefreshCustomThemes,
+  t,
+}: ThemeManagerModalProps) {
+  const [preview, setPreview] = useState<CustomThemePreview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+
+  const handleClose = () => {
+    if (busy || deletingId) return;
+    setPreview(null);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    onClose();
+  };
+
+  const handlePickAndPreview = async () => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setBusy(true);
+    try {
+      const picked = await api.pickAndPreviewCustomTheme();
+      if (picked) {
+        setPreview(picked);
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmImport = async (applyImmediately: boolean) => {
+    if (!preview) return;
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setBusy(true);
+    try {
+      const installed = await api.importCustomTheme(
+        preview.canonical_json,
+        applyImmediately,
+      );
+      await onRefreshCustomThemes();
+      if (applyImmediately) {
+        onSelectPalette(installed.palette_id);
+      }
+      setNoticeMsg(
+        applyImmediately
+          ? t("themeManager.importedAndApplied", { name: installed.name })
+          : t("themeManager.importedOnly", { name: installed.name }),
+      );
+      setPreview(null);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportTemplate = async (base: "default" | "atelier") => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setBusy(true);
+    try {
+      const savedPath = await api.exportThemeTemplate(base);
+      if (savedPath) {
+        setNoticeMsg(t("themeManager.templateExported", { path: savedPath }));
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async (item: InstalledCustomTheme) => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setDeletingId(item.id);
+    try {
+      const res = await api.deleteCustomTheme(item.id);
+      await onRefreshCustomThemes();
+      if (res.fallback_to_default) {
+        onSelectPalette(DEFAULT_THEME_PALETTE);
+        setNoticeMsg(
+          t("themeManager.deletedFallback", { name: item.name }),
+        );
+      } else {
+        setNoticeMsg(t("themeManager.deleted", { name: item.name }));
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const builtinItems = [
+    {
+      paletteId: "default" as ThemePalette,
+      name: t("theme.paletteDefault"),
+      subtitle: t("themeManager.builtinDefaultDesc"),
+      dark: DEFAULT_DARK_SWATCHES,
+      light: DEFAULT_LIGHT_SWATCHES,
+    },
+    {
+      paletteId: "atelier" as ThemePalette,
+      name: t("theme.paletteAtelier"),
+      subtitle: t("themeManager.builtinAtelierDesc"),
+      dark: ATELIER_DARK_SWATCHES,
+      light: ATELIER_LIGHT_SWATCHES,
+    },
+  ];
+
+  return (
+    <Modal
+      open={open}
+      onClose={handleClose}
+      size="lg"
+      preventClose={busy || Boolean(deletingId)}
+      title={t("themeManager.title")}
+      subtitle={t("themeManager.subtitle")}
+      headerLead={<PaletteIcon width={18} height={18} />}
+      headerActions={
+        <Button
+          variant="ghost"
+          size="sm"
+          iconOnly
+          aria-label={t("common.close")}
+          disabled={busy || Boolean(deletingId)}
+          onClick={handleClose}
+        >
+          <XIcon width={15} height={15} />
+        </Button>
+      }
+      bodyClassName="theme-manager-body"
+      footer={
+        <Button onClick={handleClose} disabled={busy || Boolean(deletingId)}>
+          {t("common.close")}
+        </Button>
+      }
+    >
+      <div className="theme-manager-toolbar">
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={busy || Boolean(deletingId)}
+          onClick={handlePickAndPreview}
+        >
+          <UploadIcon width={14} height={14} />
+          {t("themeManager.importBtn")}
+        </Button>
+
+        <div className="theme-manager-template-actions">
+          <span className="theme-manager-template-label">
+            {t("themeManager.exportTemplateLabel")}
+          </span>
+          <Button
+            size="sm"
+            disabled={busy || Boolean(deletingId)}
+            onClick={() => handleExportTemplate("default")}
+          >
+            <DownloadIcon width={13} height={13} />
+            {t("theme.paletteDefault")}
+          </Button>
+          <Button
+            size="sm"
+            disabled={busy || Boolean(deletingId)}
+            onClick={() => handleExportTemplate("atelier")}
+          >
+            <DownloadIcon width={13} height={13} />
+            {t("theme.paletteAtelier")}
+          </Button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <Banner
+          tone="danger"
+          compact
+          icon={<AlertIcon width={14} height={14} />}
+          description={errorMsg}
+        />
+      )}
+
+      {noticeMsg && (
+        <Banner
+          tone="accent"
+          compact
+          icon={<CheckCircleIcon width={14} height={14} />}
+          description={noticeMsg}
+        />
+      )}
+
+      {preview && (
+        <div className="theme-preview-card">
+          <div className="theme-preview-head">
+            <div>
+              <h3 className="theme-preview-title">
+                {t("themeManager.previewTitle", { name: preview.name })}
+              </h3>
+              {preview.description && (
+                <p className="theme-preview-desc">{preview.description}</p>
+              )}
+              <div className="theme-preview-meta">
+                <Badge mono>{preview.id}</Badge>
+                {preview.version && <Badge tone="info">v{preview.version}</Badge>}
+                {preview.author && <Badge>{preview.author}</Badge>}
+                {preview.license && <Badge>{preview.license}</Badge>}
+                {preview.has_texture && (
+                  <Badge tone="accent">
+                    {t("themeManager.textureBadge", {
+                      px: preview.tile_size_px ?? 160,
+                    })}
+                  </Badge>
+                )}
+              </div>
+            </div>
+            <Badge tone={preview.will_overwrite ? "warn" : "info"}>
+              {preview.will_overwrite
+                ? t("themeManager.overwriteBadge")
+                : t("themeManager.newThemeBadge")}
+            </Badge>
+          </div>
+
+          {preview.will_overwrite && (
+            <Banner
+              tone="warn"
+              compact
+              icon={<AlertIcon width={14} height={14} />}
+              description={t("themeManager.overwriteWarning", { id: preview.id })}
+            />
+          )}
+
+          <div className="theme-preview-swatches-grid">
+            <div className="theme-preview-swatch-box">
+              <div className="theme-preview-swatch-label">
+                <span>{t("theme.darkMode")}</span>
+                <Badge tone={preview.has_dark ? "accent" : "neutral"}>
+                  {preview.has_dark
+                    ? t("themeManager.variantDefined")
+                    : t("themeManager.variantInherited")}
+                </Badge>
+              </div>
+              <div className="theme-preview-swatch-row">
+                {swatchColors(preview.dark_swatches).map((color, idx) => (
+                  <span
+                    key={`pd-${idx}`}
+                    className="theme-preview-swatch-cell"
+                    style={{ backgroundColor: color }}
+                    title={color}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="theme-preview-swatch-box">
+              <div className="theme-preview-swatch-label">
+                <span>{t("theme.lightMode")}</span>
+                <Badge tone={preview.has_light ? "accent" : "neutral"}>
+                  {preview.has_light
+                    ? t("themeManager.variantDefined")
+                    : t("themeManager.variantInherited")}
+                </Badge>
+              </div>
+              <div className="theme-preview-swatch-row">
+                {swatchColors(preview.light_swatches).map((color, idx) => (
+                  <span
+                    key={`pl-${idx}`}
+                    className="theme-preview-swatch-cell"
+                    style={{ backgroundColor: color }}
+                    title={color}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {preview.warnings.length > 0 && (
+            <Banner
+              tone="warn"
+              compact
+              icon={<AlertIcon width={14} height={14} />}
+              title={t("themeManager.warningsTitle", {
+                count: preview.warnings.length,
+              })}
+              description={
+                <ul className="theme-warnings-list">
+                  {preview.warnings.map((w, idx) => (
+                    <li key={`${w.code}-${idx}`}>{w.message}</li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
+
+          <div className="theme-preview-actions">
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => setPreview(null)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => handleConfirmImport(false)}
+            >
+              {t("themeManager.importOnlyBtn")}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={busy}
+              onClick={() => handleConfirmImport(true)}
+            >
+              {t("themeManager.importAndApplyBtn")}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <div className="theme-manager-list">
+        {builtinItems.map((item) => {
+          const isActive = themePalette === item.paletteId;
+          return (
+            <div
+              key={item.paletteId}
+              className={`theme-manager-item${isActive ? " is-active" : ""}`}
+            >
+              <div className="theme-manager-item-main">
+                <SwatchPair dark={item.dark} light={item.light} />
+                <div className="theme-manager-item-meta">
+                  <div className="theme-manager-item-title-row">
+                    <span className="theme-manager-item-name">{item.name}</span>
+                    <Badge>{t("themeManager.builtinBadge")}</Badge>
+                    {isActive && (
+                      <Badge tone="accent">{t("themeManager.activeBadge")}</Badge>
+                    )}
+                  </div>
+                  <span className="theme-manager-item-sub">{item.subtitle}</span>
+                </div>
+              </div>
+              <div className="theme-manager-item-actions">
+                <Button
+                  size="sm"
+                  disabled={isActive || busy || Boolean(deletingId)}
+                  onClick={() => onSelectPalette(item.paletteId)}
+                >
+                  {isActive
+                    ? t("themeManager.inUseBtn")
+                    : t("themeManager.useBtn")}
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+
+        {customThemes.length === 0 ? (
+          <div className="theme-manager-empty">
+            {t("themeManager.emptyCustom")}
+          </div>
+        ) : (
+          customThemes.map((item) => {
+            const isActive = themePalette === item.palette_id;
+            const metaParts = [item.id];
+            if (item.author) metaParts.push(item.author);
+            if (item.version) metaParts.push(`v${item.version}`);
+            const subtitle = item.description
+              ? `${item.description} · ${metaParts.join(" · ")}`
+              : metaParts.join(" · ");
+            return (
+              <div
+                key={item.palette_id}
+                className={`theme-manager-item${isActive ? " is-active" : ""}`}
+              >
+                <div className="theme-manager-item-main">
+                  <SwatchPair
+                    dark={item.dark_swatches}
+                    light={item.light_swatches}
+                  />
+                  <div className="theme-manager-item-meta">
+                    <div className="theme-manager-item-title-row">
+                      <span className="theme-manager-item-name">{item.name}</span>
+                      {item.has_texture && (
+                        <Badge tone="info">
+                          {t("themeManager.textureBadgeShort")}
+                        </Badge>
+                      )}
+                      {isActive && (
+                        <Badge tone="accent">{t("themeManager.activeBadge")}</Badge>
+                      )}
+                    </div>
+                    <span className="theme-manager-item-sub" title={subtitle}>
+                      {subtitle}
+                    </span>
+                  </div>
+                </div>
+                <div className="theme-manager-item-actions">
+                  <Button
+                    size="sm"
+                    disabled={isActive || busy || Boolean(deletingId)}
+                    onClick={() => onSelectPalette(item.palette_id)}
+                  >
+                    {isActive
+                      ? t("themeManager.inUseBtn")
+                      : t("themeManager.useBtn")}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    disabled={busy || Boolean(deletingId)}
+                    aria-label={t("themeManager.deleteAria", { name: item.name })}
+                    onClick={() => handleDelete(item)}
+                  >
+                    <TrashIcon width={13} height={13} />
+                    {t("themeManager.deleteBtn")}
+                  </Button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </Modal>
+  );
+}

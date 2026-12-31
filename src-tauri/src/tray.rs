@@ -955,9 +955,8 @@ impl AppLifecycleState {
         let palette = prefs
             .theme_palette
             .as_deref()
-            .map(ui_prefs::normalize_theme_palette)
-            .unwrap_or(ui_prefs::DEFAULT_THEME_PALETTE)
-            .to_string();
+            .map(ui_prefs::normalize_theme_palette_owned)
+            .unwrap_or_else(|| ui_prefs::DEFAULT_THEME_PALETTE.to_string());
         self.set_theme_palette(palette);
         self.set_lightweight_mode(prefs.lightweight_mode.unwrap_or(true));
         self.set_desktop_notifications_enabled(prefs.desktop_notifications_enabled.unwrap_or(true));
@@ -1092,7 +1091,7 @@ impl AppLifecycleState {
     }
 
     pub fn set_theme_palette(&self, palette: String) {
-        let normalized = ui_prefs::normalize_theme_palette(&palette).to_string();
+        let normalized = ui_prefs::normalize_theme_palette_owned(&palette);
         if let Ok(mut guard) = self.theme_palette.lock() {
             *guard = normalized;
         }
@@ -1372,7 +1371,14 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
 
     let locale = lifecycle.locale();
     let theme_mode = lifecycle.theme_mode();
-    let theme_palette = lifecycle.theme_palette();
+    let themes_dir = crate::themes::themes_dir(app);
+    let raw_theme_palette = lifecycle.theme_palette();
+    let theme_palette =
+        ui_prefs::resolve_effective_palette_in_dir(&raw_theme_palette, themes_dir.as_deref());
+    if theme_palette != raw_theme_palette {
+        lifecycle.set_theme_palette(theme_palette.clone());
+        persist_prefs_if_changed(app, &lifecycle);
+    }
     let saved_bounds = lifecycle.window_bounds.lock().ok().and_then(|g| *g);
     let use_mica = ui_prefs::supports_windows_mica();
     lifecycle.set_mica_active(use_mica);
@@ -1407,12 +1413,19 @@ pub fn create_main_window_now(app: &AppHandle) -> Result<(), String> {
                 .transparent(true)
                 .effects(ui_prefs::resolve_mica_effects(&theme_mode));
         } else {
-            builder = builder.background_color(ui_prefs::resolve_background_color_for_palette(
-                &theme_mode,
-                &theme_palette,
-            ));
+            builder = builder.background_color(
+                ui_prefs::resolve_background_color_for_palette_in_dir(
+                    &theme_mode,
+                    &theme_palette,
+                    themes_dir.as_deref(),
+                ),
+            );
         }
-        if let Some(init_script) = ui_prefs::build_window_init_script(use_mica, &theme_palette) {
+        if let Some(init_script) = ui_prefs::build_window_init_script_with_themes_dir(
+            use_mica,
+            &theme_palette,
+            themes_dir.as_deref(),
+        ) {
             builder = builder.initialization_script(init_script);
         }
         match builder.build() {
@@ -1548,29 +1561,37 @@ pub fn set_window_theme_mode(app: &AppHandle, mode: &str) {
         if lifecycle.is_mica_active() {
             let _ = win.set_effects(ui_prefs::resolve_mica_effects(normalized));
         } else {
-            let _ = win.set_background_color(Some(ui_prefs::resolve_background_color_for_palette(
-                normalized,
-                &lifecycle.theme_palette(),
-            )));
+            let themes_dir = crate::themes::themes_dir(app);
+            let _ = win.set_background_color(Some(
+                ui_prefs::resolve_background_color_for_palette_in_dir(
+                    normalized,
+                    &lifecycle.theme_palette(),
+                    themes_dir.as_deref(),
+                ),
+            ));
         }
     }
 }
 
 pub fn set_window_theme_palette(app: &AppHandle, palette: &str) -> String {
-    let normalized = ui_prefs::normalize_theme_palette(palette);
+    let themes_dir = crate::themes::themes_dir(app);
+    let normalized = ui_prefs::resolve_effective_palette_in_dir(palette, themes_dir.as_deref());
     let lifecycle = app.state::<AppLifecycleState>();
-    lifecycle.set_theme_palette(normalized.to_string());
+    lifecycle.set_theme_palette(normalized.clone());
     persist_prefs_if_changed(app, &lifecycle);
 
     if let Some(win) = app.get_webview_window("main") {
         if !lifecycle.is_mica_active() {
-            let _ = win.set_background_color(Some(ui_prefs::resolve_background_color_for_palette(
-                &lifecycle.theme_mode(),
-                normalized,
-            )));
+            let _ = win.set_background_color(Some(
+                ui_prefs::resolve_background_color_for_palette_in_dir(
+                    &lifecycle.theme_mode(),
+                    &normalized,
+                    themes_dir.as_deref(),
+                ),
+            ));
         }
     }
-    normalized.to_string()
+    normalized
 }
 
 pub fn set_lightweight_mode(app: &AppHandle, enabled: bool) -> Result<bool, String> {

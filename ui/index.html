@@ -21,18 +21,76 @@
                 : "light";
           document.documentElement.dataset.theme = resolved;
           document.documentElement.style.colorScheme = resolved;
+          var customPaletteRe = /^custom:[a-z0-9][a-z0-9-]{0,39}$/;
+          function isValidCustomPalette(v) {
+            return (
+              typeof v === "string" &&
+              customPaletteRe.test(v) &&
+              v !== "custom:default" &&
+              v !== "custom:atelier"
+            );
+          }
+          function isValidPalette(v) {
+            return v === "default" || v === "atelier" || isValidCustomPalette(v);
+          }
           var rawPalette = localStorage.getItem("antlane.theme_palette");
-          var savedPalette =
-            rawPalette === "default" || rawPalette === "atelier"
-              ? rawPalette
-              : window.__ANTLANE_PALETTE__ === "default" ||
-                  window.__ANTLANE_PALETTE__ === "atelier"
-                ? window.__ANTLANE_PALETTE__
-                : "default";
-          if (savedPalette === "atelier") {
-            document.documentElement.dataset.palette = "atelier";
+          var savedPalette = isValidPalette(rawPalette)
+            ? rawPalette
+            : isValidPalette(window.__ANTLANE_PALETTE__)
+              ? window.__ANTLANE_PALETTE__
+              : "default";
+          var styleId = "antlane-custom-theme";
+          var existingStyle = document.getElementById
+            ? document.getElementById(styleId)
+            : null;
+          if (isValidCustomPalette(savedPalette)) {
+            var cachedCssId = localStorage.getItem("antlane.theme_palette_css_id");
+            var cachedCss =
+              cachedCssId === savedPalette
+                ? localStorage.getItem("antlane.theme_palette_css")
+                : null;
+            var cachedHasTexture =
+              cachedCssId === savedPalette
+                ? localStorage.getItem("antlane.theme_palette_texture") === "1"
+                : false;
+            var injectedCss =
+              window.__ANTLANE_PALETTE__ === savedPalette &&
+              typeof window.__ANTLANE_CUSTOM_THEME_CSS__ === "string"
+                ? window.__ANTLANE_CUSTOM_THEME_CSS__
+                : null;
+            var customCss = injectedCss || cachedCss;
+            var hasTexture = injectedCss
+              ? window.__ANTLANE_CUSTOM_THEME_HAS_TEXTURE__ === true
+              : cachedHasTexture;
+            if (customCss && customCss.length > 0) {
+              var styleEl = existingStyle;
+              if (!styleEl && document.createElement && document.head) {
+                styleEl = document.createElement("style");
+                styleEl.id = styleId;
+                document.head.appendChild(styleEl);
+              }
+              if (styleEl) {
+                styleEl.textContent = customCss;
+              }
+              document.documentElement.dataset.palette = savedPalette;
+              if (hasTexture) {
+                document.documentElement.dataset.paletteTexture = "on";
+              } else {
+                delete document.documentElement.dataset.paletteTexture;
+              }
+            } else {
+              if (existingStyle && existingStyle.remove) existingStyle.remove();
+              delete document.documentElement.dataset.palette;
+              delete document.documentElement.dataset.paletteTexture;
+            }
           } else {
-            delete document.documentElement.dataset.palette;
+            if (existingStyle && existingStyle.remove) existingStyle.remove();
+            delete document.documentElement.dataset.paletteTexture;
+            if (savedPalette === "atelier") {
+              document.documentElement.dataset.palette = "atelier";
+            } else {
+              delete document.documentElement.dataset.palette;
+            }
           }
           var savedWidth = localStorage.getItem("antlane.workspace_width");
           if (

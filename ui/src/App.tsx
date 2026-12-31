@@ -101,7 +101,7 @@ import {
   type PostCompletionPoller,
   type SingleFlightRunner,
 } from "./pollingHelpers";
-import { isThemePalette, useTheme } from "./theme";
+import { isCustomThemePalette, isThemePalette, useTheme } from "./theme";
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MIN_WIDTH,
@@ -285,7 +285,14 @@ function resolveSubTabKeyForView(
 export default function App() {
   const [page, setPage] = useState<NavPage>("dashboard");
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
-  const { themeMode, setThemeMode, themePalette, setThemePalette } = useTheme();
+  const {
+    themeMode,
+    setThemeMode,
+    themePalette,
+    setThemePalette,
+    customThemes,
+    refreshCustomThemes,
+  } = useTheme();
   const { locale, setLocale, t } = useI18n();
 
   useEffect(() => {
@@ -2504,7 +2511,24 @@ export default function App() {
         setThemeMode(prefs.theme_mode);
       }
       if (isThemePalette(prefs.theme_palette)) {
-        setThemePalette(prefs.theme_palette);
+        if (isCustomThemePalette(prefs.theme_palette)) {
+          const installed = customThemes.some(
+            (item) => item.palette_id === prefs.theme_palette,
+          );
+          if (installed) {
+            setThemePalette(prefs.theme_palette);
+          } else {
+            setThemePalette("default");
+            const missingMsg = t("themeManager.backupMissingFallback", {
+              id: prefs.theme_palette,
+            });
+            restoreWarn = restoreWarn
+              ? `${restoreWarn}; ${missingMsg}`
+              : missingMsg;
+          }
+        } else {
+          setThemePalette(prefs.theme_palette);
+        }
       }
       if (typeof prefs.auto_check_update === "boolean") {
         handleToggleAutoCheckUpdate(prefs.auto_check_update);
@@ -4344,6 +4368,8 @@ export default function App() {
               setThemeMode={setThemeMode}
               themePalette={themePalette}
               setThemePalette={setThemePalette}
+              customThemes={customThemes}
+              onRefreshCustomThemes={refreshCustomThemes}
               workspaceWidth={workspaceWidth}
               onSetWorkspaceWidth={handleSetWorkspaceWidth}
               mihomoPending={mihomoPending}

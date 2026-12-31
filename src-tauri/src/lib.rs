@@ -9,6 +9,7 @@ mod rule_file_resolver;
 mod service_bootstrap;
 mod shims;
 mod single_instance;
+mod themes;
 mod tray;
 mod ui_prefs;
 mod updater;
@@ -2308,6 +2309,109 @@ fn set_window_theme_palette(app: tauri::AppHandle, palette: String) -> String {
 }
 
 #[tauri::command]
+fn list_custom_themes(app: tauri::AppHandle) -> Vec<themes::InstalledCustomTheme> {
+    let Some(dir) = themes::themes_dir(&app) else {
+        return Vec::new();
+    };
+    themes::list_custom_themes_in_dir(&dir)
+}
+
+#[tauri::command]
+async fn pick_and_preview_custom_theme(
+    app: tauri::AppHandle,
+) -> Result<Option<themes::CustomThemePreview>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Antlane Theme Pack (JSON)", &["json"])
+            .pick_file()
+    })
+    .await
+    .map_err(map_err)?;
+
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+
+    let dir = themes::themes_dir(&app)
+        .ok_or_else(|| "无法解析自定义主题存储目录".to_string())?;
+    let raw_json = tokio::task::spawn_blocking(move || themes::read_theme_file_capped(&path))
+        .await
+        .map_err(map_err)??;
+    let preview = themes::preview_custom_theme_in_dir(&dir, &raw_json)?;
+    Ok(Some(preview))
+}
+
+#[tauri::command]
+fn import_custom_theme(
+    app: tauri::AppHandle,
+    raw_json: String,
+    apply_immediately: bool,
+) -> Result<themes::InstalledCustomTheme, String> {
+    let dir = themes::themes_dir(&app)
+        .ok_or_else(|| "无法解析自定义主题存储目录".to_string())?;
+    let installed = themes::import_custom_theme_in_dir(&dir, &raw_json)?;
+    if apply_immediately {
+        tray::set_window_theme_palette(&app, &installed.palette_id);
+    }
+    Ok(installed)
+}
+
+#[tauri::command]
+fn delete_custom_theme(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<themes::DeleteCustomThemeResult, String> {
+    let dir = themes::themes_dir(&app)
+        .ok_or_else(|| "无法解析自定义主题存储目录".to_string())?;
+    let deleted_id = themes::delete_custom_theme_in_dir(&dir, &id)?;
+    let deleted_palette_id = themes::palette_id_for_slug(&deleted_id);
+    let current_palette = app.state::<tray::AppLifecycleState>().theme_palette();
+    let (active_palette, fallback_to_default) = if current_palette == deleted_palette_id {
+        let next = tray::set_window_theme_palette(&app, ui_prefs::DEFAULT_THEME_PALETTE);
+        (next, true)
+    } else {
+        (current_palette, false)
+    };
+    Ok(themes::DeleteCustomThemeResult {
+        deleted_id,
+        active_palette,
+        fallback_to_default,
+    })
+}
+
+#[tauri::command]
+async fn export_theme_template(base: String) -> Result<Option<String>, String> {
+    let normalized_base = if base.trim().eq_ignore_ascii_case("atelier") {
+        "atelier"
+    } else {
+        "default"
+    };
+    let default_name = if normalized_base == "atelier" {
+        "my-atelier-theme.antlane-theme.json"
+    } else {
+        "my-custom-theme.antlane-theme.json"
+    };
+    let content = themes::build_theme_template_json(normalized_base);
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .add_filter("Antlane Theme Pack (JSON)", &["json"])
+            .set_file_name(default_name)
+            .save_file()
+    })
+    .await
+    .map_err(map_err)?;
+
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || std::fs::write(&path, content.as_bytes()).map(|_| path))
+        .await
+        .map_err(map_err)?
+        .map(|p| Some(p.to_string_lossy().into_owned()))
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn is_window_mica_active(app: tauri::AppHandle) -> bool {
     app.state::<tray::AppLifecycleState>().is_mica_active()
 }
@@ -2993,6 +3097,11 @@ pub fn run() {
             uninstall_service_elevated,
             set_window_theme,
             set_window_theme_palette,
+            list_custom_themes,
+            pick_and_preview_custom_theme,
+            import_custom_theme,
+            delete_custom_theme,
+            export_theme_template,
             is_window_mica_active,
             window_start_dragging,
             window_minimize,

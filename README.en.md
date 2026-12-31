@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="#download-and-quick-start">📥 Download</a> · <a href="#key-features">✨ Key Features</a> · <a href="./docs/en/features.md">📖 Full Features</a> · <a href="./docs/en/cli.md">🖥️ CLI Guide</a> · <a href="./docs/en/security.md">🛡️ Security</a>
+  <a href="#download-and-quick-start">📥 Download</a> · <a href="#key-features">✨ Key Features</a> · <a href="./docs/en/features.md">📖 Full Features</a> · <a href="./docs/en/themes.md">🎨 Custom Themes</a> · <a href="./docs/en/cli.md">🖥️ CLI Guide</a> · <a href="./docs/en/security.md">🛡️ Security</a>
 </p>
 
 <p>
