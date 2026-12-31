@@ -13,7 +13,10 @@ import {
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   clampSidebarWidthToRange,
+  resolveSidebarResizeEnd,
   resolveSidebarResizeKeyboardWidth,
+  type SidebarResizeEndReason,
+  type SidebarResizeSession,
 } from "../sidebarState";
 import { requestGlobalTooltipReposition } from "./ui/GlobalTooltip";
 import type { ProtectState } from "../protectState";
@@ -151,6 +154,7 @@ interface SidebarProps {
   maxWidth?: number;
   onResizeWidth?: (width: number) => void;
   onCommitWidth?: (width: number) => void;
+  onCancelResize?: () => void;
   onResetWidth?: () => void;
   protectState: ProtectState;
   automationState?: SidebarAutomationState;
@@ -180,6 +184,7 @@ export function Sidebar({
   maxWidth = SIDEBAR_MAX_WIDTH,
   onResizeWidth,
   onCommitWidth,
+  onCancelResize,
   onResetWidth,
   protectState,
   automationState = "off",
@@ -243,29 +248,61 @@ export function Sidebar({
       ? formatNavCount(routingRulesCount ?? customRulesCount)
       : null;
   const asideRef = useRef<HTMLElement | null>(null);
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startWidth: number;
-    latestWidth: number;
-    moved: boolean;
-  } | null>(null);
+  const dragRef = useRef<SidebarResizeSession | null>(null);
+  const onResizeWidthRef = useRef(onResizeWidth);
+  const onCommitWidthRef = useRef(onCommitWidth);
+  const onCancelResizeRef = useRef(onCancelResize);
+  onResizeWidthRef.current = onResizeWidth;
+  onCommitWidthRef.current = onCommitWidth;
+  onCancelResizeRef.current = onCancelResize;
   const [isResizing, setIsResizing] = useState(false);
 
-  useEffect(() => {
-    if (collapsed && (dragRef.current || isResizing)) {
-      dragRef.current = null;
+  const endActiveResize = (
+    reason: SidebarResizeEndReason,
+    expectedPointerId?: number,
+    targetEl?: HTMLDivElement | null,
+  ) => {
+    const session = dragRef.current;
+    if (!session) return;
+    if (expectedPointerId !== undefined && session.pointerId !== expectedPointerId) {
+      return;
+    }
+    dragRef.current = null;
+    if (targetEl?.hasPointerCapture?.(session.pointerId)) {
+      targetEl.releasePointerCapture(session.pointerId);
+    }
+    if (reason !== "unmount") {
       setIsResizing(false);
+    }
+    if (typeof document !== "undefined") {
       document.body.classList.remove("is-resizing-sidebar");
+    }
+    const result = resolveSidebarResizeEnd(session, reason);
+    if (result.action === "commit") {
+      (onCommitWidthRef.current ?? onResizeWidthRef.current)?.(result.width);
+    } else if (result.action === "cancel") {
+      if (onCancelResizeRef.current) {
+        onCancelResizeRef.current();
+      } else {
+        onResizeWidthRef.current?.(result.width);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (collapsed) {
+      if (dragRef.current) {
+        endActiveResize("collapse");
+      } else if (isResizing) {
+        setIsResizing(false);
+        document.body.classList.remove("is-resizing-sidebar");
+      }
     }
   }, [collapsed, isResizing]);
 
   useEffect(() => {
     return () => {
-      if (dragRef.current) {
-        dragRef.current = null;
-        document.body.classList.remove("is-resizing-sidebar");
-      }
+      endActiveResize("unmount");
     };
   }, []);
 
@@ -307,29 +344,9 @@ export function Sidebar({
     }
   };
 
-  const finishResize = (
-    e: PointerEvent<HTMLDivElement>,
-    cancelled: boolean,
-  ) => {
-    const session = dragRef.current;
-    if (!session || session.pointerId !== e.pointerId) return;
-    dragRef.current = null;
-    if (e.currentTarget.hasPointerCapture?.(session.pointerId)) {
-      e.currentTarget.releasePointerCapture(session.pointerId);
-    }
-    setIsResizing(false);
-    document.body.classList.remove("is-resizing-sidebar");
-    if (cancelled) {
-      if (session.moved) {
-        onResizeWidth?.(session.startWidth);
-      }
-    } else if (session.moved) {
-      (onCommitWidth ?? onResizeWidth)?.(session.latestWidth);
-    }
-  };
-
   const handleResizeDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
+    endActiveResize("cancel");
     onResetWidth?.();
   };
 
@@ -635,9 +652,9 @@ export function Sidebar({
           tabIndex={0}
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
-          onPointerUp={(e) => finishResize(e, false)}
-          onPointerCancel={(e) => finishResize(e, true)}
-          onLostPointerCapture={(e) => finishResize(e, false)}
+          onPointerUp={(e) => endActiveResize("commit", e.pointerId, e.currentTarget)}
+          onPointerCancel={(e) => endActiveResize("cancel", e.pointerId, e.currentTarget)}
+          onLostPointerCapture={(e) => endActiveResize("cancel", e.pointerId, e.currentTarget)}
           onDoubleClick={handleResizeDoubleClick}
           onKeyDown={handleResizeKeyDown}
         />

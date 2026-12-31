@@ -45,6 +45,7 @@ before(async () => {
           readStoredSidebarCollapsed,
           readStoredSidebarWidth,
           resolveMaxSidebarWidth,
+          resolveSidebarResizeEnd,
           resolveSidebarResizeKeyboardWidth,
           shouldHandleSidebarToggleShortcut,
           writeStoredSidebarCollapsed,
@@ -247,16 +248,86 @@ describe("sidebarState helpers", () => {
   });
 
   it("clamps max sidebar width dynamically for narrow viewports without dropping below 232", () => {
+    assert.equal(mod.SIDEBAR_MIN_WORKSPACE_WIDTH, 668);
     assert.equal(mod.resolveMaxSidebarWidth(1120), 360);
-    assert.equal(mod.resolveMaxSidebarWidth(900), 360);
-    assert.equal(mod.resolveMaxSidebarWidth(800), 280);
-    assert.equal(mod.resolveMaxSidebarWidth(600), 232);
+    assert.equal(mod.resolveMaxSidebarWidth(1028), 360);
+    assert.equal(mod.resolveMaxSidebarWidth(961), 293);
+    assert.equal(mod.resolveMaxSidebarWidth(960), 292);
+    assert.equal(mod.resolveMaxSidebarWidth(900), 232);
+    assert.equal(mod.resolveMaxSidebarWidth(700), 232);
     assert.equal(mod.resolveMaxSidebarWidth(null), 360);
 
     assert.equal(mod.clampSidebarWidth(320, 1120), 320);
-    assert.equal(mod.clampSidebarWidth(320, 800), 280);
-    assert.equal(mod.clampSidebarWidth(320, 600), 232);
+    assert.equal(mod.clampSidebarWidth(320, 960), 292);
+    assert.equal(mod.clampSidebarWidth(320, 900), 232);
     assert.equal(mod.clampSidebarWidth(Number.NaN, 1120), 232);
+  });
+
+  it("keeps index.html pre-paint width clamp synchronized with sidebarState constants", () => {
+    const html = fs.readFileSync(path.join(uiRoot, "index.html"), "utf8");
+    assert.match(html, /window\.innerWidth\s*-\s*668/);
+    assert.match(html, /Math\.max\(\s*232,\s*Math\.min\(\s*360/);
+    assert.doesNotMatch(html, /window\.innerWidth\s*-\s*520/);
+  });
+
+  it("preserves enough table width for Routing Rules and Traffic Stats at narrow windows", () => {
+    const trafficMinRowWidth = 180 + 110 + 110 + 88 + 24 + 32; // columns + gaps + horizontal padding = 544
+    const routingFixedOverhead = 64 + 136 + 172 + 34 + 40 + 28 + 7; // fixed cols + gaps + padding + scrollbar = 481
+
+    for (const [windowWidth, innerPadding] of [
+      [900, 40], // @media (max-width: 960px): padding 20px * 2
+      [961, 64], // standard padding 32px * 2
+      [1120, 64],
+    ]) {
+      const maxSidebar = mod.resolveMaxSidebarWidth(windowWidth);
+      const workspaceWidth = windowWidth - maxSidebar;
+      const tableInnerWidth = workspaceWidth - innerPadding - 10;
+      assert.ok(
+        workspaceWidth >= mod.SIDEBAR_MIN_WORKSPACE_WIDTH,
+        `window=${windowWidth}: workspace=${workspaceWidth} < ${mod.SIDEBAR_MIN_WORKSPACE_WIDTH}`,
+      );
+      assert.ok(
+        tableInnerWidth >= trafficMinRowWidth,
+        `window=${windowWidth}: tableInner=${tableInnerWidth} < trafficMin=${trafficMinRowWidth}`,
+      );
+      assert.ok(
+        tableInnerWidth - routingFixedOverhead >= 100,
+        `window=${windowWidth}: routingPayload=${tableInnerWidth - routingFixedOverhead} < 100`,
+      );
+    }
+  });
+
+  it("commits on normal pointer release and rolls back on cancel, collapse, or unmount", () => {
+    const movedSession = {
+      pointerId: 7,
+      startX: 260,
+      startWidth: 260,
+      latestWidth: 320,
+      moved: true,
+    };
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "commit"), {
+      action: "commit",
+      width: 320,
+    });
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "cancel"), {
+      action: "cancel",
+      width: 260,
+    });
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "collapse"), {
+      action: "cancel",
+      width: 260,
+    });
+    assert.deepEqual(mod.resolveSidebarResizeEnd(movedSession, "unmount"), {
+      action: "cancel",
+      width: 260,
+    });
+
+    const unmovedSession = { ...movedSession, latestWidth: 260, moved: false };
+    for (const reason of ["commit", "cancel", "collapse", "unmount"]) {
+      assert.deepEqual(mod.resolveSidebarResizeEnd(unmovedSession, reason), {
+        action: "noop",
+      });
+    }
   });
 
   it("applies --sidebar-width CSS variable on the target root element", () => {

@@ -3,7 +3,7 @@ export const SIDEBAR_WIDTH_STORAGE_KEY = "antlane.sidebar.width";
 export const SIDEBAR_MIN_WIDTH = 232;
 export const SIDEBAR_DEFAULT_WIDTH = 232;
 export const SIDEBAR_MAX_WIDTH = 360;
-export const SIDEBAR_MIN_WORKSPACE_WIDTH = 520;
+export const SIDEBAR_MIN_WORKSPACE_WIDTH = 668; // MIN_WINDOW_WIDTH (900) - SIDEBAR_MIN_WIDTH (232): preserves baseline table width
 export const SIDEBAR_KEYBOARD_STEP = 16;
 export const SIDEBAR_KEYBOARD_SHIFT_STEP = 32;
 
@@ -94,6 +94,38 @@ export function applySidebarWidth(
         : null;
   if (!target) return;
   target.style.setProperty("--sidebar-width", `${clampSidebarWidth(width)}px`);
+}
+
+export interface SidebarResizeSession {
+  pointerId: number;
+  startX: number;
+  startWidth: number;
+  latestWidth: number;
+  moved: boolean;
+}
+
+export type SidebarResizeEndReason =
+  | "commit"
+  | "cancel"
+  | "collapse"
+  | "unmount";
+
+export type SidebarResizeEndResult =
+  | { action: "commit"; width: number }
+  | { action: "cancel"; width: number }
+  | { action: "noop" };
+
+export function resolveSidebarResizeEnd(
+  session: SidebarResizeSession,
+  reason: SidebarResizeEndReason,
+): SidebarResizeEndResult {
+  if (!session.moved) {
+    return { action: "noop" };
+  }
+  if (reason === "commit") {
+    return { action: "commit", width: session.latestWidth };
+  }
+  return { action: "cancel", width: session.startWidth };
 }
 
 export function resolveSidebarResizeKeyboardWidth(

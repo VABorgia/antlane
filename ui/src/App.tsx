@@ -502,6 +502,9 @@ export default function App() {
   const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
     readStoredSidebarWidth(),
   );
+  const [sidebarDraftWidth, setSidebarDraftWidth] = useState<number | null>(
+    null,
+  );
   const [viewportWidth, setViewportWidth] = useState<number | null>(() =>
     typeof window !== "undefined" ? window.innerWidth : null,
   );
@@ -509,7 +512,10 @@ export default function App() {
     readStoredWorkspaceWidth(),
   );
   const maxSidebarWidth = resolveMaxSidebarWidth(viewportWidth);
-  const effectiveSidebarWidth = clampSidebarWidth(sidebarWidth, viewportWidth);
+  const effectiveSidebarWidth = clampSidebarWidth(
+    sidebarDraftWidth ?? sidebarWidth,
+    viewportWidth,
+  );
   const handleSetWorkspaceWidth = useCallback((next: WorkspaceWidthMode) => {
     applyWorkspaceWidth(next);
     writeStoredWorkspaceWidth(next);
@@ -538,20 +544,26 @@ export default function App() {
   }, [sidebarCollapsed]);
   const handleResizeSidebarWidth = useCallback(
     (next: number) => {
-      setSidebarWidth(clampSidebarWidth(next, viewportWidth));
+      setSidebarDraftWidth(clampSidebarWidth(next, viewportWidth));
     },
     [viewportWidth],
   );
   const handleCommitSidebarWidth = useCallback(
     (next: number) => {
       const clamped = clampSidebarWidth(next, viewportWidth);
+      setSidebarDraftWidth(null);
       setSidebarWidth(clamped);
       writeStoredSidebarWidth(clamped);
       requestGlobalTooltipReposition();
     },
     [viewportWidth],
   );
+  const handleCancelSidebarResize = useCallback(() => {
+    setSidebarDraftWidth(null);
+    requestGlobalTooltipReposition();
+  }, []);
   const handleResetSidebarWidth = useCallback(() => {
+    setSidebarDraftWidth(null);
     setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
     writeStoredSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
     requestGlobalTooltipReposition();
@@ -3594,6 +3606,7 @@ export default function App() {
           maxWidth={maxSidebarWidth}
           onResizeWidth={handleResizeSidebarWidth}
           onCommitWidth={handleCommitSidebarWidth}
+          onCancelResize={handleCancelSidebarResize}
           onResetWidth={handleResetSidebarWidth}
           protectState={protectState}
           automationState={resolveSidebarAutomationState(
