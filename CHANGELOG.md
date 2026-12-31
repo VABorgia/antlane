@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Format Convention / 格式约定**：严格遵循 Keep a Changelog 1.1.0 规范与项目约定（见 `AGENTS.md`）。每个版本章节（`## [version] - YYYY-MM-DD`）均采用「中文在上（`### 中文说明`）、英文在下（`### English`）」的独立分栏排版，避免行内中英混编；版本内仅按顺序使用标准分类 `新增 / 变更 / 弃用 / 移除 / 修复 / 安全`（对应 `Added / Changed / Deprecated / Removed / Fixed / Security`），且禁止使用 `## [` 级标题，以便 GitHub Release 工作流自动提取完整双语发布说明。
 
+## [1.9.0] - 2026-12-31
+
+### 中文说明
+
+#### 新增
+
+- **多协议独立代理与链式代理（`dialer-proxy` 前置中转）**：在「代理」页新增多协议导入模式，支持直接粘贴单条分享链接（`vless://`、`vmess://`、`ss://`、`trojan://`、`hysteria2://` / `hy2://`、`tuic://`、`socks5://` / `socks://`）或单节点 Clash / Mihomo YAML 配置（支持 VLESS、VMess、Shadowsocks、SSR、Trojan、Hysteria、Hysteria2、TUIC、SOCKS5、HTTP、AnyTLS、WireGuard）创建独立代理，解析时自动清理本地文件路径与保留字段并加密存储；同时支持为独立代理配置前置中转（`dialer-proxy`）组建链式代理，可将落地代理的出站流量经由另一独立代理、自定义代理组、订阅策略组或跨订阅节点多跳转发（需启用内置内核，内置环路检测、失效封闭保护及防绕过测速约束），完整接入应用规则、副通道、配置方案与加密备份还原。
+- **自定义代理组**：在「代理」页新增轻量级自定义代理组管理，可将多个独立代理、订阅节点、订阅策略组或跨订阅节点按顺序组合为手动选择（`select`）、故障转移（`fallback`）或自动测速（`url-test`，支持配置 60–3600 秒探测间隔与 0–1000 毫秒容差，并复用设置页中的测速地址）策略组；支持在内置内核代理面板中实时切换节点与测速、直接作为前置中转或应用规则/分流目标引用，提供成员缺失时的降级与失效封闭状态提示及普通用户受保护组只读隔离，并完整接入配置方案与加密备份还原。
+- **可调整侧边栏宽度与内容区宽度设置**：支持通过拖拽侧边栏右边缘或使用键盘方向键自由调整导航栏宽度（232–360 px，自动为右侧工作区保留至少 668 px 宽度，双击恢复默认并跨会话持久化保存）；同时在「设置」中新增「内容区宽度」选项，支持在窄（1000 px）、中（1200 px，默认）与宽（铺满）之间切换并持久化保存。
+
+#### 变更
+
+- **仪表盘实时通道按代理与直连拆分连接计数**：仪表盘实时通道卡片现按连接实际去向实时拆分展示各应用的代理、直连与阻断活跃连接数，悬停应用节点时同步高亮所有存在活跃流量的输出通道，并在悬浮详情卡片中完整列出各去向明细（兼容副通道分流、内置分流及多路复用 UDP 场景）。
+- **侧边栏悬停提示定位与系统日志行高优化**：折叠态侧边栏导航项与底部状态按钮的悬停提示统一调整为右侧弹出，并在侧边栏折叠、调宽或切换内容区宽度后自动重新定位已激活的提示气泡；同时微调系统日志条目行高与标签垂直对齐，提升长日志列表的可读性。
+
+---
+
+### English
+
+#### Added
+
+- **Multi-Protocol Standalone Proxies & Chained Proxy Relay (`dialer-proxy`)**: Extends standalone proxies on the **Proxies** page with a multi-protocol import mode accepting a single share URI (`vless://`, `vmess://`, `ss://`, `trojan://`, `hysteria2://` / `hy2://`, `tuic://`, `socks5://` / `socks://`) or single-node Clash/Mihomo YAML (supporting VLESS, VMess, Shadowsocks, SSR, Trojan, Hysteria, Hysteria2, TUIC, SOCKS5, HTTP, AnyTLS, and WireGuard), automatically stripping local file-path and reserved fields and storing node configs encrypted. Adds optional `dialer-proxy` chaining for standalone proxies so outbound traffic can hop through another standalone proxy, custom proxy group, subscription group, or cross-profile node via the built-in core—with multi-hop cycle detection, fail-closed broken-chain protection, core-only relay delay testing, and full integration across app rules, Split-Lanes, presets, and encrypted backups.
+- **Custom Proxy Groups (`select` / `fallback` / `url-test`)**: Adds lightweight custom proxy group management on the **Proxies** page to combine standalone proxies, subscription nodes/groups, and cross-profile nodes in order into `select`, `fallback`, or `url-test` groups (with configurable 60–3600 s probe interval and 0–1000 ms tolerance reusing the configured delay test URL). Integrates directly with the live built-in core proxy panel for switching and delay testing, can be targeted by `dialer-proxy` relays, app rules, and routing rules, surfaces degraded/broken fail-closed states, enforces standard-user read-only protection on admin-bound groups, and persists across presets and encrypted backups.
+- **Resizable Sidebar Width & Content Area Width Setting**: Allows resizing the navigation sidebar between 232 px and 360 px by dragging its right edge or using keyboard arrow keys (reserving at least 668 px for the workspace, double-click to reset, persisted across sessions), and adds a **Content Area Width** setting (**Narrow** 1000 px / **Medium** 1200 px default / **Wide** full width) persisted across sessions.
+
+#### Changed
+
+- **Split Proxy & Direct Live Connection Counts on Dashboard Lanes**: Dashboard **Live Lanes** now break down each app's active connections by actual destination (proxied, direct, and blocked), highlight all active output lanes on hover, and show per-destination totals in the hover detail card (accounting for Split-Lanes, built-in routing, and multiplexed UDP flows).
+- **Collapsed Sidebar Tooltip Positioning & System Log Row Height Polish**: Places collapsed sidebar navigation and footer tooltips to the right, dynamically repositions active tooltips when sidebar state or content width changes, and adjusts **System Logs** row height and badge alignment for cleaner readability.
+
 ## [1.8.0] - 2026-12-30
 
 ### 中文说明
