@@ -735,6 +735,15 @@ describe("styles.css regression checks for dated logs, collapsed sidebar, and UA
     assert.match(css, /\.sidebar\s*\{[^}]*width:\s*var\(--sidebar-width,\s*232px\);/);
     assert.match(css, /\.sidebar\.is-resizing\s*\{[^}]*transition:\s*none;/);
     assert.match(css, /\.sidebar-resize-handle\s*\{[^}]*cursor:\s*col-resize;/);
+    assert.match(
+      css,
+      /\.sidebar:has\(\.sidebar-resize-handle:hover\)\s*\+\s*\.workspace\s*\{[^}]*border-left-color:\s*var\(--sidebar-resize-border\)[^}]*inset 1px 0 0 var\(--sidebar-resize-inset\)/,
+    );
+    assert.match(
+      css,
+      /\.sidebar\.is-resizing\s*\+\s*\.workspace\s*\{[^}]*border-left-color:\s*var\(--sidebar-resize-border-active\)[^}]*inset 1px 0 0 var\(--sidebar-resize-inset-active\)/,
+    );
+    assert.doesNotMatch(css, /\.sidebar-resize-handle::after/);
     assert.match(css, /\.sidebar\.is-collapsed\s*\{[^}]*width:\s*58px;/);
     const toggleMatch = css.match(/\.titlebar-sidebar-toggle\s*\{([^}]*)\}/);
     assert.ok(toggleMatch, "Expected .titlebar-sidebar-toggle CSS rule");

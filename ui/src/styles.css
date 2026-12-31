@@ -35,6 +35,13 @@
   --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
   --border: #2a302c;
   --border-strong: #3a423d;
+  --workspace-border: var(--border);
+  --sidebar-resize-border: rgba(255, 255, 255, 0.22);
+  --sidebar-resize-inset: rgba(255, 255, 255, 0.11);
+  --sidebar-resize-glow: rgba(255, 255, 255, 0.05);
+  --sidebar-resize-border-active: rgba(255, 255, 255, 0.34);
+  --sidebar-resize-inset-active: rgba(255, 255, 255, 0.17);
+  --sidebar-resize-glow-active: rgba(255, 255, 255, 0.08);
   --divider: #232825;
   --text: #e8ece9;
   --text-secondary: #b4bdb7;
@@ -110,6 +117,12 @@
   --seg-active-shadow: 0 1px 2px rgba(15, 23, 19, 0.08);
   --border: #dde3df;
   --border-strong: #c5cec8;
+  --sidebar-resize-border: rgba(15, 23, 19, 0.22);
+  --sidebar-resize-inset: rgba(15, 23, 19, 0.1);
+  --sidebar-resize-glow: rgba(15, 23, 19, 0.06);
+  --sidebar-resize-border-active: rgba(15, 23, 19, 0.32);
+  --sidebar-resize-inset-active: rgba(15, 23, 19, 0.16);
+  --sidebar-resize-glow-active: rgba(15, 23, 19, 0.09);
   --divider: #e9eeeb;
   --text: #161b18;
   --text-secondary: #424d46;
@@ -158,6 +171,7 @@
 html[data-mica="on"] {
   background: transparent;
   --shell-bg: transparent;
+  --workspace-border: rgba(255, 255, 255, 0.08);
 }
 
 /* Avoid ultra-low-alpha pure white over transparent Mica: overlapping
@@ -183,11 +197,6 @@ html[data-mica="on"] .sidebar-footer {
   border-top-color: rgba(255, 255, 255, 0.08);
 }
 
-html[data-mica="on"] .workspace {
-  border-left-color: rgba(255, 255, 255, 0.08);
-  border-top-color: rgba(255, 255, 255, 0.08);
-}
-
 html[data-theme="light"][data-mica="on"] .sidebar .nav-item:hover,
 html[data-theme="light"][data-mica="on"] .sidebar .sidebar-protect-status:not(.is-on-dashboard):hover,
 html[data-theme="light"][data-mica="on"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,
@@ -199,12 +208,11 @@ html[data-theme="light"][data-mica="on"] .sidebar .nav-item.active {
   background: rgba(15, 23, 19, 0.085);
 }
 
-html[data-theme="light"][data-mica="on"] .sidebar-footer {
-  border-top-color: rgba(15, 23, 19, 0.08);
+html[data-theme="light"][data-mica="on"] {
+  --workspace-border: rgba(15, 23, 19, 0.08);
 }
 
-html[data-theme="light"][data-mica="on"] .workspace {
-  border-left-color: rgba(15, 23, 19, 0.08);
+html[data-theme="light"][data-mica="on"] .sidebar-footer {
   border-top-color: rgba(15, 23, 19, 0.08);
 }
 
@@ -807,9 +815,10 @@ textarea,
       )
       no-repeat local,
     var(--pane-bg);
-  border-left: 1px solid var(--border);
-  border-top: 1px solid var(--border);
+  border-left: 1px solid var(--workspace-border, var(--border));
+  border-top: 1px solid var(--workspace-border, var(--border));
   border-top-left-radius: 12px;
+  transition: border-left-color 0.14s ease, box-shadow 0.14s ease;
   overflow-y: auto;
   scrollbar-gutter: stable;
 }
@@ -8121,7 +8130,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   }
 
   .sidebar,
-  .sidebar-resize-handle::after,
+  .workspace,
   .titlebar-sidebar-toggle,
   .sidebar-priv-mode,
   .sidebar-priv-action {
@@ -8175,7 +8184,7 @@ html[data-theme="light"][data-mica="on"] .titlebar-sidebar-toggle:hover {
 
 .sidebar-resize-handle {
   position: absolute;
-  top: 12px;
+  top: 0;
   right: -3px;
   bottom: 0;
   width: 6px;
@@ -8185,26 +8194,19 @@ html[data-theme="light"][data-mica="on"] .titlebar-sidebar-toggle:hover {
   outline: none;
 }
 
-.sidebar-resize-handle::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  width: 2px;
-  transform: translateX(-50%);
-  border-radius: 2px;
-  background: transparent;
-  transition: background-color 0.14s ease;
+.sidebar:has(.sidebar-resize-handle:hover) + .workspace {
+  border-left-color: var(--sidebar-resize-border);
+  box-shadow:
+    inset 1px 0 0 var(--sidebar-resize-inset),
+    inset 3px 0 4px -2px var(--sidebar-resize-glow);
 }
 
-.sidebar-resize-handle:hover::after {
-  background: color-mix(in srgb, var(--accent) 55%, transparent);
-}
-
-.sidebar-resize-handle:focus-visible::after,
-.sidebar.is-resizing .sidebar-resize-handle::after {
-  background: var(--accent);
+.sidebar:has(.sidebar-resize-handle:focus-visible) + .workspace,
+.sidebar.is-resizing + .workspace {
+  border-left-color: var(--sidebar-resize-border-active);
+  box-shadow:
+    inset 1px 0 0 var(--sidebar-resize-inset-active),
+    inset 3px 0 5px -2px var(--sidebar-resize-glow-active);
 }
 
 body.is-resizing-sidebar {
