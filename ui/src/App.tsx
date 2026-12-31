@@ -2557,7 +2557,7 @@ export default function App() {
           const next = await api.setLightweightMode(prefs.lightweight_mode);
           setLightweightMode(next);
         } catch (err) {
-          restoreWarn = String(err);
+          restoreWarn = restoreWarn ? `${restoreWarn}; ${String(err)}` : String(err);
           await api
             .getLightweightMode()
             .then(setLightweightMode)

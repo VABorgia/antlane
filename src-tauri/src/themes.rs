@@ -1399,13 +1399,13 @@ pub fn load_custom_theme_by_slug(dir: &Path, slug: &str) -> Option<ValidatedCust
     load_custom_theme_by_slug_detailed(dir, slug).ok()
 }
 
-pub fn list_custom_themes_in_dir_result(dir: &Path) -> Result<Vec<InstalledCustomTheme>, String> {
+fn collect_valid_theme_slugs_in_dir(dir: &Path) -> Result<Vec<String>, String> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(format!("读取自定义主题目录失败: {err}")),
     };
-    let mut items = Vec::new();
+    let mut slugs = Vec::new();
     for entry_res in entries {
         let entry = entry_res.map_err(|err| format!("遍历自定义主题目录失败: {err}"))?;
         let path = entry.path();
@@ -1437,7 +1437,16 @@ pub fn list_custom_themes_in_dir_result(dir: &Path) -> Result<Vec<InstalledCusto
         } else if !file_type.is_file() {
             continue;
         }
-        match load_custom_theme_by_slug_detailed(dir, stem) {
+        slugs.push(stem.to_string());
+    }
+    Ok(slugs)
+}
+
+pub fn list_custom_themes_in_dir_result(dir: &Path) -> Result<Vec<InstalledCustomTheme>, String> {
+    let slugs = collect_valid_theme_slugs_in_dir(dir)?;
+    let mut items = Vec::new();
+    for stem in slugs {
+        match load_custom_theme_by_slug_detailed(dir, &stem) {
             Ok(validated) => items.push(validated.into_installed()),
             Err(ThemeLoadError::NotFound | ThemeLoadError::Invalid(_)) => continue,
             Err(ThemeLoadError::Io(err)) => {
@@ -1459,41 +1468,8 @@ pub fn list_custom_themes_in_dir(dir: &Path) -> Vec<InstalledCustomTheme> {
     list_custom_themes_in_dir_result(dir).unwrap_or_default()
 }
 
-fn count_existing_valid_theme_ids(dir: &Path) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return ids;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !ext.eq_ignore_ascii_case("json") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !is_valid_theme_slug(stem) {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            continue;
-        }
-        if file_type.is_symlink() {
-            if !fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-                continue;
-            }
-        } else if !file_type.is_file() {
-            continue;
-        }
-        ids.insert(stem.to_string());
-    }
-    ids
+fn count_existing_valid_theme_ids(dir: &Path) -> Result<HashSet<String>, String> {
+    Ok(collect_valid_theme_slugs_in_dir(dir)?.into_iter().collect())
 }
 
 fn is_retryable_rename_error(err: &std::io::Error) -> bool {
@@ -1558,7 +1534,7 @@ pub fn import_custom_theme_in_dir(
         .ok_or_else(|| "主题 id 无效".to_string())?;
     let is_overwrite = target.is_file();
     if !is_overwrite {
-        let existing = count_existing_valid_theme_ids(dir);
+        let existing = count_existing_valid_theme_ids(dir)?;
         if existing.len() >= MAX_INSTALLED_THEMES {
             return Err(format!(
                 "已安装的自定义主题数量已达上限（最多 {MAX_INSTALLED_THEMES} 个），请先删除不需要的主题"
@@ -2278,7 +2254,7 @@ mod tests {
         let items = list_custom_themes_in_dir_result(&dir).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "real-theme");
-        assert_eq!(count_existing_valid_theme_ids(&dir).len(), 1);
+        assert_eq!(count_existing_valid_theme_ids(&dir).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
