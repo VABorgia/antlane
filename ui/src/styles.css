@@ -7666,6 +7666,11 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   transition: opacity 0.2s ease;
 }
 
+.lane.is-pending,
+.lane-card.is-pending {
+  --lane-c: var(--muted);
+}
+
 .lane.is-direct {
   --lane-c: var(--lane-direct);
 }
@@ -7861,6 +7866,7 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
 }
 
 .lane-node-more {
+  cursor: pointer;
   padding: 0 12px;
   border-style: dashed;
   background: transparent;
