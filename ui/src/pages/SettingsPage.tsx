@@ -302,6 +302,8 @@ interface SettingsPageProps {
   setThemePalette: (palette: ThemePalette) => void;
   customThemes: InstalledCustomTheme[];
   onRefreshCustomThemes: () => Promise<InstalledCustomTheme[] | null>;
+  onUpsertCustomTheme: (theme: InstalledCustomTheme) => void;
+  onRemoveCustomTheme: (idOrPaletteId: string) => void;
   workspaceWidth: WorkspaceWidthMode;
   onSetWorkspaceWidth: (mode: WorkspaceWidthMode) => void;
   mihomoPending: boolean;
@@ -372,6 +374,8 @@ export function SettingsPage({
   setThemePalette,
   customThemes,
   onRefreshCustomThemes,
+  onUpsertCustomTheme,
+  onRemoveCustomTheme,
   workspaceWidth,
   onSetWorkspaceWidth,
   mihomoPending,
@@ -3634,6 +3638,8 @@ export function SettingsPage({
         onSelectPalette={setThemePalette}
         customThemes={customThemes}
         onRefreshCustomThemes={onRefreshCustomThemes}
+        onUpsertCustomTheme={onUpsertCustomTheme}
+        onRemoveCustomTheme={onRemoveCustomTheme}
         t={t}
       />
 

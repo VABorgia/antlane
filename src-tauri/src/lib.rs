@@ -2309,11 +2309,12 @@ fn set_window_theme_palette(app: tauri::AppHandle, palette: String) -> String {
 }
 
 #[tauri::command]
-fn list_custom_themes(app: tauri::AppHandle) -> Vec<themes::InstalledCustomTheme> {
-    let Some(dir) = themes::themes_dir(&app) else {
-        return Vec::new();
-    };
-    themes::list_custom_themes_in_dir(&dir)
+fn list_custom_themes(
+    app: tauri::AppHandle,
+) -> Result<Vec<themes::InstalledCustomTheme>, String> {
+    let dir = themes::themes_dir(&app)
+        .ok_or_else(|| "无法解析自定义主题存储目录".to_string())?;
+    themes::list_custom_themes_in_dir_result(&dir)
 }
 
 #[tauri::command]

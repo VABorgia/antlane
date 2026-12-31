@@ -769,6 +769,133 @@ describe("useTheme custom theme loading error resilience", () => {
       assert.equal(onEmpty.storeMap.has(mod.THEME_PALETTE_CSS_STORAGE_KEY), false);
       assert.deepEqual(onEmpty.setPaletteCalls, ["default"]);
       assert.equal(onEmpty.paletteAttr, undefined);
+
+      // Optimistic sync scenarios when subsequent list_custom_themes refresh fails
+      const runMutationScenario = async (initialStorage, initialThemes, action) => {
+        const store = makeStore(initialStorage);
+        const mockDoc = makeMockDocument();
+        let listCalls = 0;
+        const setPaletteCalls = [];
+        globalThis.localStorage = store.api;
+        globalThis.document = mockDoc;
+        globalThis.window = {
+          localStorage: store.api,
+          matchMedia: () => ({
+            matches: true,
+            addEventListener() {},
+            removeEventListener() {},
+          }),
+        };
+        globalThis.__ANTLANE_THEME_TEST_INVOKE__ = async (cmd, args) => {
+          if (cmd === "list_custom_themes") {
+            listCalls += 1;
+            if (listCalls === 1) return initialThemes;
+            throw new Error("refresh failed");
+          }
+          if (cmd === "set_window_theme_palette") {
+            setPaletteCalls.push(args.palette);
+            return args.palette;
+          }
+          if (cmd === "is_window_mica_active") return false;
+          if (cmd === "set_window_theme") return "dark";
+          return null;
+        };
+        const harness = createMountedHarness();
+        globalThis.__ANTLANE_THEME_HOOKS__ = harness.hooks;
+        try {
+          harness.mount(() => useTheme());
+          await flushMicrotasks();
+          await action(harness.getResult());
+          await flushMicrotasks();
+          return {
+            result: harness.getResult(),
+            storeMap: store.map,
+            setPaletteCalls,
+            paletteAttr: mockDoc.documentElement.dataset.palette,
+            styleCss: mockDoc.getElementById(mod.CUSTOM_THEME_STYLE_ID)?.textContent ?? null,
+          };
+        } finally {
+          harness.unmount();
+          delete globalThis.__ANTLANE_THEME_HOOKS__;
+          delete globalThis.__ANTLANE_THEME_TEST_INVOKE__;
+        }
+      };
+
+      const themeV1 = {
+        id: "nord-frost",
+        palette_id: "custom:nord-frost",
+        name: "Nord Frost",
+        has_texture: false,
+        css: 'html[data-palette="custom:nord-frost"]{--accent:#88c0d0;}',
+      };
+      const themeV2 = {
+        id: "nord-frost",
+        palette_id: "custom:nord-frost",
+        name: "Nord Frost v2",
+        has_texture: false,
+        css: 'html[data-palette="custom:nord-frost"]{--accent:#ff8844;}',
+      };
+      const newTheme = {
+        id: "sunset-amber",
+        palette_id: "custom:sunset-amber",
+        name: "Sunset Amber",
+        has_texture: false,
+        css: 'html[data-palette="custom:sunset-amber"]{--accent:#f59e0b;}',
+      };
+
+      // 1) Overwrite active theme + refresh fails -> new CSS applied & cached
+      const overwritten = await runMutationScenario(
+        {
+          [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_STORAGE_KEY]: themeV1.css,
+        },
+        [themeV1],
+        async (api) => {
+          api.upsertCustomTheme(themeV2);
+          api.setThemePalette(themeV2.palette_id);
+          await api.refreshCustomThemes();
+        },
+      );
+      assert.equal(overwritten.result.themePalette, "custom:nord-frost");
+      assert.equal(overwritten.styleCss, themeV2.css);
+      assert.equal(overwritten.storeMap.get(mod.THEME_PALETTE_CSS_STORAGE_KEY), themeV2.css);
+
+      // 2) Import & apply new theme + refresh fails -> new theme active, CSS injected & cached
+      const imported = await runMutationScenario(
+        { [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost" },
+        [themeV1],
+        async (api) => {
+          api.upsertCustomTheme(newTheme);
+          api.setThemePalette(newTheme.palette_id);
+          await api.refreshCustomThemes();
+        },
+      );
+      assert.equal(imported.result.themePalette, "custom:sunset-amber");
+      assert.equal(imported.paletteAttr, "custom:sunset-amber");
+      assert.equal(imported.styleCss, newTheme.css);
+      assert.equal(imported.storeMap.get(mod.THEME_PALETTE_STORAGE_KEY), "custom:sunset-amber");
+      assert.equal(imported.storeMap.get(mod.THEME_PALETTE_CSS_STORAGE_KEY), newTheme.css);
+
+      // 3) Delete active theme + refresh fails -> removed & safely on default
+      const deleted = await runMutationScenario(
+        {
+          [mod.THEME_PALETTE_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_ID_STORAGE_KEY]: "custom:nord-frost",
+          [mod.THEME_PALETTE_CSS_STORAGE_KEY]: themeV1.css,
+        },
+        [themeV1],
+        async (api) => {
+          api.removeCustomTheme("nord-frost");
+          api.setThemePalette("default");
+          await api.refreshCustomThemes();
+        },
+      );
+      assert.equal(deleted.result.customThemes.length, 0);
+      assert.equal(deleted.result.themePalette, "default");
+      assert.equal(deleted.paletteAttr, undefined);
+      assert.equal(deleted.styleCss, null);
+      assert.equal(deleted.storeMap.get(mod.THEME_PALETTE_STORAGE_KEY), "default");
     } finally {
       globalThis.window = prevWin;
       globalThis.document = prevDoc;

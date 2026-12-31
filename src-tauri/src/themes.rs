@@ -785,8 +785,28 @@ fn resolve_token_rgba(
     parse_color_strict(default_hex).expect("default hex constant must be valid")
 }
 
+fn resolve_effective_shell_rgba(
+    variant: Option<&ThemeVariantManifest>,
+    is_light: bool,
+) -> Rgba {
+    let default_shell = if is_light {
+        DEFAULT_LIGHT_SHELL
+    } else {
+        DEFAULT_DARK_SHELL
+    };
+    variant
+        .and_then(|v| v.colors.get("shell_bg"))
+        .and_then(|s| parse_color_strict(s).ok())
+        .or_else(|| {
+            variant
+                .and_then(|v| v.colors.get("pane_bg"))
+                .and_then(|s| parse_color_strict(s).ok())
+        })
+        .unwrap_or_else(|| parse_color_strict(default_shell).expect("default shell hex"))
+}
+
 fn build_swatches(variant: Option<&ThemeVariantManifest>, is_light: bool) -> ThemeSwatches {
-    let (d_shell, d_pane, d_card, d_text, d_accent, d_ok, d_warn, d_danger) = if is_light {
+    let (_d_shell, d_pane, d_card, d_text, d_accent, d_ok, d_warn, d_danger) = if is_light {
         (
             DEFAULT_LIGHT_SHELL,
             DEFAULT_LIGHT_PANE,
@@ -810,15 +830,7 @@ fn build_swatches(variant: Option<&ThemeVariantManifest>, is_light: bool) -> The
         )
     };
     let pane_bg = resolve_token_rgba(variant, "pane_bg", d_pane);
-    let shell_bg = variant
-        .and_then(|v| v.colors.get("shell_bg"))
-        .and_then(|s| parse_color_strict(s).ok())
-        .or_else(|| {
-            variant
-                .and_then(|v| v.colors.get("pane_bg"))
-                .and_then(|s| parse_color_strict(s).ok())
-        })
-        .unwrap_or_else(|| parse_color_strict(d_shell).expect("default shell hex"));
+    let shell_bg = resolve_effective_shell_rgba(variant, is_light);
     let card_bg = resolve_token_rgba(variant, "card_bg", d_card);
     let text = resolve_token_rgba(variant, "text", d_text);
     let accent = resolve_token_rgba(variant, "accent", d_accent);
@@ -844,7 +856,7 @@ fn check_variant_contrast(
     is_light: bool,
     warnings: &mut Vec<ThemeWarning>,
 ) {
-    let (d_shell, d_pane, d_card, d_text, d_accent, d_accent_fg, root_backdrop) = if is_light {
+    let (_d_shell, d_pane, d_card, d_text, d_accent, d_accent_fg, root_backdrop) = if is_light {
         (
             DEFAULT_LIGHT_SHELL,
             DEFAULT_LIGHT_PANE,
@@ -876,7 +888,7 @@ fn check_variant_contrast(
         )
     };
 
-    let shell_bg = resolve_token_rgba(Some(variant), "shell_bg", d_shell);
+    let shell_bg = resolve_effective_shell_rgba(Some(variant), is_light);
     let shell_eff = if shell_bg.a == 255 {
         shell_bg
     } else {
@@ -1011,7 +1023,7 @@ fn append_mica_nav_overrides(
 ) {
     if variant.colors.contains_key("nav_hover_bg") {
         css.push_str(&format!(
-            "{sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .nav-item:hover,\n\
+            "{sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .nav-item:not(.active):hover,\n\
 {sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .sidebar-protect-status:not(.is-on-dashboard):hover,\n\
 {sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .sidebar .sidebar-priv-trigger:not(:disabled):hover,\n\
 {sel}[data-theme=\"{theme_attr}\"][data-mica=\"on\"] .titlebar-btn:not(.is-close):hover {{\n\
@@ -1324,47 +1336,78 @@ pub fn theme_file_path(dir: &Path, slug: &str) -> Option<PathBuf> {
     Some(dir.join(format!("{slug}.json")))
 }
 
-pub fn read_theme_file_capped(path: &Path) -> Result<String, String> {
-    let file = File::open(path).map_err(|err| format!("打开主题文件失败: {err}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|err| format!("读取主题文件元信息失败: {err}"))?;
+#[derive(Debug)]
+pub enum ThemeLoadError {
+    NotFound,
+    Invalid(String),
+    Io(std::io::Error),
+}
+
+pub fn read_theme_file_capped_typed(path: &Path) -> Result<String, ThemeLoadError> {
+    let file = File::open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ThemeLoadError::NotFound
+        } else {
+            ThemeLoadError::Io(err)
+        }
+    })?;
+    let meta = file.metadata().map_err(ThemeLoadError::Io)?;
     if meta.len() > MAX_THEME_FILE_BYTES as u64 {
-        return Err(format!(
+        return Err(ThemeLoadError::Invalid(format!(
             "主题文件大小超过上限（最大 {} KB）",
             MAX_THEME_FILE_BYTES / 1024
-        ));
+        )));
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_THEME_FILE_BYTES));
     file.take(MAX_THEME_FILE_BYTES as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|err| format!("读取主题文件失败: {err}"))?;
+        .map_err(ThemeLoadError::Io)?;
     if buf.len() > MAX_THEME_FILE_BYTES {
-        return Err(format!(
+        return Err(ThemeLoadError::Invalid(format!(
             "主题文件大小超过上限（最大 {} KB）",
             MAX_THEME_FILE_BYTES / 1024
-        ));
+        )));
     }
-    String::from_utf8(buf).map_err(|_| "主题文件必须为有效的 UTF-8 编码".to_string())
+    String::from_utf8(buf)
+        .map_err(|_| ThemeLoadError::Invalid("主题文件必须为有效的 UTF-8 编码".to_string()))
+}
+
+pub fn read_theme_file_capped(path: &Path) -> Result<String, String> {
+    read_theme_file_capped_typed(path).map_err(|err| match err {
+        ThemeLoadError::NotFound => "主题文件不存在".to_string(),
+        ThemeLoadError::Invalid(msg) => msg,
+        ThemeLoadError::Io(io_err) => format!("读取主题文件失败: {io_err}"),
+    })
+}
+
+pub fn load_custom_theme_by_slug_detailed(
+    dir: &Path,
+    slug: &str,
+) -> Result<ValidatedCustomTheme, ThemeLoadError> {
+    let path = theme_file_path(dir, slug)
+        .ok_or_else(|| ThemeLoadError::Invalid("主题 id 无效".to_string()))?;
+    let raw = read_theme_file_capped_typed(&path)?;
+    let validated = validate_theme_json(&raw).map_err(ThemeLoadError::Invalid)?;
+    // Guard against mismatched file name vs manifest id.
+    if validated.manifest.id != slug {
+        return Err(ThemeLoadError::Invalid("主题 id 与文件名不匹配".to_string()));
+    }
+    Ok(validated)
 }
 
 pub fn load_custom_theme_by_slug(dir: &Path, slug: &str) -> Option<ValidatedCustomTheme> {
-    let path = theme_file_path(dir, slug)?;
-    let raw = read_theme_file_capped(&path).ok()?;
-    let validated = validate_theme_json(&raw).ok()?;
-    // Guard against mismatched file name vs manifest id.
-    if validated.manifest.id != slug {
-        return None;
-    }
-    Some(validated)
+    load_custom_theme_by_slug_detailed(dir, slug).ok()
 }
 
-pub fn list_custom_themes_in_dir(dir: &Path) -> Vec<InstalledCustomTheme> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+pub fn list_custom_themes_in_dir_result(dir: &Path) -> Result<Vec<InstalledCustomTheme>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("读取自定义主题目录失败: {err}")),
     };
     let mut items = Vec::new();
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| format!("遍历自定义主题目录失败: {err}"))?;
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -1381,8 +1424,12 @@ pub fn list_custom_themes_in_dir(dir: &Path) -> Vec<InstalledCustomTheme> {
         if !is_valid_theme_slug(stem) {
             continue;
         }
-        if let Some(validated) = load_custom_theme_by_slug(dir, stem) {
-            items.push(validated.into_installed());
+        match load_custom_theme_by_slug_detailed(dir, stem) {
+            Ok(validated) => items.push(validated.into_installed()),
+            Err(ThemeLoadError::NotFound | ThemeLoadError::Invalid(_)) => continue,
+            Err(ThemeLoadError::Io(err)) => {
+                return Err(format!("读取自定义主题 {stem} 失败: {err}"));
+            }
         }
     }
     items.sort_by(|a, b| {
@@ -1391,7 +1438,12 @@ pub fn list_custom_themes_in_dir(dir: &Path) -> Vec<InstalledCustomTheme> {
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
-    items
+    Ok(items)
+}
+
+#[cfg(test)]
+pub fn list_custom_themes_in_dir(dir: &Path) -> Vec<InstalledCustomTheme> {
+    list_custom_themes_in_dir_result(dir).unwrap_or_default()
 }
 
 fn count_existing_valid_theme_ids(dir: &Path) -> HashSet<String> {
@@ -2061,13 +2113,14 @@ mod tests {
         .to_string();
         let validated = validate_theme_json(&with_nav).unwrap();
         assert!(validated.css.contains(
-            r#"html[data-palette="custom:mica-nav-test"][data-theme="dark"][data-mica="on"] .sidebar .nav-item:hover"#
+            r#"html[data-palette="custom:mica-nav-test"][data-theme="dark"][data-mica="on"] .sidebar .nav-item:not(.active):hover"#
         ));
+        assert!(!validated.css.contains(".sidebar .nav-item:hover"));
         assert!(validated.css.contains(
             r#"html[data-palette="custom:mica-nav-test"][data-theme="dark"][data-mica="on"] .sidebar .nav-item.active"#
         ));
         assert!(validated.css.contains(
-            r#"html[data-palette="custom:mica-nav-test"][data-theme="light"][data-mica="on"] .sidebar .nav-item:hover"#
+            r#"html[data-palette="custom:mica-nav-test"][data-theme="light"][data-mica="on"] .sidebar .nav-item:not(.active):hover"#
         ));
         assert!(!validated.css.contains(
             r#"html[data-palette="custom:mica-nav-test"][data-theme="light"][data-mica="on"] .sidebar .nav-item.active"#
@@ -2111,5 +2164,73 @@ mod tests {
             "expected ~1.00:1 contrast warning, got: {}",
             warning.message
         );
+    }
+
+    #[test]
+    fn contrast_check_uses_pane_bg_as_shell_fallback_matching_css() {
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "id": "pane-shell-fallback",
+            "name": "Pane Shell Fallback",
+            "light": {
+                "colors": {
+                    "pane_bg": "#00000080",
+                    "text": "#000000"
+                }
+            }
+        })
+        .to_string();
+        let validated = validate_theme_json(&json).unwrap();
+        assert!(validated.css.contains("--custom-shell: #00000080;"));
+        let warning = validated
+            .warnings
+            .iter()
+            .find(|w| w.code == "low_contrast_text_pane")
+            .expect("black text over translucent black pane falling back as shell must warn");
+        assert!(
+            warning.message.contains("1.99:1") || warning.message.contains("2.00:1"),
+            "expected ~1.99:1 contrast warning, got: {}",
+            warning.message
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn transient_exclusive_lock_returns_io_error_instead_of_empty_list() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "antlane_themes_lock_test_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "id": "locked-theme",
+            "name": "Locked Theme",
+            "dark": { "colors": { "accent": "#88c0d0" } }
+        })
+        .to_string();
+        import_custom_theme_in_dir(&dir, &json).unwrap();
+        let path = theme_file_path(&dir, "locked-theme").unwrap();
+
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        assert!(matches!(
+            load_custom_theme_by_slug_detailed(&dir, "locked-theme"),
+            Err(ThemeLoadError::Io(_))
+        ));
+        assert!(list_custom_themes_in_dir_result(&dir).is_err());
+
+        drop(_lock);
+        let items = list_custom_themes_in_dir_result(&dir).unwrap();
+        assert_eq!(items.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

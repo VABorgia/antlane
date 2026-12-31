@@ -293,6 +293,13 @@ export function useResolvedTheme(): ResolvedTheme {
   );
 }
 
+function sortCustomThemes(items: InstalledCustomTheme[]): InstalledCustomTheme[] {
+  return [...items].sort((a, b) => {
+    const nameCmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    return nameCmp !== 0 ? nameCmp : a.id.localeCompare(b.id);
+  });
+}
+
 export function useTheme() {
   const [themeMode, setThemeMode] = useState<ThemeMode>(getStoredThemeMode);
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
@@ -309,6 +316,26 @@ export function useTheme() {
   const setThemePalette = useCallback((next: ThemePalette) => {
     shouldPersistPaletteRef.current = true;
     setThemePaletteState(normalizeThemePalette(next));
+  }, []);
+
+  const upsertCustomTheme = useCallback((theme: InstalledCustomTheme) => {
+    setCustomThemes((prev) => {
+      const idx = prev.findIndex((item) => item.palette_id === theme.palette_id);
+      const next =
+        idx >= 0
+          ? prev.map((item, i) => (i === idx ? theme : item))
+          : [...prev, theme];
+      return sortCustomThemes(next);
+    });
+  }, []);
+
+  const removeCustomTheme = useCallback((idOrPaletteId: string) => {
+    setCustomThemes((prev) =>
+      prev.filter(
+        (item) =>
+          item.id !== idOrPaletteId && item.palette_id !== idOrPaletteId,
+      ),
+    );
   }, []);
 
   const refreshCustomThemes = useCallback(async () => {
@@ -464,5 +491,7 @@ export function useTheme() {
     customThemes,
     customThemesLoadState,
     refreshCustomThemes,
+    upsertCustomTheme,
+    removeCustomTheme,
   };
 }

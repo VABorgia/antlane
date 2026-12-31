@@ -114,6 +114,8 @@ export interface ThemeManagerModalProps {
   onSelectPalette: (palette: ThemePalette) => void;
   customThemes: InstalledCustomTheme[];
   onRefreshCustomThemes: () => Promise<InstalledCustomTheme[] | null>;
+  onUpsertCustomTheme: (theme: InstalledCustomTheme) => void;
+  onRemoveCustomTheme: (idOrPaletteId: string) => void;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 }
 
@@ -124,6 +126,8 @@ export function ThemeManagerModal({
   onSelectPalette,
   customThemes,
   onRefreshCustomThemes,
+  onUpsertCustomTheme,
+  onRemoveCustomTheme,
   t,
 }: ThemeManagerModalProps) {
   const [preview, setPreview] = useState<CustomThemePreview | null>(null);
@@ -166,10 +170,11 @@ export function ThemeManagerModal({
         preview.canonical_json,
         applyImmediately,
       );
-      await onRefreshCustomThemes();
+      onUpsertCustomTheme(installed);
       if (applyImmediately) {
         onSelectPalette(installed.palette_id);
       }
+      void onRefreshCustomThemes();
       setNoticeMsg(
         applyImmediately
           ? t("themeManager.importedAndApplied", { name: installed.name })
@@ -205,7 +210,7 @@ export function ThemeManagerModal({
     setDeletingId(item.id);
     try {
       const res = await api.deleteCustomTheme(item.id);
-      await onRefreshCustomThemes();
+      onRemoveCustomTheme(res.deleted_id);
       if (res.fallback_to_default) {
         onSelectPalette(DEFAULT_THEME_PALETTE);
         setNoticeMsg(
@@ -214,6 +219,7 @@ export function ThemeManagerModal({
       } else {
         setNoticeMsg(t("themeManager.deleted", { name: item.name }));
       }
+      void onRefreshCustomThemes();
     } catch (err) {
       setErrorMsg(String(err));
     } finally {

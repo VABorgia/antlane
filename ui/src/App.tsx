@@ -292,6 +292,8 @@ export default function App() {
     setThemePalette,
     customThemes,
     refreshCustomThemes,
+    upsertCustomTheme,
+    removeCustomTheme,
   } = useTheme();
   const { locale, setLocale, t } = useI18n();
 
@@ -4370,6 +4372,8 @@ export default function App() {
               setThemePalette={setThemePalette}
               customThemes={customThemes}
               onRefreshCustomThemes={refreshCustomThemes}
+              onUpsertCustomTheme={upsertCustomTheme}
+              onRemoveCustomTheme={removeCustomTheme}
               workspaceWidth={workspaceWidth}
               onSetWorkspaceWidth={handleSetWorkspaceWidth}
               mihomoPending={mihomoPending}

@@ -77,11 +77,16 @@ pub fn normalize_theme_palette_owned(palette: &str) -> String {
 pub fn resolve_effective_palette_in_dir(palette: &str, themes_dir: Option<&Path>) -> String {
     let normalized = normalize_theme_palette_owned(palette);
     if let Some(slug) = crate::themes::custom_theme_slug(&normalized) {
-        let valid = themes_dir
-            .and_then(|dir| crate::themes::load_custom_theme_by_slug(dir, slug))
-            .is_some();
-        if !valid {
+        let Some(dir) = themes_dir else {
             return DEFAULT_THEME_PALETTE.to_string();
+        };
+        match crate::themes::load_custom_theme_by_slug_detailed(dir, slug) {
+            Ok(_) => return normalized,
+            Err(crate::themes::ThemeLoadError::Io(_)) => return normalized,
+            Err(
+                crate::themes::ThemeLoadError::NotFound
+                | crate::themes::ThemeLoadError::Invalid(_),
+            ) => return DEFAULT_THEME_PALETTE.to_string(),
         }
     }
     normalized
@@ -451,23 +456,35 @@ pub fn build_window_init_script_with_themes_dir(
     } else if let (Some(dir), Some(slug)) =
         (themes_dir, crate::themes::custom_theme_slug(&normalized))
     {
-        if let Some(theme) = crate::themes::load_custom_theme_by_slug(dir, slug) {
-            let has_texture = theme.manifest.texture.is_some();
-            parts.push(format!(
-                "window.__ANTLANE_PALETTE__ = {};",
-                to_safe_js_string(&normalized)
-            ));
-            parts.push(format!(
-                "window.__ANTLANE_CUSTOM_THEME_CSS__ = {};",
-                to_safe_js_string(&theme.css)
-            ));
-            parts.push(format!(
-                "window.__ANTLANE_CUSTOM_THEME_HAS_TEXTURE__ = {};",
-                if has_texture { "true" } else { "false" }
-            ));
-        } else {
-            parts.push(r#"window.__ANTLANE_PALETTE__ = "default";"#.to_string());
-            parts.push("window.__ANTLANE_PALETTE_FALLBACK__ = true;".to_string());
+        match crate::themes::load_custom_theme_by_slug_detailed(dir, slug) {
+            Ok(theme) => {
+                let has_texture = theme.manifest.texture.is_some();
+                parts.push(format!(
+                    "window.__ANTLANE_PALETTE__ = {};",
+                    to_safe_js_string(&normalized)
+                ));
+                parts.push(format!(
+                    "window.__ANTLANE_CUSTOM_THEME_CSS__ = {};",
+                    to_safe_js_string(&theme.css)
+                ));
+                parts.push(format!(
+                    "window.__ANTLANE_CUSTOM_THEME_HAS_TEXTURE__ = {};",
+                    if has_texture { "true" } else { "false" }
+                ));
+            }
+            Err(crate::themes::ThemeLoadError::Io(_)) => {
+                parts.push(format!(
+                    "window.__ANTLANE_PALETTE__ = {};",
+                    to_safe_js_string(&normalized)
+                ));
+            }
+            Err(
+                crate::themes::ThemeLoadError::NotFound
+                | crate::themes::ThemeLoadError::Invalid(_),
+            ) => {
+                parts.push(r#"window.__ANTLANE_PALETTE__ = "default";"#.to_string());
+                parts.push("window.__ANTLANE_PALETTE_FALLBACK__ = true;".to_string());
+            }
         }
     }
     if parts.is_empty() {
@@ -814,6 +831,40 @@ mod tests {
                 .expect("missing custom theme must signal fallback in init script");
         assert!(fallback_script.contains(r#"window.__ANTLANE_PALETTE__ = "default";"#));
         assert!(fallback_script.contains("window.__ANTLANE_PALETTE_FALLBACK__ = true;"));
+
+        // Corrupt JSON must also fall back and signal native fallback
+        let corrupt_path = dir.join("corrupt-theme.json");
+        fs::write(&corrupt_path, "{broken json").unwrap();
+        assert_eq!(
+            resolve_effective_palette_in_dir("custom:corrupt-theme", Some(&dir)),
+            "default"
+        );
+        let corrupt_script =
+            build_window_init_script_with_themes_dir(false, "custom:corrupt-theme", Some(&dir))
+                .expect("corrupt custom theme must signal fallback");
+        assert!(corrupt_script.contains("window.__ANTLANE_PALETTE_FALLBACK__ = true;"));
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_path = dir.join("nord-frost.json");
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&locked_path)
+                .unwrap();
+            assert_eq!(
+                resolve_effective_palette_in_dir("custom:nord-frost", Some(&dir)),
+                "custom:nord-frost"
+            );
+            let locked_script =
+                build_window_init_script_with_themes_dir(false, "custom:nord-frost", Some(&dir))
+                    .expect("locked custom theme must preserve palette");
+            assert!(locked_script.contains(r#"window.__ANTLANE_PALETTE__ = "custom:nord-frost";"#));
+            assert!(!locked_script.contains("__ANTLANE_PALETTE_FALLBACK__"));
+            drop(_lock);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
