@@ -2132,14 +2132,19 @@ describe("Sidebar, DashboardPage, PresetsPage, and AutomationPage rendering", ()
     assert.ok(pendingHtml.includes(t("dash.lanePending")));
     assert.ok(pendingHtml.includes("browser.exe"));
     assert.ok(!renderDash([observed], [], false).includes("browser.exe"));
+    assert.match(pendingHtml, /<button[^>]*lane-node is-pending[^>]*aria-disabled="true"/);
+    const routedHtml = renderDash(
+      [{ ...observed, proxied_connections: 2, outbound_kind: "proxy", outbound: "Node A" }],
+      [],
+    );
+    assert.match(routedHtml, /lane-sub-target">Node A</);
     const sharedHtml = renderDash(
-      ["first.exe", "second.exe"].map((app_name) => ({
-        ...observed, id: app_name, app_name, rule_key: "shared", direct_connections: 2,
-        outbound_kind: "direct",
-      })),
+      [{ ...observed, id: "shared", rule_key: "shared", direct_connections: 2, outbound_kind: "direct" }],
       [mkRule("shared", "SharedRule")],
     );
-    assert.ok(sharedHtml.includes("first.exe") && sharedHtml.includes("second.exe"));
+    assert.ok(sharedHtml.includes("SharedRule"));
+    assert.ok(!sharedHtml.includes("browser.exe"));
+    assert.doesNotMatch(sharedHtml, /<button[^>]*lane-node is-direct[^>]*aria-disabled="true"/);
     const overflowHtml = renderDash(
       Array.from({ length: 6 }, (_, i) => ({ ...observed, id: String(i), app_name: `app${i}.exe` })),
       [],

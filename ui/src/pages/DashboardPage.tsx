@@ -1036,24 +1036,12 @@ export function DashboardPage({
     const now = Date.now();
 
     setHeldLanes((prev) => {
-      const next: Array<{ lane: LiveAppLane; lastSeenAt: number; active: boolean }> = [];
-      const incomingById = new Map<string, LiveAppLane>();
-      for (const lane of incoming) {
-        incomingById.set(lane.id, lane);
-      }
-      const seen = new Set<string>();
+      // Follow the service's activity ranking on every poll, including after page changes.
+      const next = incoming.map((lane) => ({ lane, lastSeenAt: now, active: true }));
+      const liveIds = new Set(incoming.map((lane) => lane.id));
       for (const entry of prev) {
-        const updated = incomingById.get(entry.lane.id);
-        if (updated) {
-          next.push({ lane: updated, lastSeenAt: now, active: true });
-          seen.add(entry.lane.id);
-        } else if (now - entry.lastSeenAt < LANE_HOLD_MS) {
-          next.push({ lane: entry.lane, lastSeenAt: entry.lastSeenAt, active: false });
-        }
-      }
-      for (const lane of incoming) {
-        if (!seen.has(lane.id)) {
-          next.push({ lane, lastSeenAt: now, active: true });
+        if (!liveIds.has(entry.lane.id) && now - entry.lastSeenAt < LANE_HOLD_MS) {
+          next.push({ ...entry, active: false });
         }
       }
 
@@ -1201,14 +1189,9 @@ export function DashboardPage({
         ? heldLanes.map((e) => ({ lane: e.lane, active: e.active }))
         : (status?.live_apps ?? []).map((lane) => ({ lane, active: true }));
 
-    const ruleCounts = new Map<string, number>();
-    for (const { lane } of sourceEntries) {
-      ruleCounts.set(lane.rule_key, (ruleCounts.get(lane.rule_key) ?? 0) + 1);
-    }
     const all: LaneApp[] = sourceEntries.map(({ lane, active }) => {
       const matchedRule = rulesById.get(lane.rule_key);
       const observed = lane.rule_key === "__observed__";
-      const sharedRule = (ruleCounts.get(lane.rule_key) ?? 0) > 1;
       const isWsl = lane.rule_key === TRAFFIC_WSL_PROXY_KEY;
       const specialLabel = specialRuleLabel(lane.rule_key);
 
@@ -1235,7 +1218,7 @@ export function DashboardPage({
             (coreDown || mihomoMode === "direct" || staleRuleIds.has(matchedRule.id)));
         target = resolveRuleTarget(matchedRule, lane);
         killSwitch = matchedRule.kill_switch || lane.kill_switch;
-        name = sharedRule && lane.app_name ? lane.app_name : matchedRule.name;
+        name = matchedRule.name;
         proxyTargetLabel = proxyTargetOfRule(matchedRule);
         icon = (
           <RuleAppIcon
@@ -1395,9 +1378,6 @@ export function DashboardPage({
               : `${actionLabel(configuredKind)} → ${actionLabel(target)}`,
           tone: "lane",
         });
-        if (matchedRule && sharedRule) {
-          details.push({ label: t("dash.laneDetailRule"), value: matchedRule.name });
-        }
       }
       if (!matchedRule && (specialLabel || lane.rule_name)) {
         details.push({
@@ -1500,6 +1480,7 @@ export function DashboardPage({
         target,
         activeTargets,
         pending,
+        readOnly: observed,
         killSwitch,
         details,
         icon,

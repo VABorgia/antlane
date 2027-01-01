@@ -55137,6 +55137,8 @@ rules:
         let listeners = [listener];
         let routes = stats.local_outbounds(&listeners);
         assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].outbound.as_deref(), Some("Node A"));
+        assert_eq!(routes[1].outbound, None);
         assert_eq!(
             (routes[0].source, routes[0].listener, routes[0].kind),
             (50001, Some(7890), Kind::Proxy)

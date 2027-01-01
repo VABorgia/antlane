@@ -7787,13 +7787,19 @@ ul.update-md-list ul.update-md-list ul.update-md-list {
   cursor: pointer;
 }
 
+.lane-node[aria-disabled="true"] {
+  cursor: default;
+}
+
 .lane-node:hover,
+.lane-node-more:hover,
 .lane-node.is-on {
   border-color: var(--border-strong);
   background: var(--card-hover);
 }
 
-.lane-node:focus-visible {
+.lane-node:focus-visible,
+.lane-node-more:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }

@@ -22,6 +22,7 @@ export interface LaneApp {
   /** All output lanes currently receiving connections from this app. */
   activeTargets?: LaneKind[];
   pending?: boolean;
+  readOnly?: boolean;
   killSwitch: boolean;
   icon: ReactNode;
   details?: LaneAppDetail[];
@@ -376,7 +377,8 @@ export function LaneMap({
             onMouseLeave={() => setHoverId(null)}
             onFocus={() => setHoverId(app.id)}
             onBlur={() => setHoverId(null)}
-            onClick={() => onAppClick?.(app.id)}
+            aria-disabled={app.readOnly || undefined}
+            onClick={app.readOnly ? undefined : () => onAppClick?.(app.id)}
             aria-label={`${app.name} · ${app.sub}`}
           >
             <span className="lane-node-icon">{app.icon}</span>

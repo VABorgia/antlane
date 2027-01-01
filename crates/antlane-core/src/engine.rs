@@ -3380,11 +3380,7 @@ impl AntlaneEngine {
             (eg.all_statuses(), eg.recent_alerts())
         };
         let detailed = engine_enabled && include_dashboard_sockets;
-        let mut live_apps = if detailed {
-            self.traffic_stats.dashboard_app_lanes()
-        } else {
-            self.traffic_stats.live_app_lanes()
-        };
+        let mut live_apps = self.traffic_stats.live_app_lanes();
         if !exit_guard_statuses.is_empty() {
             let eg_map: HashMap<Uuid, &RuleExitGuardStatus> = exit_guard_statuses
                 .iter()
@@ -3479,7 +3475,6 @@ impl AntlaneEngine {
             let flows = self
                 .traffic_stats
                 .local_outbounds(&status.config.custom_listeners);
-            let nat = Arc::clone(&self.state.nat_table);
             let processes = Arc::clone(&self.state.process_tree);
             let core = status.mihomo.pid;
             let mixed = status.mihomo.mixed_port;
@@ -3492,7 +3487,7 @@ impl AntlaneEngine {
                 .collect();
             // Keep the potentially slow Windows table walk off the async IPC worker.
             if let Ok(extra) = tokio::task::spawn_blocking(move || {
-                crate::dashboard_lanes::sample(core, mixed, ports, flows, &nat, &processes)
+                crate::dashboard_lanes::sample(core, mixed, ports, flows, &processes)
             })
             .await
             {

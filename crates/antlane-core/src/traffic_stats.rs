@@ -452,6 +452,7 @@ pub(crate) struct LocalFlow {
     pub source: u16,
     pub listener: Option<u16>,
     pub kind: LiveLaneOutboundKind,
+    pub outbound: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -779,10 +780,6 @@ impl TrafficStatsCollector {
         self.live_app_lanes_at(Instant::now())
     }
 
-    pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
-        self.collect_lanes(now, false)
-    }
-
     pub(crate) fn local_outbounds(
         &self,
         listeners: &[antlane_common::CustomListenerConfig],
@@ -815,13 +812,7 @@ impl TrafficStatsCollector {
             .collect()
     }
 
-    // Keep applications under a shared rule distinct in the detailed dashboard.
-    // Outbound classification and UDP weights stay in the native 1.9 collector.
-    pub(crate) fn dashboard_app_lanes(&self) -> Vec<LiveAppLane> {
-        self.collect_lanes(Instant::now(), true)
-    }
-
-    fn collect_lanes(&self, now: Instant, per_app: bool) -> Vec<LiveAppLane> {
+    pub(crate) fn live_app_lanes_at(&self, now: Instant) -> Vec<LiveAppLane> {
         let live_snap_stale = {
             let state = self.mixed_live_state.lock().unwrap();
             state.last_success_at.is_some_and(|ts| {
@@ -839,8 +830,7 @@ impl TrafficStatsCollector {
         > = HashMap::new();
         for entry in self.live_flows.iter() {
             let flow = entry.value();
-            let id = if per_app
-                || flow.rule_key == TRAFFIC_DEFAULT_POLICY_KEY
+            let id = if flow.rule_key == TRAFFIC_DEFAULT_POLICY_KEY
                 || flow.rule_key == TRAFFIC_RUN_SESSION_KEY
             {
                 if !flow.app_key.is_empty() {
@@ -1161,20 +1151,20 @@ impl TrafficStatsCollector {
                 seen_mixed_ids.insert(conn.id.clone());
                 if !is_wsl && conn.metadata.network == "tcp" && conn.metadata.local_source {
                     if let Some(source) = conn.metadata.source_port.filter(|p| *p != 0) {
-                        let kind = classify_mihomo_chain_live_outbound_with_profiles(
+                        let route = classify_mihomo_chain_live_outbound_with_profiles(
                             &conn.chains,
                             proxies_snap.as_deref(),
                             custom_proxies,
                             &profile_names,
-                        )
-                        .kind();
+                        );
                         let listener = conn.metadata.inbound_port.filter(|p| *p != 0);
                         local.push((
                             custom_listener_id,
                             LocalFlow {
                                 source,
                                 listener,
-                                kind,
+                                kind: route.kind(),
+                                outbound: route.proxy_name(),
                             },
                         ));
                     }
@@ -4926,16 +4916,6 @@ mod tests {
         };
         collector.reconcile_at_hour_with_now(&snap, &[], hour, now);
 
-        let detailed = collector.collect_lanes(now, true);
-        let shared: Vec<_> = detailed
-            .iter()
-            .filter(|l| l.rule_key == "rule-app-1")
-            .collect();
-        assert_eq!(shared.len(), 2);
-        assert_eq!(
-            shared.iter().map(|l| l.active_connections).sum::<usize>(),
-            2
-        );
         let lanes = collector.live_app_lanes_at(now);
         assert_eq!(lanes.len(), 4);
         assert!(
